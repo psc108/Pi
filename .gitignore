@@ -1,19 +1,58 @@
-.venv/
+# --- Python ---
 __pycache__/
+*.py[cod]
 *.egg-info/
+*.egg
 build/
 dist/
+out/
+.eggs/
+pip-wheel-metadata/
+
+# Virtual environments
+.venv/
+venv/
+
+# --- Test / lint / type-check tooling ---
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# --- Runtime data (hub SQLite store) ---
 *.db
 *.db-wal
 *.db-shm
-out/
+*.sqlite
+*.sqlite3
+*.log
 
-# secrets
+# --- IDE / editor ---
+.idea/
+*.iml
+.vscode/
+*.swp
+*~
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+
+# --- Secrets: never commit ---
 *.token
-*.tfvars
 *.pem
 *.key
+*.crt
+*.p12
+*.tfvars
 vault_*.yml
 .env
+.env.*
+# Real configs carry host-specific paths; only the .example templates are tracked
+deploy/config/*.yaml
+!deploy/config/*.yaml.example
