@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.staticfiles import StaticFiles
+
+from pimon import __version__
+from pimon.hub.auth import BasicAuthMiddleware
+from pimon.hub.config import HubConfig
+from pimon.hub.poller import NodeState, Poller
+from pimon.hub.store import Store
+
+STATIC_DIR = Path(__file__).parent / "static"
+MAX_HISTORY_MINUTES = 60 * 24 * 31
+
+
+def _summary(state: NodeState) -> dict[str, Any]:
+    m = state.metrics or {}
+    info = state.info or {}
+    power = m.get("power") or {}
+    system = m.get("system") or {}
+    root = next((d for d in m.get("disks") or [] if d.get("mountpoint") == "/"), None)
+    return {
+        "name": state.config.name,
+        "url": state.config.url,
+        "online": state.online,
+        "last_seen": state.last_seen,
+        "last_error": state.last_error,
+        "latency_ms": state.latency_ms,
+        "hostname": info.get("hostname"),
+        "model": info.get("model"),
+        "os": (info.get("os") or {}).get("pretty_name"),
+        "uptime_s": m.get("uptime_s"),
+        "cpu_percent": (m.get("cpu") or {}).get("percent"),
+        "load1": ((m.get("cpu") or {}).get("load") or {}).get("1m"),
+        "soc_c": (m.get("thermal") or {}).get("soc_c"),
+        "memory_percent": (m.get("memory") or {}).get("percent"),
+        "root_disk_percent": root.get("percent") if root else None,
+        "throttled": power.get("throttled"),
+        "updates": (system.get("updates") or {}).get("count"),
+        "failed_units": len(system.get("failed_units") or []),
+        "reboot_required": system.get("reboot_required"),
+    }
+
+
+def create_app(
+    cfg: HubConfig, transport: httpx.AsyncBaseTransport | None = None
+) -> FastAPI:
+    store = Store(cfg.database)
+    poller = Poller(cfg, store, transport=transport)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        await poller.start()
+        yield
+        await poller.stop()
+        store.close()
+
+    app = FastAPI(
+        title="pimon hub",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url="/api/docs",
+        redoc_url=None,
+    )
+    app.state.poller = poller
+    app.state.store = store
+    if cfg.auth:
+        app.add_middleware(
+            BasicAuthMiddleware,
+            username=cfg.auth.username,
+            password_hash=cfg.auth.password_hash,
+        )
+
+    def _node(name: str) -> NodeState:
+        state = poller.nodes.get(name)
+        if state is None:
+            raise HTTPException(status_code=404, detail=f"unknown node {name!r}")
+        return state
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, Any]:
+        return {"status": "ok", "version": __version__}
+
+    @app.get("/api/nodes")
+    def list_nodes() -> dict[str, Any]:
+        return {
+            "poll_interval_s": cfg.poll_interval_s,
+            "server_time": time.time(),
+            "nodes": [_summary(s) for s in poller.nodes.values()],
+        }
+
+    @app.get("/api/nodes/{name}")
+    def node_detail(name: str) -> dict[str, Any]:
+        state = _node(name)
+        return {
+            "summary": _summary(state),
+            "info": state.info,
+            "metrics": state.metrics,
+        }
+
+    @app.get("/api/nodes/{name}/history")
+    def node_history(
+        name: str,
+        metrics: str = Query(..., description="comma-separated metric names"),
+        minutes: int = Query(60, ge=1, le=MAX_HISTORY_MINUTES),
+    ) -> dict[str, Any]:
+        _node(name)
+        wanted = [m.strip() for m in metrics.split(",") if m.strip()][:20]
+        if not wanted:
+            raise HTTPException(status_code=422, detail="no metrics requested")
+        since = time.time() - minutes * 60
+        return {
+            "node": name,
+            "minutes": minutes,
+            "series": store.history(name, wanted, since),
+        }
+
+    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="ui")
+    return app

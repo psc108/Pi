@@ -1,0 +1,10 @@
+# /etc/pimon/agent.yaml
+listen_host: 0.0.0.0          # restrict with a host firewall to the hub's address
+listen_port: 9101
+token_file: /etc/pimon/agent.token   # 640 root:pimon, >= 32 chars
+sample_interval_s: 5          # fast metrics: CPU, temp, clocks, net, disk
+slow_interval_s: 60           # systemd failed units, users, reboot-required
+updates_interval_s: 3600      # apt list --upgradable (reads local cache only)
+# tls_certfile: /etc/pimon/tls/agent.crt
+# tls_keyfile:  /etc/pimon/tls/agent.key
+log_level: info

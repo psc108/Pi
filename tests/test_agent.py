@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from pimon.agent.app import create_app
+from pimon.agent.collectors import (
+    RateTracker,
+    parse_apt_upgradable,
+    parse_proc_wireless,
+)
+from pimon.agent.hardware import decode_revision, parse_cpuinfo
+from pimon.agent.vcgencmd import (
+    decode_throttled,
+    parse_clock_hz,
+    parse_mem_mb,
+    parse_temp,
+    parse_throttled,
+    parse_volts,
+)
+
+TOKEN = "t" * 40
+
+
+@pytest.mark.parametrize(
+    ("fn", "raw", "expected"),
+    [
+        (parse_temp, "temp=48.2'C", 48.2),
+        (parse_volts, "volt=0.8500V", 0.85),
+        (parse_clock_hz, "frequency(48)=1500398464", 1500398464),
+        (parse_clock_hz, "frequency(45)=0", 0),
+        (parse_mem_mb, "gpu=76M", 76),
+        (parse_throttled, "throttled=0x50005", 0x50005),
+        (parse_temp, None, None),
+        (parse_temp, "garbage", None),
+        (parse_throttled, "throttled=zz", None),
+    ],
+)
+def test_vcgencmd_parsers(fn: Any, raw: str | None, expected: object) -> None:
+    assert fn(raw) == expected
+
+
+def test_decode_throttled() -> None:
+    d = decode_throttled(0x50005)
+    assert d["flags"]["under_voltage"] is True
+    assert d["flags"]["throttled"] is True
+    assert d["flags"]["arm_freq_capped"] is False
+    assert d["flags"]["under_voltage_occurred"] is True
+    assert d["flags"]["throttled_occurred"] is True
+    assert d["active"] and d["occurred"]
+    assert decode_throttled(0)["active"] is False
+
+
+def test_decode_revision_pi4b() -> None:
+    rev = decode_revision("c03114")
+    assert rev is not None
+    assert rev["board"] == "4B"
+    assert rev["processor"] == "BCM2711"
+    assert rev["memory_mb"] == 4096
+    assert rev["manufacturer"] == "Sony UK"
+    assert rev["pcb_revision"] == "1.4"
+
+
+def test_decode_revision_edge_cases() -> None:
+    assert decode_revision(None) is None
+    assert decode_revision("xyz") is None
+    assert decode_revision("000e") == {"code": "000e", "new_style": False}
+
+
+def test_parse_cpuinfo() -> None:
+    text = (
+        "processor\t: 0\nBogoMIPS\t: 108.00\n\n"
+        "Hardware\t: BCM2835\nRevision\t: d03114\n"
+        "Serial\t\t: 10000000abcdef01\nModel\t\t: Raspberry Pi 4 Model B Rev 1.4\n"
+    )
+    assert parse_cpuinfo(text) == {
+        "hardware": "BCM2835",
+        "revision": "d03114",
+        "serial": "10000000abcdef01",
+        "model": "Raspberry Pi 4 Model B Rev 1.4",
+    }
+
+
+def test_rate_tracker() -> None:
+    rt = RateTracker()
+    assert rt.rate("x", 100, 10.0) is None
+    assert rt.rate("x", 600, 15.0) == 100.0
+    # Counter reset is reported as unknown, not negative.
+    assert rt.rate("x", 5, 20.0) is None
+    assert rt.rate("x", 15, 25.0) == 2.0
+
+
+def test_parse_apt_upgradable() -> None:
+    text = (
+        "Listing...\n"
+        "libc6/stable-security 2.36-9+deb12u9 arm64 [upgradable from: 2.36-9+deb12u8]\n"
+        "raspi-firmware/stable 1:1.20250305-1 all [upgradable from: 1:1.20241126-1]\n"
+    )
+    pkgs = parse_apt_upgradable(text)
+    assert [p["name"] for p in pkgs] == ["libc6", "raspi-firmware"]
+    assert pkgs[0]["suite"] == "stable-security"
+    assert pkgs[0]["current_version"] == "2.36-9+deb12u8"
+    assert pkgs[1]["new_version"] == "1:1.20250305-1"
+
+
+def test_parse_proc_wireless() -> None:
+    text = (
+        "Inter-| sta-|   Quality        |   Discarded packets\n"
+        " face | tus | link level noise |  nwid  crypt\n"
+        " wlan0: 0000   58.  -52.  -256        0      0\n"
+    )
+    assert parse_proc_wireless(text) == [
+        {
+            "interface": "wlan0",
+            "link_quality": 58.0,
+            "signal_dbm": -52.0,
+            "noise_dbm": -256.0,
+        }
+    ]
+
+
+class FakeSampler:
+    info = {"hostname": "pi-test"}
+
+    def snapshot(self) -> dict[str, Any]:
+        return {"cpu": {"percent": 12.5}}
+
+
+def test_agent_api_requires_token() -> None:
+    app = create_app(FakeSampler(), TOKEN, manage_sampler=False)  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/api/v1/metrics").status_code == 401
+        bad = client.get("/api/v1/metrics", headers={"Authorization": "Bearer nope"})
+        assert bad.status_code == 401
+        ok = client.get("/api/v1/metrics", headers={"Authorization": f"Bearer {TOKEN}"})
+        assert ok.status_code == 200
+        assert ok.json() == {"cpu": {"percent": 12.5}}
+        info = client.get("/api/v1/info", headers={"Authorization": f"Bearer {TOKEN}"})
+        assert info.json()["hostname"] == "pi-test"

@@ -1,0 +1,30 @@
+[Unit]
+Description=pimon hub (fleet dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pimon
+Group=pimon
+ExecStart=/opt/pimon/venv/bin/pimon-hub serve --config /etc/pimon/hub.yaml
+Restart=on-failure
+RestartSec=5
+StateDirectory=pimon
+StateDirectoryMode=0750
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

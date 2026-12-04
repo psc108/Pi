@@ -1,0 +1,28 @@
+# /etc/pimon/hub.yaml
+listen_host: 0.0.0.0
+listen_port: 8080
+database: /var/lib/pimon/hub.db
+poll_interval_s: 5
+info_refresh_s: 600           # how often static info (model, firmware, OS) is re-fetched
+retention_days: 7
+request_timeout_s: 4
+log_level: info
+
+# Dashboard login. Generate the hash with: /opt/pimon/venv/bin/pimon-hub hash-password
+# auth:
+#   username: admin
+#   password_hash: "scrypt$16384$8$..."
+
+# tls_certfile: /etc/pimon/tls/hub.crt
+# tls_keyfile:  /etc/pimon/tls/hub.key
+
+# One entry per Pi. Copy each Pi's /etc/pimon/agent.token to the token_file path
+# below (640 root:pimon). Add a node and restart pimon-hub.
+nodes:
+  - name: pi-01
+    url: http://192.168.1.50:9101
+    token_file: /etc/pimon/tokens/pi-01.token
+  # - name: pi-02
+  #   url: https://pi-02.lan:9101
+  #   token_file: /etc/pimon/tokens/pi-02.token
+  #   ca_file: /etc/pimon/tls/ca.crt      # private CA for agent certificates

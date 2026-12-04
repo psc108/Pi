@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pimon · Pi fleet monitor</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="viz-root">
+  <header class="topbar">
+    <a href="#/" class="brand">pimon</a>
+    <nav class="crumbs" id="crumbs"></nav>
+    <div class="spacer"></div>
+    <span class="muted" id="last-refresh"></span>
+    <button type="button" id="theme-toggle" class="btn" aria-label="Toggle colour theme">Theme</button>
+  </header>
+  <main id="view" aria-live="polite"></main>
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
