@@ -57,6 +57,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if cfg.auth is None:
         log.warning("dashboard authentication is DISABLED (no 'auth' in config)")
+        gated = [n.name for n in cfg.nodes if n.admin_token_file is not None]
+        if gated:
+            log.warning(
+                "service control is OFF for %s: it requires dashboard 'auth'",
+                ", ".join(gated),
+            )
 
     import uvicorn
 

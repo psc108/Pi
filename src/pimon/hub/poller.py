@@ -30,6 +30,7 @@ class NodeState:
     consecutive_failures: int = 0
     latency_ms: float | None = None
     token: str | None = field(default=None, repr=False)
+    admin_token: str | None = field(default=None, repr=False)
 
 
 class Poller:
@@ -49,7 +50,7 @@ class Poller:
         self._task: asyncio.Task[None] | None = None
         self._last_prune = 0.0
 
-    def _client(self, node: NodeConfig) -> httpx.AsyncClient:
+    def client(self, node: NodeConfig) -> httpx.AsyncClient:
         client = self._clients.get(node.name)
         if client is None:
             verify: bool | str = str(node.ca_file) if node.ca_file else node.verify_tls
@@ -92,7 +93,7 @@ class Poller:
             if state.token is None:
                 state.token = await asyncio.to_thread(read_secret, node.token_file)
             headers = {"Authorization": f"Bearer {state.token}"}
-            client = self._client(node)
+            client = self.client(node)
             started = time.monotonic()
             resp = await client.get("/api/v1/metrics", headers=headers)
             resp.raise_for_status()

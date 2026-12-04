@@ -15,6 +15,9 @@ class NodeConfig(BaseModel):
     name: str
     url: str
     token_file: Path
+    # The agent's admin token. Set it (and hub `auth`) to manage services on the
+    # node from the dashboard.
+    admin_token_file: Path | None = None
     # Path to a CA bundle for agents using a private CA; True = system store.
     ca_file: Path | None = None
     verify_tls: bool = True
@@ -63,6 +66,10 @@ class HubConfig(BaseModel):
         if (self.tls_certfile is None) != (self.tls_keyfile is None):
             raise ValueError("tls_certfile and tls_keyfile must be set together")
         return self
+
+    def control_enabled(self, node: NodeConfig) -> bool:
+        """Service control needs both an admin token and dashboard login."""
+        return node.admin_token_file is not None and self.auth is not None
 
     @classmethod
     def load(cls, path: Path) -> HubConfig:

@@ -120,8 +120,64 @@ service itself is listening.
 | `--role agent\|hub` | required | What to install |
 | `--allow-from ADDR` | hub: LAN subnet; agent: none | Source IP/CIDR for the ufw rule |
 | `--no-firewall` | off | Leave ufw untouched |
+| `--enable-control` | off | Agent only: install the root helper and an admin token (see [Service control](#service-control-unbound)) |
 | `--wheelhouse DIR` | unset | Offline install from a wheelhouse |
 | `--dry-run` | off | Print actions only |
+
+### Service control (unbound)
+
+The dashboard can manage services on a node, starting with unbound: start, stop,
+restart, reload, flush the cache (all or one zone), show live query statistics,
+and edit its config. Config is edited either in **Records** forms (local DNS
+records, local zones, forwarding/DNS-over-TLS, access control) or as raw text.
+
+```
+browser ──Basic auth + X-Pimon-Request──▶ hub ──admin token──▶ agent (user pimon, read-only FS)
+                                                                  │ /run/pimon/helper.sock (0660 root:pimon)
+                                                                  ▼
+                                                 pimon-helper@.service (root, one process per request)
+                                                 acts ONLY on services/files in /etc/pimon/helper.yaml
+```
+
+Every config save goes through the same steps on the Pi:
+
+1. Refuse if the file changed since the dashboard loaded it (sha256 check).
+2. Back up the current file to `/var/lib/pimon-helper/backups/<service>/`.
+3. Write the new file atomically, then run `unbound-checkconf`. If that fails,
+   the old file is put back and nothing else happens.
+4. Reload or restart (your choice, or neither), then check the unit is still
+   active. If it isn't, restore the old file, restart on it, and report the
+   journal.
+
+The Records forms write `/etc/unbound/unbound.conf.d/pimon-records.conf` in a
+fixed layout. The hub validates every value (names, IPs, TXT text, upstreams)
+before anything is sent, so form input cannot inject other directives. The raw
+`custom` file (`pimon-custom.conf`) takes anything unbound accepts. Your
+existing `unbound.conf` is never touched; Debian's includes
+`unbound.conf.d/*.conf`.
+
+**Enable it on a node:**
+
+```bash
+# on the Pi (re-running is safe; existing config and tokens are kept)
+sudo deploy/install.sh --role agent --enable-control
+sudo cat /etc/pimon/agent-admin.token
+
+# on the hub host: store it next to the monitoring token
+sudo install -m 640 -o root -g pimon /dev/stdin /etc/pimon/tokens/pi-dns1.admin.token <<<'<admin token>'
+sudo nano /etc/pimon/hub.yaml   # node: admin_token_file: /etc/pimon/tokens/pi-dns1.admin.token
+                                # and set auth: (control stays off without it)
+sudo systemctl restart pimon-hub
+```
+
+Query statistics and cache flushes use `unbound-control`, which needs
+`remote-control` enabled in unbound (Debian ships this on a Unix socket). The
+History tab lists every change made from the dashboard, with the user and the
+result. To roll back by hand, copy a file from the backups directory and reload.
+
+To manage another service, add it to `/etc/pimon/helper.yaml` with
+`kind: generic`, its unit, its config files and a `validate_command`. It gets
+start/stop/restart/reload and raw editing.
 
 ### Development
 
@@ -144,6 +200,8 @@ dashboard hides them.
 | hub | `GET /healthz` | none |
 | hub | `GET /api/nodes`, `GET /api/nodes/{name}`, `GET /api/nodes/{name}/history?metrics=a,b&minutes=60` | Basic (if `auth` set) |
 | hub | `GET /api/docs`: OpenAPI UI | Basic (if `auth` set) |
+| agent | `GET /api/v1/services[/{name}]`, `POST …/{name}/actions/{action}`, `GET`/`PUT …/{name}/files/{id}` | `Authorization: Bearer <admin token>` |
+| hub | `/api/nodes/{name}/services/…` (same shape, plus `…/{svc}/unbound-records`), `GET /api/audit` | Basic; `PUT`/`POST` also need `X-Pimon-Request: 1` |
 
 ## Configuration reference
 
@@ -154,6 +212,8 @@ dashboard hides them.
 | `listen_host` | `0.0.0.0` | Bind address |
 | `listen_port` | `9101` | Bind port |
 | `token_file` | `/etc/pimon/agent.token` | Bearer token (≥ 32 chars, mode 640) |
+| `admin_token_file` | unset | Separate token for service control. Unset = no control API |
+| `helper_socket` | `/run/pimon/helper.sock` | Privileged helper socket |
 | `sample_interval_s` | `5` | Fast metric sampling period |
 | `slow_interval_s` | `60` | systemd / users / reboot-required period |
 | `updates_interval_s` | `3600` | `apt list --upgradable` period |
@@ -175,8 +235,25 @@ dashboard hides them.
 | `nodes[].name` | n/a | Unique node name (`[A-Za-z0-9_.-]`) |
 | `nodes[].url` | n/a | Agent base URL |
 | `nodes[].token_file` | n/a | That agent's token |
+| `nodes[].admin_token_file` | unset | That agent's admin token; enables service control (needs `auth`) |
 | `nodes[].ca_file` | unset | CA bundle for agents with private-CA certs |
 | `nodes[].verify_tls` | `true` | Only disable for local testing; logged loudly |
+
+### Helper: `/etc/pimon/helper.yaml` (root:root 0644)
+
+| Key | Default | Description |
+|---|---|---|
+| `client_user` | `pimon` | Unix user allowed to call the helper, besides root |
+| `backup_dir` | `/var/lib/pimon-helper/backups` | Previous versions of edited files |
+| `backups_keep` | `20` | Backups kept per file |
+| `max_file_bytes` | `262144` | Largest config file accepted |
+| `services.<name>.kind` | `generic` | `unbound` adds cache flush and statistics |
+| `services.<name>.unit` | n/a | systemd unit, e.g. `unbound.service` |
+| `services.<name>.config_files` | `{}` | File id → absolute path. Only these files can be read or written |
+| `services.<name>.validate_command` | `unbound-checkconf` (unbound), none (generic) | Must exit 0 or the change is rolled back |
+| `services.<name>.reload_command` | `systemctl reload <unit>` | Used for "reload" |
+| `services.<name>.control_command` | `unbound-control` | For flush and stats |
+| `services.<name>.settle_s` | `2` | How long the unit must stay active after a change |
 
 ## Security notes
 
@@ -188,7 +265,19 @@ dashboard hides them.
   SANs set) and point `nodes[].ca_file` at the CA.
 - Dashboard auth is off until `auth` is set, and the hub logs a warning at startup.
 - Both services run as the unprivileged `pimon` user under systemd sandboxing.
-  The agent is read-only; nothing in phase 1 changes a Pi's state.
+  Without `--enable-control` the agent is read-only.
+- Service control is off unless the node has an admin token **and** the hub
+  has `auth`. The admin token is separate from the monitoring token, so a
+  leaked monitoring token cannot change anything. Mutating dashboard calls
+  need an `X-Pimon-Request` header, which blocks cross-site request forgery
+  against the browser's saved login. Every change is audit-logged on the hub
+  and in the Pi's journal (`journalctl -t pimon-helper`).
+- Root work is done only by `pimon-helper`: a socket-activated, per-request
+  process restricted to the services and files in its root-owned config. It
+  checks the caller's UID, refuses symlinks, and never takes a path from the
+  network. Anyone with the admin token and dashboard login can rewrite
+  unbound's config, so treat both as you would DNS-server admin rights. Over
+  anything but a trusted LAN, use TLS between hub and agent.
 
 ## Capacity
 

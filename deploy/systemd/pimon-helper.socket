@@ -1,0 +1,17 @@
+[Unit]
+Description=pimon privileged helper socket (service control for pimon-agent)
+
+[Socket]
+ListenStream=/run/pimon/helper.sock
+# Only root and the pimon group (the agent) can connect. The helper also checks
+# the caller's UID with SO_PEERCRED.
+SocketUser=root
+SocketGroup=pimon
+SocketMode=0660
+DirectoryMode=0755
+# One helper process per request, so no long-running root daemon.
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

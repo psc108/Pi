@@ -1,0 +1,29 @@
+[Unit]
+Description=pimon privileged helper (one request)
+# Runs as root: it validates, installs and applies config only for the services
+# and files listed in /etc/pimon/helper.yaml, and rolls back on failure.
+
+[Service]
+Type=simple
+ExecStart=/opt/pimon/venv/bin/pimon-helper --config /etc/pimon/helper.yaml
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+SyslogIdentifier=pimon-helper
+# Validation + restart + rollback must finish well inside this.
+RuntimeMaxSec=300
+StateDirectory=pimon-helper
+StateDirectoryMode=0700
+
+# Must write managed config under /etc and talk to systemd over D-Bus, so the
+# sandbox is looser than the agent's; /usr, /boot and home dirs stay protected.
+NoNewPrivileges=true
+ProtectSystem=true
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

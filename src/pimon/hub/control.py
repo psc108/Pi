@@ -1,0 +1,300 @@
+"""Dashboard endpoints for managing services on nodes, proxied to each agent.
+
+Enabled per node only when the node has an admin token *and* the hub has
+dashboard auth. Every state-changing call needs the X-Pimon-Request header
+(a cross-site form or image request cannot set it, so this blocks CSRF against
+the browser's cached Basic credentials) and is written to the audit log.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Annotated, Any, Literal
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from pydantic import BaseModel, Field
+
+from pimon.common import ConfigError, read_secret
+from pimon.hub.config import HubConfig
+from pimon.hub.poller import NodeState, Poller
+from pimon.hub.store import Store
+from pimon.hub.unbound import UnboundParseError, UnboundRecords, parse, render
+
+log = logging.getLogger("pimon.hub.control")
+
+CONTROL_TIMEOUT_S = 150.0
+CSRF_HEADER = "x-pimon-request"
+RECORDS_FILE = "records"
+NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
+ServiceName = Annotated[str, Path(pattern=NAME_PATTERN)]
+FileId = Annotated[str, Path(pattern=NAME_PATTERN)]
+Action = Annotated[str, Path(pattern=r"^[a-z_]{1,32}$")]
+ApplyMode = Literal["none", "reload", "restart"]
+
+
+class ActionBody(BaseModel):
+    zone: str | None = Field(default=None, max_length=253)
+
+
+class FileBody(BaseModel):
+    content: str = Field(max_length=1024 * 1024)
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    apply: ApplyMode = "reload"
+
+
+class RecordsBody(BaseModel):
+    records: UnboundRecords
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    apply: ApplyMode = "reload"
+
+
+def require_csrf_header(request: Request) -> None:
+    if request.headers.get(CSRF_HEADER) != "1":
+        raise HTTPException(status_code=403, detail=f"missing {CSRF_HEADER} header")
+
+
+def _message(detail: Any) -> str:
+    if isinstance(detail, dict):
+        return str(detail.get("message") or detail)
+    return str(detail)
+
+
+class AgentControl:
+    def __init__(self, cfg: HubConfig, poller: Poller) -> None:
+        self.cfg = cfg
+        self.poller = poller
+
+    def node(self, name: str) -> NodeState:
+        state = self.poller.nodes.get(name)
+        if state is None:
+            raise HTTPException(status_code=404, detail=f"unknown node {name!r}")
+        if not self.cfg.control_enabled(state.config):
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"service control is not enabled for {name}: set admin_token_file "
+                    "on the node and 'auth' in hub.yaml"
+                ),
+            )
+        return state
+
+    async def call(
+        self,
+        state: NodeState,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+    ) -> Any:
+        node = state.config
+        try:
+            if state.admin_token is None:
+                assert node.admin_token_file is not None
+                state.admin_token = await asyncio.to_thread(
+                    read_secret, node.admin_token_file
+                )
+            resp = await self.poller.client(node).request(
+                method,
+                f"/api/v1/services{path}",
+                json=body,
+                headers={"Authorization": f"Bearer {state.admin_token}"},
+                timeout=CONTROL_TIMEOUT_S,
+            )
+        except ConfigError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"agent unreachable: {type(exc).__name__}: {exc}".rstrip(": "),
+            ) from exc
+
+        if resp.status_code == 401:
+            state.admin_token = None  # re-read next time in case it was rotated
+            raise HTTPException(
+                status_code=502, detail="agent rejected the admin token"
+            )
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+        if resp.is_error:
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            if resp.status_code == 404 and not isinstance(detail, dict):
+                detail = (
+                    "agent has no control API: set admin_token_file in its agent.yaml "
+                    "(install.sh --enable-control) and restart pimon-agent"
+                )
+            raise HTTPException(
+                status_code=resp.status_code,
+                detail=detail or f"agent returned HTTP {resp.status_code}",
+            )
+        return payload
+
+
+def create_router(cfg: HubConfig, poller: Poller, store: Store) -> APIRouter:
+    control = AgentControl(cfg, poller)
+    router = APIRouter(prefix="/api")
+    mutating = [Depends(require_csrf_header)]
+
+    async def audited(
+        request: Request,
+        node: str,
+        service: str,
+        action: str,
+        state: NodeState,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None,
+    ) -> Any:
+        user = request.scope.get("pimon.user")
+        try:
+            result = await control.call(state, method, path, body)
+        except HTTPException as exc:
+            log.warning(
+                "%s: %s %s on %s failed: %s",
+                user,
+                action,
+                service,
+                node,
+                _message(exc.detail),
+            )
+            await asyncio.to_thread(
+                store.audit_write,
+                user,
+                node,
+                service,
+                action,
+                False,
+                _message(exc.detail),
+            )
+            raise
+        log.info("%s: %s %s on %s ok", user, action, service, node)
+        summary = "ok"
+        if isinstance(result, dict) and "sha256" in result:
+            prev = str(result.get("previous_sha256"))[:12]
+            summary = f"sha256 {result['sha256'][:12]} (was {prev})"
+        await asyncio.to_thread(
+            store.audit_write, user, node, service, action, True, summary
+        )
+        return result
+
+    @router.get("/nodes/{name}/services")
+    async def list_services(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "")
+
+    @router.get("/nodes/{name}/services/{service}")
+    async def describe(name: str, service: ServiceName) -> Any:
+        return await control.call(control.node(name), "GET", f"/{service}")
+
+    @router.post(
+        "/nodes/{name}/services/{service}/actions/{action}", dependencies=mutating
+    )
+    async def action(
+        request: Request,
+        name: str,
+        service: ServiceName,
+        action: Action,
+        body: ActionBody | None = None,
+    ) -> Any:
+        state = control.node(name)
+        payload = {"zone": body.zone} if body and body.zone else None
+        label = f"{action} {body.zone}" if body and body.zone else action
+        return await audited(
+            request,
+            name,
+            service,
+            label,
+            state,
+            "POST",
+            f"/{service}/actions/{action}",
+            payload,
+        )
+
+    @router.get("/nodes/{name}/services/{service}/files/{file_id}")
+    async def read_file(name: str, service: ServiceName, file_id: FileId) -> Any:
+        return await control.call(
+            control.node(name), "GET", f"/{service}/files/{file_id}"
+        )
+
+    @router.put(
+        "/nodes/{name}/services/{service}/files/{file_id}", dependencies=mutating
+    )
+    async def write_file(
+        request: Request,
+        name: str,
+        service: ServiceName,
+        file_id: FileId,
+        body: FileBody,
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request,
+            name,
+            service,
+            f"edit {file_id} ({body.apply})",
+            state,
+            "PUT",
+            f"/{service}/files/{file_id}",
+            body.model_dump(),
+        )
+
+    @router.get("/nodes/{name}/services/{service}/unbound-records")
+    async def read_records(name: str, service: ServiceName) -> Any:
+        state = control.node(name)
+        f = await control.call(state, "GET", f"/{service}/files/{RECORDS_FILE}")
+        try:
+            records = parse(f["content"])
+        except UnboundParseError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "unparseable",
+                    "message": (
+                        f"{f['path']} {exc} — it was edited by hand. Fix it in the raw "
+                        "editor, or clear it there to start the Records editor afresh."
+                    ),
+                    "line": exc.line,
+                },
+            ) from exc
+        return {
+            "path": f["path"],
+            "exists": f["exists"],
+            "sha256": f["sha256"],
+            "records": records.model_dump(),
+        }
+
+    @router.put(
+        "/nodes/{name}/services/{service}/unbound-records", dependencies=mutating
+    )
+    async def write_records(
+        request: Request, name: str, service: ServiceName, body: RecordsBody
+    ) -> Any:
+        state = control.node(name)
+        payload = {
+            "content": render(body.records),
+            "expected_sha256": body.expected_sha256,
+            "apply": body.apply,
+        }
+        result = await audited(
+            request,
+            name,
+            service,
+            f"edit records ({body.apply})",
+            state,
+            "PUT",
+            f"/{service}/files/{RECORDS_FILE}",
+            payload,
+        )
+        return {**result, "records": body.records.model_dump()}
+
+    @router.get("/audit")
+    async def audit(
+        node: str | None = None,
+        service: str | None = None,
+        limit: int = Query(50, ge=1, le=200),
+    ) -> Any:
+        rows = await asyncio.to_thread(store.audit_list, node, service, limit)
+        return {"entries": rows}
+
+    return router

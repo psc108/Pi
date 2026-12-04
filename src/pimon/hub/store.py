@@ -24,7 +24,19 @@ CREATE TABLE IF NOT EXISTS samples (
     PRIMARY KEY (node, metric, ts)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS samples_ts ON samples (ts);
+CREATE TABLE IF NOT EXISTS audit (
+    id      INTEGER PRIMARY KEY,
+    ts      REAL    NOT NULL,
+    user    TEXT,
+    node    TEXT    NOT NULL,
+    service TEXT    NOT NULL,
+    action  TEXT    NOT NULL,
+    ok      INTEGER NOT NULL,
+    message TEXT
+);
+CREATE INDEX IF NOT EXISTS audit_node ON audit (node, ts);
 """
+AUDIT_LIMIT = 200
 
 MAX_POINTS = 600
 
@@ -111,6 +123,42 @@ class Store:
                 ).fetchall()
                 out[metric] = [(int(t), round(v, 3)) for t, v in rows]
         return out
+
+    def audit_write(
+        self,
+        user: str | None,
+        node: str,
+        service: str,
+        action: str,
+        ok: bool,
+        message: str,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO audit (ts, user, node, service, action, ok, message) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (time.time(), user, node, service, action, int(ok), message[:2000]),
+            )
+
+    def audit_list(
+        self, node: str | None = None, service: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT ts, user, node, service, action, ok, message FROM audit"
+        where, args = [], []
+        if node:
+            where.append("node = ?")
+            args.append(node)
+        if service:
+            where.append("service = ?")
+            args.append(service)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(min(max(limit, 1), AUDIT_LIMIT))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        keys = ("ts", "user", "node", "service", "action", "ok", "message")
+        return [dict(zip(keys, r, strict=True)) | {"ok": bool(r[5])} for r in rows]
 
     def prune(self, older_than: float) -> int:
         with self._lock, self._conn:

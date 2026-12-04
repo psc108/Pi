@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pimon import __version__
 from pimon.hub.auth import BasicAuthMiddleware
 from pimon.hub.config import HubConfig
+from pimon.hub.control import create_router
 from pimon.hub.poller import NodeState, Poller
 from pimon.hub.store import Store
 
@@ -20,7 +21,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 MAX_HISTORY_MINUTES = 60 * 24 * 31
 
 
-def _summary(state: NodeState) -> dict[str, Any]:
+def _summary(state: NodeState, control: bool = False) -> dict[str, Any]:
     m = state.metrics or {}
     info = state.info or {}
     power = m.get("power") or {}
@@ -46,6 +47,7 @@ def _summary(state: NodeState) -> dict[str, Any]:
         "updates": (system.get("updates") or {}).get("count"),
         "failed_units": len(system.get("failed_units") or []),
         "reboot_required": system.get("reboot_required"),
+        "control": control,
     }
 
 
@@ -93,14 +95,17 @@ def create_app(
         return {
             "poll_interval_s": cfg.poll_interval_s,
             "server_time": time.time(),
-            "nodes": [_summary(s) for s in poller.nodes.values()],
+            "nodes": [
+                _summary(s, cfg.control_enabled(s.config))
+                for s in poller.nodes.values()
+            ],
         }
 
     @app.get("/api/nodes/{name}")
     def node_detail(name: str) -> dict[str, Any]:
         state = _node(name)
         return {
-            "summary": _summary(state),
+            "summary": _summary(state, cfg.control_enabled(state.config)),
             "info": state.info,
             "metrics": state.metrics,
         }
@@ -122,5 +127,6 @@ def create_app(
             "series": store.history(name, wanted, since),
         }
 
+    app.include_router(create_router(cfg, poller, store))
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="ui")
     return app

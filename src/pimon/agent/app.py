@@ -1,20 +1,65 @@
 from __future__ import annotations
 
+import logging
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, Protocol
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Path, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
 
 from pimon import __version__
 from pimon.agent.collectors import Sampler
+from pimon.helper.protocol import ERROR_STATUS, HelperError
 
+log = logging.getLogger("pimon.agent.control")
 _bearer = HTTPBearer(auto_error=False)
 
+NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
+ServiceName = Annotated[str, Path(pattern=NAME_PATTERN)]
+FileId = Annotated[str, Path(pattern=NAME_PATTERN)]
+Action = Annotated[str, Path(pattern=r"^[a-z_]{1,32}$")]
 
-def create_app(sampler: Sampler, token: str, manage_sampler: bool = True) -> FastAPI:
+
+class HelperLike(Protocol):
+    def call(self, request: dict[str, Any]) -> Any: ...
+
+
+class ActionRequest(BaseModel):
+    zone: str | None = Field(default=None, max_length=253)
+
+
+class WriteRequest(BaseModel):
+    content: str = Field(max_length=1024 * 1024)
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    apply: Literal["none", "reload", "restart"] = "reload"
+
+
+def _token_check(expected: str) -> Callable[..., None]:
+    def check(
+        creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    ) -> None:
+        if creds is None or not secrets.compare_digest(
+            creds.credentials.encode(), expected.encode()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="invalid or missing bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    return check
+
+
+def create_app(
+    sampler: Sampler,
+    token: str,
+    manage_sampler: bool = True,
+    admin_token: str | None = None,
+    helper: HelperLike | None = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if manage_sampler:
@@ -23,17 +68,8 @@ def create_app(sampler: Sampler, token: str, manage_sampler: bool = True) -> Fas
         if manage_sampler:
             sampler.stop()
 
-    def require_token(
-        creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
-    ) -> None:
-        if creds is None or not secrets.compare_digest(
-            creds.credentials.encode(), token.encode()
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="invalid or missing bearer token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+    require_token = _token_check(token)
+    control = admin_token is not None and helper is not None
 
     app = FastAPI(
         title="pimon agent",
@@ -50,10 +86,68 @@ def create_app(sampler: Sampler, token: str, manage_sampler: bool = True) -> Fas
 
     @app.get("/api/v1/info", dependencies=[Depends(require_token)])
     def info() -> dict[str, Any]:
-        return {"agent_version": __version__, **sampler.info}
+        return {
+            "agent_version": __version__,
+            "control_enabled": control,
+            **sampler.info,
+        }
 
     @app.get("/api/v1/metrics", dependencies=[Depends(require_token)])
     def metrics() -> dict[str, Any]:
         return sampler.snapshot()
+
+    if not control:
+        return app
+    assert admin_token is not None and helper is not None
+    require_admin = _token_check(admin_token)
+
+    # Sync handlers: helper calls block (validation + restart can take seconds),
+    # so FastAPI runs them in its threadpool.
+    def call(request: dict[str, Any]) -> Any:
+        try:
+            return helper.call(request)
+        except HelperError as exc:
+            raise HTTPException(
+                status_code=ERROR_STATUS[exc.code],
+                detail={"code": exc.code, "message": exc.message, **exc.detail},
+            ) from exc
+
+    admin = [Depends(require_admin)]
+
+    @app.get("/api/v1/services", dependencies=admin)
+    def list_services() -> Any:
+        return call({"op": "list_services"})
+
+    @app.get("/api/v1/services/{name}", dependencies=admin)
+    def describe(name: ServiceName) -> Any:
+        return call({"op": "describe", "service": name})
+
+    @app.post("/api/v1/services/{name}/actions/{action}", dependencies=admin)
+    def action(
+        name: ServiceName, action: Action, body: ActionRequest | None = None
+    ) -> Any:
+        log.info("service %s: action %s requested", name, action)
+        req: dict[str, Any] = {"op": "action", "service": name, "action": action}
+        if body and body.zone is not None:
+            req["zone"] = body.zone
+        return call(req)
+
+    @app.get("/api/v1/services/{name}/files/{file_id}", dependencies=admin)
+    def read_file(name: ServiceName, file_id: FileId) -> Any:
+        return call({"op": "read_file", "service": name, "file": file_id})
+
+    @app.put("/api/v1/services/{name}/files/{file_id}", dependencies=admin)
+    def write_file(name: ServiceName, file_id: FileId, body: WriteRequest) -> Any:
+        log.info("service %s: write %s (apply=%s)", name, file_id, body.apply)
+        return call(
+            {
+                "op": "write_file",
+                "service": name,
+                "file": file_id,
+                "content": body.content,
+                "expected_sha256": body.expected_sha256,
+                "apply": body.apply,
+            }
+        )
 
     return app

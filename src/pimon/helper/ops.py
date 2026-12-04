@@ -1,0 +1,541 @@
+"""Operations the privileged helper performs, each bounded by HelperConfig."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import logging
+import os
+import re
+import stat
+import subprocess
+import time
+from collections.abc import Callable, Iterator, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from pimon.helper.config import HelperConfig, ServiceConfig
+from pimon.helper.protocol import HelperError
+
+log = logging.getLogger(__name__)
+
+Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
+
+LIFECYCLE_ACTIONS = ("start", "stop", "restart", "reload")
+UNBOUND_ACTIONS = ("flush_all", "flush_zone")
+APPLY_MODES = ("none", "reload", "restart")
+_SHOW_PROPS = (
+    "Description",
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "UnitFileState",
+    "MainPID",
+    "NRestarts",
+    "ActiveEnterTimestamp",
+)
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_ZONE_RE = re.compile(
+    r"^(?:\.|(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?\.)*"
+    r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?\.?)$"
+)
+_STATS_PREFIXES = ("total.", "time.", "num.", "mem.", "unwanted.", "msg.", "rrset.")
+_MAX_STATS = 400
+_MAX_OUTPUT = 8000
+# systemd gives socket-activated services a minimal environment; pin it anyway.
+_ENV = {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG": "C.UTF-8",
+    "SYSTEMD_COLORS": "0",
+    "SYSTEMD_PAGER": "",
+}
+
+
+def run_command(cmd: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(cmd),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=_ENV,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _clip(text: str) -> str:
+    text = text.strip()
+    return text if len(text) <= _MAX_OUTPUT else "…" + text[-_MAX_OUTPUT:]
+
+
+def parse_systemctl_show(text: str) -> dict[str, Any]:
+    props: dict[str, str] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            props[key] = value
+
+    def as_int(key: str) -> int | None:
+        try:
+            return int(props.get(key, ""))
+        except ValueError:
+            return None
+
+    since: float | None = None
+    ts = props.get("ActiveEnterTimestamp", "")
+    if ts.startswith("@"):
+        with contextlib.suppress(ValueError):
+            since = float(ts[1:]) or None
+    main_pid = as_int("MainPID")
+    return {
+        "description": props.get("Description") or None,
+        "load_state": props.get("LoadState") or "unknown",
+        "active_state": props.get("ActiveState") or "unknown",
+        "sub_state": props.get("SubState") or None,
+        "unit_file_state": props.get("UnitFileState") or None,
+        "main_pid": main_pid or None,
+        "n_restarts": as_int("NRestarts"),
+        "active_since": since,
+    }
+
+
+def parse_unbound_stats(text: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or not key.startswith(_STATS_PREFIXES):
+            continue
+        try:
+            out[key] = float(value)
+        except ValueError:
+            continue
+        if len(out) >= _MAX_STATS:
+            break
+    return out
+
+
+class Helper:
+    def __init__(
+        self,
+        cfg: HelperConfig,
+        runner: Runner = run_command,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.cfg = cfg
+        self._run_cmd = runner
+        self._sleep = sleep
+
+    # ------------------------------------------------------------ dispatch
+
+    def handle(self, request: Any) -> dict[str, Any]:
+        try:
+            if not isinstance(request, dict):
+                raise HelperError("invalid", "request must be a JSON object")
+            op = request.get("op")
+            handler = {
+                "list_services": self._op_list,
+                "describe": self._op_describe,
+                "action": self._op_action,
+                "read_file": self._op_read_file,
+                "write_file": self._op_write_file,
+            }.get(op if isinstance(op, str) else "")
+            if handler is None:
+                raise HelperError("invalid", f"unknown op {op!r}")
+            return {"ok": True, "result": handler(request)}
+        except HelperError as exc:
+            return exc.to_response()
+        except Exception:  # noqa: BLE001 - never leave the caller without an answer
+            log.exception("helper request failed")
+            return HelperError(
+                "internal", "internal helper error; see journal"
+            ).to_response()
+
+    # ------------------------------------------------------------ lookups
+
+    def _service(self, request: dict[str, Any]) -> tuple[str, ServiceConfig]:
+        name = request.get("service")
+        svc = self.cfg.services.get(name) if isinstance(name, str) else None
+        if svc is None:
+            raise HelperError(
+                "not_found", f"service {name!r} is not managed on this node"
+            )
+        return name, svc  # type: ignore[return-value]
+
+    @staticmethod
+    def _file(svc: ServiceConfig, request: dict[str, Any]) -> tuple[str, Path]:
+        file_id = request.get("file")
+        path = svc.config_files.get(file_id) if isinstance(file_id, str) else None
+        if path is None:
+            raise HelperError("not_found", f"config file {file_id!r} is not managed")
+        return file_id, path  # type: ignore[return-value]
+
+    @staticmethod
+    def actions(svc: ServiceConfig) -> list[str]:
+        extra = list(UNBOUND_ACTIONS) if svc.kind == "unbound" else []
+        return [*LIFECYCLE_ACTIONS, *extra]
+
+    # ------------------------------------------------------------ commands
+
+    def _run(
+        self, cmd: Sequence[str], timeout: float = 60.0
+    ) -> subprocess.CompletedProcess[str]:
+        try:
+            return self._run_cmd(cmd, timeout)
+        except FileNotFoundError as exc:
+            raise HelperError("failed", f"command not found: {cmd[0]}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise HelperError(
+                "timeout", f"{' '.join(cmd)} timed out after {timeout:.0f}s"
+            ) from exc
+
+    @staticmethod
+    def _output(proc: subprocess.CompletedProcess[str]) -> str:
+        return _clip(
+            "\n".join(p for p in (proc.stdout, proc.stderr) if p and p.strip())
+        )
+
+    def status(self, svc: ServiceConfig) -> dict[str, Any]:
+        proc = self._run(
+            [
+                "systemctl",
+                "show",
+                svc.unit,
+                "--timestamp=unix",
+                "--property=" + ",".join(_SHOW_PROPS),
+            ],
+            15.0,
+        )
+        return {"unit": svc.unit, **parse_systemctl_show(proc.stdout)}
+
+    def _journal(self, svc: ServiceConfig) -> str:
+        with contextlib.suppress(HelperError):
+            proc = self._run(
+                [
+                    "journalctl",
+                    "-u",
+                    svc.unit,
+                    "-n",
+                    "25",
+                    "--no-pager",
+                    "-o",
+                    "short-iso",
+                ],
+                15.0,
+            )
+            return self._output(proc)
+        return ""
+
+    def _wait_active(self, svc: ServiceConfig) -> dict[str, Any]:
+        """Let the unit settle, then insist it is still running."""
+        self._sleep(svc.settle_s)
+        st = self.status(svc)
+        if st["active_state"] != "active":
+            raise HelperError(
+                "failed",
+                f"{svc.unit} is {st['active_state']} after the change",
+                {"status": st, "journal": self._journal(svc)},
+            )
+        return st
+
+    def _systemctl(self, svc: ServiceConfig, verb: str) -> str:
+        cmd = (
+            svc.effective_reload_command()
+            if verb == "reload"
+            else ["systemctl", verb, svc.unit]
+        )
+        proc = self._run(cmd, 120.0)
+        if proc.returncode != 0:
+            raise HelperError(
+                "failed",
+                f"{' '.join(cmd)} exited {proc.returncode}",
+                {"output": self._output(proc), "journal": self._journal(svc)},
+            )
+        return self._output(proc)
+
+    def _unbound_control(
+        self, svc: ServiceConfig, *args: str, timeout: float = 30.0
+    ) -> str:
+        proc = self._run([*svc.control_command, *args], timeout)
+        if proc.returncode != 0:
+            raise HelperError(
+                "failed",
+                f"unbound-control {args[0]} failed (is remote-control enabled?)",
+                {"output": self._output(proc)},
+            )
+        return self._output(proc)
+
+    def stats(self, svc: ServiceConfig) -> dict[str, Any]:
+        try:
+            out = self._unbound_control(svc, "stats_noreset", timeout=15.0)
+        except HelperError as exc:
+            return {
+                "available": False,
+                "error": exc.message,
+                "output": exc.detail.get("output"),
+            }
+        return {"available": True, "values": parse_unbound_stats(out)}
+
+    # ------------------------------------------------------------ ops
+
+    def _describe(
+        self, name: str, svc: ServiceConfig, with_stats: bool
+    ) -> dict[str, Any]:
+        st = self.status(svc)
+        out: dict[str, Any] = {
+            "name": name,
+            "kind": svc.kind,
+            "unit": svc.unit,
+            "status": st,
+            "actions": self.actions(svc),
+            "files": {fid: str(p) for fid, p in svc.config_files.items()},
+            "validates": svc.effective_validate_command() is not None,
+        }
+        if with_stats and svc.kind == "unbound":
+            out["stats"] = (
+                self.stats(svc)
+                if st["active_state"] == "active"
+                else {"available": False, "error": "unbound is not running"}
+            )
+        return out
+
+    def _op_list(self, _: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "services": [
+                self._describe(name, svc, with_stats=False)
+                for name, svc in self.cfg.services.items()
+            ]
+        }
+
+    def _op_describe(self, request: dict[str, Any]) -> dict[str, Any]:
+        name, svc = self._service(request)
+        return self._describe(name, svc, with_stats=True)
+
+    def _op_action(self, request: dict[str, Any]) -> dict[str, Any]:
+        name, svc = self._service(request)
+        action = request.get("action")
+        if action not in self.actions(svc):
+            raise HelperError("invalid", f"action {action!r} not available for {name}")
+        with self._lock():
+            if action in LIFECYCLE_ACTIONS:
+                output = self._systemctl(svc, action)
+                st = self.status(svc) if action == "stop" else self._wait_active(svc)
+            elif action == "flush_all":
+                # Flushing the root zone drops every cached rrset and message.
+                output = self._unbound_control(svc, "flush_zone", ".")
+                st = self.status(svc)
+            else:
+                zone = request.get("zone")
+                if (
+                    not isinstance(zone, str)
+                    or len(zone) > 253
+                    or not _ZONE_RE.match(zone)
+                ):
+                    raise HelperError("invalid", f"invalid zone name {zone!r}")
+                output = self._unbound_control(svc, "flush_zone", zone)
+                st = self.status(svc)
+        log.info("action %s on %s: ok", action, name)
+        return {"action": action, "output": output, "status": st}
+
+    def _op_read_file(self, request: dict[str, Any]) -> dict[str, Any]:
+        _, svc = self._service(request)
+        file_id, path = self._file(svc, request)
+        data = self._read(path)
+        try:
+            content = (data or b"").decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HelperError("invalid", f"{path} is not UTF-8 text") from exc
+        return {
+            "file": file_id,
+            "path": str(path),
+            "exists": data is not None,
+            "content": content,
+            "sha256": sha256(data or b""),
+        }
+
+    def _op_write_file(self, request: dict[str, Any]) -> dict[str, Any]:
+        name, svc = self._service(request)
+        file_id, path = self._file(svc, request)
+        content = request.get("content")
+        expected = request.get("expected_sha256")
+        apply = request.get("apply", "reload")
+        if not isinstance(content, str):
+            raise HelperError("invalid", "content must be a string")
+        if expected is not None and (
+            not isinstance(expected, str) or not _SHA_RE.match(expected)
+        ):
+            raise HelperError(
+                "invalid", "expected_sha256 must be 64 lowercase hex chars"
+            )
+        if apply not in APPLY_MODES:
+            raise HelperError(
+                "invalid", f"apply must be one of {', '.join(APPLY_MODES)}"
+            )
+        data = content.replace("\r\n", "\n").encode("utf-8")
+        if data and not data.endswith(b"\n"):
+            data += b"\n"
+        if len(data) > self.cfg.max_file_bytes:
+            raise HelperError(
+                "invalid", f"file exceeds {self.cfg.max_file_bytes} bytes"
+            )
+        if b"\x00" in data:
+            raise HelperError("invalid", "file contains NUL bytes")
+
+        with self._lock():
+            old = self._read(path)
+            current = sha256(old or b"")
+            if expected is not None and expected != current:
+                raise HelperError(
+                    "conflict",
+                    f"{path} changed since it was read",
+                    {"current_sha256": current},
+                )
+            backup = self._backup(name, file_id, old) if old is not None else None
+            self._atomic_write(path, data)
+            log.info(
+                "wrote %s for %s (%d bytes, backup %s)", path, name, len(data), backup
+            )
+
+            try:
+                validation = self._validate(svc)
+            except HelperError:
+                self._restore(path, old)
+                log.warning("validation rejected new %s; restored previous", path)
+                raise
+
+            applied: dict[str, Any] = {"mode": apply}
+            if apply != "none":
+                try:
+                    applied.update(self._apply(svc, apply))
+                except HelperError as exc:
+                    self._restore(path, old)
+                    recovery = self._recover(svc)
+                    log.error("%s failed after writing %s; rolled back", apply, path)
+                    raise HelperError(
+                        "failed",
+                        f"{exc.message}; previous config restored",
+                        {**exc.detail, "rolled_back": True, "recovery": recovery},
+                    ) from exc
+
+        return {
+            "file": file_id,
+            "path": str(path),
+            "sha256": sha256(data),
+            "previous_sha256": current,
+            "changed": data != (old or b""),
+            "backup": str(backup) if backup else None,
+            "validation": validation,
+            "applied": applied,
+        }
+
+    # ------------------------------------------------------------ write path
+
+    def _validate(self, svc: ServiceConfig) -> dict[str, Any]:
+        cmd = svc.effective_validate_command()
+        if cmd is None:
+            return {"ran": False}
+        proc = self._run(cmd, 60.0)
+        output = self._output(proc)
+        if proc.returncode != 0:
+            raise HelperError(
+                "rejected",
+                "new config failed validation; nothing was changed",
+                {"command": " ".join(cmd), "output": output},
+            )
+        return {"ran": True, "command": " ".join(cmd), "output": output}
+
+    def _apply(self, svc: ServiceConfig, mode: str) -> dict[str, Any]:
+        if mode == "reload" and self.status(svc)["active_state"] != "active":
+            # Reloading a stopped unit fails; the file is in place for its next start.
+            return {
+                "skipped": f"{svc.unit} is not running; change takes effect on start"
+            }
+        output = self._systemctl(svc, mode)
+        return {"output": output, "status": self._wait_active(svc)}
+
+    def _recover(self, svc: ServiceConfig) -> dict[str, Any]:
+        """After restoring the old file, bring the service back on it."""
+        try:
+            self._systemctl(svc, "restart")
+            return {"ok": True, "status": self._wait_active(svc)}
+        except HelperError as exc:
+            log.error("recovery restart of %s failed: %s", svc.unit, exc.message)
+            return {"ok": False, "error": exc.message, **exc.detail}
+
+    @staticmethod
+    def _read(path: Path) -> bytes | None:
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            raise HelperError(
+                "invalid", f"{path} is not a regular file (symlinks are refused)"
+            )
+        return path.read_bytes()
+
+    @staticmethod
+    def _atomic_write(path: Path, data: bytes) -> None:
+        parent = path.parent
+        if not parent.is_dir():
+            raise HelperError("failed", f"directory {parent} does not exist")
+        try:
+            old = path.lstat()
+            mode, uid, gid = stat.S_IMODE(old.st_mode), old.st_uid, old.st_gid
+        except FileNotFoundError:
+            mode, uid, gid = 0o644, -1, -1
+        tmp = parent / f".{path.name}.pimon-tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, data)
+            os.fchmod(fd, mode)
+            if uid != -1 and os.geteuid() == 0:
+                os.fchown(fd, uid, gid)
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            tmp.unlink(missing_ok=True)
+            raise
+        os.close(fd)
+        os.replace(tmp, path)
+        dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+    def _restore(self, path: Path, old: bytes | None) -> None:
+        if old is None:
+            path.unlink(missing_ok=True)
+        else:
+            self._atomic_write(path, old)
+
+    def _backup(self, service: str, file_id: str, data: bytes) -> Path:
+        directory = self.cfg.backup_dir / service
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+        dest = directory / f"{file_id}.{stamp}.conf"
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        # Timestamps sort lexically, so the oldest come first.
+        old = sorted(directory.glob(f"{file_id}.*.conf"))
+        for stale in old[: max(0, len(old) - self.cfg.backups_keep)]:
+            stale.unlink(missing_ok=True)
+        return dest
+
+    @contextlib.contextmanager
+    def _lock(self) -> Iterator[None]:
+        """Serialise state-changing requests (systemd may run several helpers)."""
+        self.cfg.backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(self.cfg.backup_dir / ".lock", "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)

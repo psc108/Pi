@@ -200,3 +200,175 @@ def test_config_rejects_duplicates(tmp_path: Path) -> None:
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+ADMIN = "a" * 40
+PW = "a-long-test-password"
+RECORDS_TEXT = (
+    "# Managed by pimon\nserver:\n"
+    '    local-data: "nas.lan. 3600 IN A 192.168.1.20"\n'
+)
+
+
+def _control_config(tmp_path: Path, auth: bool = True) -> HubConfig:
+    token_file = tmp_path / "pi1.token"
+    token_file.write_text(TOKEN)
+    admin_file = tmp_path / "pi1.admin.token"
+    admin_file.write_text(ADMIN)
+    extra: dict = {}
+    if auth:
+        extra["auth"] = {"username": "admin", "password_hash": hash_password(PW)}
+    return HubConfig.model_validate(
+        {
+            "database": str(tmp_path / "hub.db"),
+            "poll_interval_s": 60,
+            "nodes": [
+                {
+                    "name": "pi1",
+                    "url": "http://pi1:9101",
+                    "token_file": str(token_file),
+                    "admin_token_file": str(admin_file),
+                }
+            ],
+            **extra,
+        }
+    )
+
+
+def _control_transport(seen: list[httpx.Request]) -> httpx.MockTransport:
+    import json
+
+    files = {"records": RECORDS_TEXT}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path in ("/api/v1/metrics", "/api/v1/info"):
+            return httpx.Response(200, json={**SNAPSHOT, "timestamp": time.time()})
+        seen.append(request)
+        if request.headers.get("authorization") != f"Bearer {ADMIN}":
+            return httpx.Response(401)
+        if path == "/api/v1/services/unbound/actions/restart":
+            return httpx.Response(200, json={"action": "restart", "output": ""})
+        if path == "/api/v1/services/unbound/actions/stop":
+            detail = {"code": "failed", "message": "systemctl stop exited 1"}
+            return httpx.Response(502, json={"detail": detail})
+        if path.startswith("/api/v1/services/unbound/files/"):
+            fid = path.rsplit("/", 1)[1]
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "file": fid,
+                        "path": f"/etc/unbound/unbound.conf.d/pimon-{fid}.conf",
+                        "exists": True,
+                        "content": files.get(fid, ""),
+                        "sha256": "0" * 64,
+                    },
+                )
+            body = json.loads(request.content)
+            files[fid] = body["content"]
+            return httpx.Response(
+                200, json={"sha256": "1" * 64, "previous_sha256": "0" * 64}
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    return httpx.MockTransport(handler)
+
+
+def _basic() -> dict[str, str]:
+    cred = base64.b64encode(f"admin:{PW}".encode()).decode()
+    return {"Authorization": f"Basic {cred}"}
+
+
+def test_control_disabled_without_hub_auth(tmp_path: Path) -> None:
+    seen: list[httpx.Request] = []
+    app = create_app(
+        _control_config(tmp_path, auth=False), transport=_control_transport(seen)
+    )
+    with TestClient(app) as client:
+        assert client.get("/api/nodes").json()["nodes"][0]["control"] is False
+        r = client.get("/api/nodes/pi1/services")
+        assert r.status_code == 404 and "auth" in r.json()["detail"]
+    assert seen == []
+
+
+def test_control_proxy_csrf_and_audit(tmp_path: Path) -> None:
+    seen: list[httpx.Request] = []
+    app = create_app(_control_config(tmp_path), transport=_control_transport(seen))
+    h = _basic()
+    csrf = {**h, "X-Pimon-Request": "1"}
+    with TestClient(app) as client:
+        assert client.get("/api/nodes", headers=h).json()["nodes"][0]["control"]
+
+        # Missing CSRF header: refused before reaching the agent.
+        r = client.post("/api/nodes/pi1/services/unbound/actions/restart", headers=h)
+        assert r.status_code == 403 and seen == []
+
+        r = client.post("/api/nodes/pi1/services/unbound/actions/restart", headers=csrf)
+        assert r.status_code == 200
+        assert seen[-1].headers["authorization"] == f"Bearer {ADMIN}"
+
+        r = client.post("/api/nodes/pi1/services/unbound/actions/stop", headers=csrf)
+        assert r.status_code == 502
+        assert r.json()["detail"]["code"] == "failed"
+
+        rec = client.get("/api/nodes/pi1/services/unbound/unbound-records", headers=h)
+        assert rec.status_code == 200
+        body = rec.json()
+        assert body["records"]["records"][0]["name"] == "nas.lan."
+        body["records"]["records"].append(
+            {"name": "pi.lan", "type": "A", "value": "192.168.1.182", "ptr": True}
+        )
+        r = client.put(
+            "/api/nodes/pi1/services/unbound/unbound-records",
+            headers=csrf,
+            json={
+                "records": body["records"],
+                "expected_sha256": body["sha256"],
+                "apply": "reload",
+            },
+        )
+        assert r.status_code == 200, r.text
+        sent = seen[-1].content.decode()
+        assert "pi.lan. 3600 IN A 192.168.1.182" in sent
+        assert "local-data-ptr" in sent
+
+        # Form values are validated by the hub before anything is sent.
+        before = len(seen)
+        bad = {"records": [{"name": "x.lan", "type": "A", "value": "1.2.3.4\nx"}]}
+        r = client.put(
+            "/api/nodes/pi1/services/unbound/unbound-records",
+            headers=csrf,
+            json={"records": bad},
+        )
+        assert r.status_code == 422 and len(seen) == before
+
+        audit = client.get("/api/audit?node=pi1", headers=h).json()["entries"]
+        assert [(e["action"], e["ok"]) for e in audit] == [
+            ("edit records (reload)", True),
+            ("stop", False),
+            ("restart", True),
+        ]
+        assert all(e["user"] == "admin" for e in audit)
+
+        # The agent lacking a control API gets a clear message.
+        r = client.get("/api/nodes/pi1/services", headers=h)
+        assert r.status_code == 404 and "admin_token_file" in r.json()["detail"]
+
+
+def test_control_unparseable_records(tmp_path: Path) -> None:
+    global RECORDS_TEXT
+    seen: list[httpx.Request] = []
+    original = RECORDS_TEXT
+    RECORDS_TEXT = 'server:\n    include: "/etc/x"\n'
+    try:
+        app = create_app(_control_config(tmp_path), transport=_control_transport(seen))
+        with TestClient(app) as client:
+            r = client.get(
+                "/api/nodes/pi1/services/unbound/unbound-records", headers=_basic()
+            )
+            assert r.status_code == 422
+            assert r.json()["detail"]["code"] == "unparseable"
+            assert r.json()["detail"]["line"] == 2
+    finally:
+        RECORDS_TEXT = original

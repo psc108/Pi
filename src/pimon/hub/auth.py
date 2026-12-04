@@ -56,7 +56,11 @@ class BasicAuthMiddleware(BaseHTTPMiddleware):
         self._verified: str | None = None
 
     async def dispatch(self, request: Request, call_next: object) -> Response:
-        if request.url.path in _OPEN_PATHS or self._authorised(request):
+        if request.url.path in _OPEN_PATHS:
+            return await call_next(request)  # type: ignore[operator]
+        if self._authorised(request):
+            # Shared scope, so endpoints can attribute actions (audit log).
+            request.scope["pimon.user"] = self.username
             return await call_next(request)  # type: ignore[operator]
         return PlainTextResponse(
             "authentication required",

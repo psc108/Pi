@@ -22,6 +22,8 @@ nodes:
   - name: pi-01
     url: http://192.168.1.50:9101
     token_file: /etc/pimon/tokens/pi-01.token
+    # Service control (unbound etc.). Needs 'auth' above to be set too.
+    # admin_token_file: /etc/pimon/tokens/pi-01.admin.token
   # - name: pi-02
   #   url: https://pi-02.lan:9101
   #   token_file: /etc/pimon/tokens/pi-02.token

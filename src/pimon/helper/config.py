@@ -1,0 +1,99 @@
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from pimon.common import ConfigError, load_yaml
+
+DEFAULT_CONFIG_PATH = Path("/etc/pimon/helper.yaml")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_UNIT_RE = re.compile(r"^[A-Za-z0-9:_.@-]{1,128}\.service$")
+
+
+class ServiceConfig(BaseModel):
+    """One service the helper may control. Nothing outside this list is reachable."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["generic", "unbound"] = "generic"
+    unit: str
+    # file id -> absolute path. Only these files can be read or replaced.
+    config_files: dict[str, Path] = Field(default_factory=dict)
+    # Run after a new file is written; non-zero exit rejects the change.
+    # Default: unbound-checkconf for kind unbound, no validation for generic.
+    validate_command: list[str] | None = None
+    # Default: systemctl reload <unit>.
+    reload_command: list[str] | None = None
+    # unbound kind only: used for cache flushes and statistics.
+    control_command: list[str] = Field(default_factory=lambda: ["unbound-control"])
+    # How long the unit must stay active after start/restart/reload.
+    settle_s: float = Field(default=2.0, ge=0.0, le=60.0)
+
+    @field_validator("unit")
+    @classmethod
+    def _unit(cls, v: str) -> str:
+        if not _UNIT_RE.match(v):
+            raise ValueError("unit must be a systemd service name ending in .service")
+        return v
+
+    @field_validator("config_files")
+    @classmethod
+    def _files(cls, v: dict[str, Path]) -> dict[str, Path]:
+        for file_id, path in v.items():
+            if not NAME_RE.match(file_id):
+                raise ValueError(
+                    f"config file id {file_id!r} must match {NAME_RE.pattern}"
+                )
+            if not path.is_absolute():
+                raise ValueError(f"config file {file_id}: path must be absolute")
+        return v
+
+    @field_validator("validate_command", "reload_command", "control_command")
+    @classmethod
+    def _cmd(cls, v: list[str] | None) -> list[str] | None:
+        if v is not None and (not v or not all(isinstance(a, str) and a for a in v)):
+            raise ValueError("command must be a non-empty list of strings")
+        return v
+
+    def effective_validate_command(self) -> list[str] | None:
+        if self.validate_command is not None:
+            return self.validate_command
+        return ["unbound-checkconf"] if self.kind == "unbound" else None
+
+    def effective_reload_command(self) -> list[str]:
+        return self.reload_command or ["systemctl", "reload", self.unit]
+
+
+class HelperConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Unix user allowed to connect besides root (the agent's service user).
+    client_user: str = "pimon"
+    backup_dir: Path = Path("/var/lib/pimon-helper/backups")
+    backups_keep: int = Field(default=20, ge=1, le=1000)
+    max_file_bytes: int = Field(default=256 * 1024, ge=1024, le=1024 * 1024)
+    services: dict[str, ServiceConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _names(self) -> HelperConfig:
+        for name in self.services:
+            if not NAME_RE.match(name):
+                raise ValueError(f"service name {name!r} must match {NAME_RE.pattern}")
+        return self
+
+    @classmethod
+    def load(cls, path: Path) -> HelperConfig:
+        try:
+            return cls.model_validate(load_yaml(path))
+        except ValidationError as exc:
+            raise ConfigError(f"invalid helper config {path}:\n{exc}") from exc

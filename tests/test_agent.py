@@ -140,3 +140,137 @@ def test_agent_api_requires_token() -> None:
         assert ok.json() == {"cpu": {"percent": 12.5}}
         info = client.get("/api/v1/info", headers={"Authorization": f"Bearer {TOKEN}"})
         assert info.json()["hostname"] == "pi-test"
+
+
+ADMIN = "a" * 40
+
+
+class RecordingHelper:
+    def __init__(self, error: Any = None) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.error = error
+
+    def call(self, request: dict[str, Any]) -> Any:
+        self.requests.append(request)
+        if self.error:
+            raise self.error
+        return {"echo": request}
+
+
+def test_control_api_absent_without_admin_token() -> None:
+    app = create_app(FakeSampler(), TOKEN, manage_sampler=False)  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        auth = {"Authorization": f"Bearer {TOKEN}"}
+        assert client.get("/api/v1/services", headers=auth).status_code == 404
+        assert (
+            client.get("/api/v1/info", headers=auth).json()["control_enabled"] is False
+        )
+
+
+def test_control_api_needs_admin_token_and_relays() -> None:
+    helper = RecordingHelper()
+    app = create_app(
+        FakeSampler(),  # type: ignore[arg-type]
+        TOKEN,
+        manage_sampler=False,
+        admin_token=ADMIN,
+        helper=helper,
+    )
+    admin = {"Authorization": f"Bearer {ADMIN}"}
+    with TestClient(app) as client:
+        # The monitoring token must not unlock control.
+        read_only = {"Authorization": f"Bearer {TOKEN}"}
+        assert client.get("/api/v1/services", headers=read_only).status_code == 401
+        assert client.get("/api/v1/services").status_code == 401
+        assert client.get("/api/v1/services", headers=admin).status_code == 200
+
+        r = client.post(
+            "/api/v1/services/unbound/actions/flush_zone",
+            headers=admin,
+            json={"zone": "lan."},
+        )
+        assert r.status_code == 200
+        assert helper.requests[-1] == {
+            "op": "action",
+            "service": "unbound",
+            "action": "flush_zone",
+            "zone": "lan.",
+        }
+        r = client.put(
+            "/api/v1/services/unbound/files/custom",
+            headers=admin,
+            json={"content": "x\n", "apply": "restart"},
+        )
+        assert r.status_code == 200
+        assert helper.requests[-1]["apply"] == "restart"
+        # Path parameters are pattern-checked before reaching the helper.
+        bad = client.get("/api/v1/services/..%2Fetc", headers=admin)
+        assert bad.status_code in (404, 422)
+        r = client.put(
+            "/api/v1/services/unbound/files/custom",
+            headers=admin,
+            json={"content": "x", "apply": "reboot"},
+        )
+        assert r.status_code == 422
+
+
+def test_control_api_maps_helper_errors() -> None:
+    from pimon.helper.protocol import HelperError
+
+    err = HelperError("rejected", "bad config", {"output": "line 3"})
+    app = create_app(
+        FakeSampler(),  # type: ignore[arg-type]
+        TOKEN,
+        manage_sampler=False,
+        admin_token=ADMIN,
+        helper=RecordingHelper(err),
+    )
+    with TestClient(app) as client:
+        r = client.get(
+            "/api/v1/services/unbound", headers={"Authorization": f"Bearer {ADMIN}"}
+        )
+        assert r.status_code == 422
+        assert r.json()["detail"] == {
+            "code": "rejected",
+            "message": "bad config",
+            "output": "line 3",
+        }
+
+
+def test_helper_client_over_unix_socket(tmp_path: Any) -> None:
+    """Real socket round trip: HelperClient <-> a server speaking the protocol."""
+    import json
+    import socket
+    import threading
+
+    from pimon.helper.protocol import HelperClient, HelperError
+
+    path = tmp_path / "h.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen(2)
+
+    def serve() -> None:
+        for reply in (
+            {"ok": True, "result": {"pong": True}},
+            {"ok": False, "code": "conflict", "message": "changed", "detail": {}},
+        ):
+            conn, _ = server.accept()
+            with conn:
+                req = json.loads(conn.makefile("rb").readline())
+                assert req["op"] == "ping"
+                conn.sendall(json.dumps(reply).encode() + b"\n")
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    client = HelperClient(path, timeout=5)
+    assert client.call({"op": "ping"}) == {"pong": True}
+    with pytest.raises(HelperError) as exc:
+        client.call({"op": "ping"})
+    assert exc.value.code == "conflict"
+    t.join(5)
+    server.close()
+
+    with pytest.raises(HelperError) as exc:
+        HelperClient(tmp_path / "missing.sock").call({"op": "ping"})
+    assert exc.value.code == "unavailable"

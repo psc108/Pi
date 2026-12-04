@@ -14,11 +14,12 @@ DRY_RUN=0
 WHEELHOUSE=""
 ALLOW_FROM=""
 FIREWALL=1
+ENABLE_CONTROL=0
 
 usage() {
     cat <<EOF
 Usage: sudo $(basename "$0") --role agent|hub [--allow-from ADDR] [--no-firewall]
-                              [--wheelhouse DIR] [--dry-run]
+                              [--enable-control] [--wheelhouse DIR] [--dry-run]
 
   --role agent       install the metrics agent (run on every Pi)
   --role hub         install the central dashboard (one host)
@@ -28,6 +29,9 @@ Usage: sudo $(basename "$0") --role agent|hub [--allow-from ADDR] [--no-firewall
                        hub:   who may open the dashboard (default: this
                               host's LAN subnet, e.g. 192.168.1.0/24)
   --no-firewall      do not touch ufw
+  --enable-control   agent only: install the root helper (pimon-helper.socket)
+                     and an admin token so the hub can manage the services in
+                     /etc/pimon/helper.yaml (e.g. unbound)
   --wheelhouse DIR   offline install: take all Python packages from DIR
                      (built with deploy/build-wheelhouse.sh), never from PyPI
   --dry-run          print the actions without changing anything
@@ -55,6 +59,7 @@ parse_args() {
             --wheelhouse) WHEELHOUSE="${2:-}"; shift 2 ;;
             --allow-from) ALLOW_FROM="${2:-}"; shift 2 ;;
             --no-firewall) FIREWALL=0; shift ;;
+            --enable-control) ENABLE_CONTROL=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) log "unknown argument: $1"; usage; exit 64 ;;
@@ -63,6 +68,10 @@ parse_args() {
     if [[ "${ROLE}" != "agent" && "${ROLE}" != "hub" ]]; then
         log "--role must be 'agent' or 'hub'"
         usage
+        exit 64
+    fi
+    if [[ "${ENABLE_CONTROL}" -eq 1 && "${ROLE}" != "agent" ]]; then
+        log "--enable-control applies to --role agent only"
         exit 64
     fi
     if [[ -n "${WHEELHOUSE}" ]]; then
@@ -223,6 +232,39 @@ configure_firewall() {
     run ufw allow from "${src}" to any port "${port}" proto tcp comment "${comment}"
 }
 
+# Service control: a socket-activated root helper the agent talks to over
+# /run/pimon/helper.sock, plus a separate admin token. Never overwrites an
+# existing helper.yaml or token.
+install_control() {
+    [[ "${ENABLE_CONTROL}" -eq 1 ]] || return 0
+    write_secret_file "${CONF_DIR}/agent-admin.token"
+    local helper_cfg="${CONF_DIR}/helper.yaml" agent_cfg="${CONF_DIR}/agent.yaml"
+    if [[ -f "${helper_cfg}" ]]; then
+        log "keeping existing ${helper_cfg}"
+    else
+        # root-owned: the agent (group pimon) may read it but never change it.
+        run install -m 644 -o root -g root "${SCRIPT_DIR}/config/helper.yaml.example" "${helper_cfg}"
+    fi
+    if [[ -f "${agent_cfg}" ]] && grep -qE '^admin_token_file:' "${agent_cfg}"; then
+        log "keeping admin_token_file already set in ${agent_cfg}"
+    else
+        log "enabling the control API in ${agent_cfg}"
+        if [[ "${DRY_RUN}" -eq 0 ]]; then
+            printf '\n# Added by install.sh --enable-control\nadmin_token_file: %s\n' \
+                "${CONF_DIR}/agent-admin.token" >>"${agent_cfg}"
+        fi
+    fi
+    local unit
+    for unit in pimon-helper.socket pimon-helper@.service; do
+        run install -m 644 "${SCRIPT_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
+    done
+    run systemctl daemon-reload
+    run systemctl enable --now pimon-helper.socket
+    if ! command -v unbound-checkconf >/dev/null 2>&1; then
+        log "note: unbound is not installed here; remove it from ${helper_cfg} or install it"
+    fi
+}
+
 install_service() {
     local unit="pimon-${ROLE}.service"
     run install -m 644 "${SCRIPT_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
@@ -238,11 +280,17 @@ main() {
     install_package
     install_config
     configure_firewall
+    install_control
     install_service
     log "pimon-${ROLE} installed."
     if [[ "${ROLE}" == "agent" ]]; then
         log "Next: copy ${CONF_DIR}/agent.token to the hub as ${CONF_DIR}/tokens/$(hostname).token"
         log "and add this node to the hub's ${CONF_DIR}/hub.yaml (url: http://$(hostname -I 2>/dev/null | awk '{print $1}'):$(configured_port 9101))."
+        if [[ "${ENABLE_CONTROL}" -eq 1 ]]; then
+            log "Service control: copy ${CONF_DIR}/agent-admin.token to the hub as"
+            log "  ${CONF_DIR}/tokens/$(hostname).admin.token, set admin_token_file on the node"
+            log "  in hub.yaml, and make sure hub.yaml has 'auth' (control is off without it)."
+        fi
     else
         log "Next: edit ${CONF_DIR}/hub.yaml (nodes, auth), then: systemctl restart pimon-hub"
     fi

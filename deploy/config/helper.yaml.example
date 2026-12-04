@@ -1,0 +1,28 @@
+# /etc/pimon/helper.yaml  (root:root 0644; the agent cannot change it)
+# The privileged helper only touches the services and files listed here.
+client_user: pimon                        # the agent's service user
+backup_dir: /var/lib/pimon-helper/backups # previous versions of every edited file
+backups_keep: 20                          # per file
+max_file_bytes: 262144
+
+services:
+  unbound:
+    kind: unbound                         # adds cache flush + statistics
+    unit: unbound.service
+    # file id -> path. Debian's unbound.conf includes unbound.conf.d/*.conf.
+    # 'records' is written by the dashboard's Records forms; 'custom' is free text.
+    config_files:
+      records: /etc/unbound/unbound.conf.d/pimon-records.conf
+      custom: /etc/unbound/unbound.conf.d/pimon-custom.conf
+    # Defaults shown; override if your layout differs.
+    # validate_command: ["unbound-checkconf"]
+    # reload_command: ["systemctl", "reload", "unbound.service"]
+    # control_command: ["unbound-control"]
+    # settle_s: 2
+
+  # Any other systemd service can be managed the same way (kind: generic):
+  # nginx:
+  #   unit: nginx.service
+  #   config_files:
+  #     site: /etc/nginx/sites-available/default
+  #   validate_command: ["nginx", "-t"]

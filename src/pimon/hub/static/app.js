@@ -349,6 +349,7 @@ function ensureNodeLayout(name) {
   view.innerHTML = `<div id="node-root" data-node="${esc(name)}">
     <div class="detail-head" id="node-head"></div>
     <div id="node-error"></div>
+    <div id="node-services" hidden></div>
     <div class="toolbar" role="group" aria-label="Time range">
       <span class="muted">Range</span>
       ${RANGES.map(([l, mins]) => `<button type="button" class="btn" data-range="${mins}" aria-pressed="${mins === rangeMinutes}">${l}</button>`).join("")}
@@ -371,6 +372,7 @@ function ensureNodeLayout(name) {
     tick();
   }));
   for (const c of CHARTS) chartState.set(c.id, { spec: c, data: null, el: $(`#chart-${c.id}`), hovering: false });
+  resetServices(name);
 }
 
 let lastHistoryFetch = 0;
@@ -387,6 +389,9 @@ async function renderNode(name) {
     <span class="spacer"></span>
     <span class="muted">${s.online ? `Up ${fmtDuration(s.uptime_s)} · poll ${fmtNum(s.latency_ms, 0)} ms` : `Last seen ${fmtAgo(s.last_seen)}`}</span>`;
   $("#node-error").innerHTML = s.last_error ? `<div class="error-box"><b>Agent unreachable:</b> ${esc(s.last_error)}</div>` : "";
+  $("#node-services").hidden = !s.control;
+  // Not awaited: a slow helper call must not hold up the metrics refresh.
+  if (s.control) refreshServices(name);
 
   // History is coarser than live data; refresh it at most every other poll.
   if (Date.now() - lastHistoryFetch > pollInterval * 2 - 100) {
@@ -516,6 +521,563 @@ function nodePanels(info, m) {
       upd.packages.map((p) => [esc(p.name), `<span class="mono">${esc(p.current_version)}</span>`, `<span class="mono">${esc(p.new_version)}</span>`, esc(p.suite)])), true));
   }
   return parts.join("");
+}
+
+// ---------------------------------------------------------------- service control
+//
+// Rendered once per node page and then updated in place (status/stats only), so
+// the 5 s metrics refresh never wipes an editor the user is typing in.
+
+const SVC_REFRESH_MS = 10000;
+const svc = { node: null, lastFetch: 0, loading: false, items: new Map() };
+const enc = encodeURIComponent;
+
+const ACTION_LABEL = {
+  start: "Start", stop: "Stop", restart: "Restart", reload: "Reload",
+  flush_all: "Flush cache", flush_zone: "Flush zone",
+};
+const CONFIRM_ACTIONS = new Set(["stop", "restart"]);
+const ZONE_TYPES = ["static", "transparent", "typetransparent", "redirect", "refuse", "deny", "inform",
+  "always_nxdomain", "always_refuse", "always_transparent", "nodefault"];
+const ACCESS_ACTIONS = ["allow", "allow_setrd", "allow_snoop", "deny", "refuse", "deny_non_local", "refuse_non_local"];
+
+const REC_SECTIONS = [
+  {
+    key: "records", title: "DNS records", add: "Add record",
+    hint: "Names this server answers itself. Tick PTR to also answer the reverse lookup for an A/AAAA address. MX value: \"10 mail.lan\"; SRV: \"0 5 5060 host.lan\".",
+    cols: [
+      { f: "name", label: "Name", ph: "nas.lan" },
+      { f: "type", label: "Type", opts: ["A", "AAAA", "CNAME", "TXT", "MX", "SRV", "PTR"] },
+      { f: "value", label: "Value", ph: "192.168.1.20", wide: true },
+      { f: "ttl", label: "TTL (s)", num: true },
+      { f: "ptr", label: "PTR", check: true },
+    ],
+    blank: () => ({ name: "", type: "A", value: "", ttl: 3600, ptr: false }),
+  },
+  {
+    key: "local_zones", title: "Local zones", add: "Add zone",
+    hint: "static: only the records above exist in the zone. transparent: other names in the zone resolve normally.",
+    cols: [{ f: "name", label: "Zone", ph: "lan" }, { f: "type", label: "Type", opts: ZONE_TYPES }],
+    blank: () => ({ name: "", type: "static" }),
+  },
+  {
+    key: "forward_zones", title: "Forwarding", add: "Add forward zone",
+    hint: "Send queries for a zone (\".\" = everything) to upstream resolvers instead of resolving them here. Servers: IP[@port][#tls-name], comma-separated.",
+    cols: [
+      { f: "name", label: "Zone", ph: "." },
+      { f: "addrs", label: "Upstream servers", ph: "1.1.1.1@853#cloudflare-dns.com, 9.9.9.9@853#dns.quad9.net", list: true, wide: true },
+      { f: "tls", label: "DNS over TLS", check: true },
+    ],
+    blank: () => ({ name: ".", addrs: [], tls: false }),
+  },
+  {
+    key: "access_control", title: "Access control", add: "Add rule",
+    hint: "Which client networks may query this server.",
+    cols: [{ f: "netblock", label: "Network", ph: "192.168.1.0/24" }, { f: "action", label: "Action", opts: ACCESS_ACTIONS }],
+    blank: () => ({ netblock: "", action: "allow" }),
+  },
+];
+const SECTION_TITLE = Object.fromEntries(REC_SECTIONS.map((s) => [s.key, s.title]));
+
+// -------- requests
+
+const cleanMsg = (m) => String(m ?? "").replace(/^Value error, /, "");
+function fmtValidation(e) {
+  const loc = (e.loc || []).filter((p) => p !== "body");
+  if (loc[0] === "records" && typeof loc[2] === "number") {
+    const field = loc.slice(3).filter((p) => typeof p === "string").join(".");
+    return `${SECTION_TITLE[loc[1]] || loc[1]}, row ${loc[2] + 1}${field ? ` (${field})` : ""}: ${cleanMsg(e.msg)}`;
+  }
+  return `${loc.join(".") || "request"}: ${cleanMsg(e.msg)}`;
+}
+function errorMessage(data, resp) {
+  const d = data?.detail;
+  if (typeof d === "string") return d;
+  if (Array.isArray(d)) return d.map(fmtValidation).join("\n");
+  if (d && typeof d === "object") return d.message || JSON.stringify(d);
+  return `${resp.status} ${resp.statusText}`;
+}
+
+// The X-Pimon-Request header is the hub's CSRF guard on state-changing calls.
+async function apiSend(method, path, body) {
+  const resp = await fetch(path, {
+    method,
+    headers: { Accept: "application/json", "Content-Type": "application/json", "X-Pimon-Request": "1" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = null;
+  try { data = await resp.json(); } catch { /* non-JSON error body */ }
+  if (!resp.ok) {
+    const err = new Error(errorMessage(data, resp));
+    err.detail = data?.detail;
+    err.status = resp.status;
+    throw err;
+  }
+  return data;
+}
+
+// -------- state and layout
+
+function resetServices(name) {
+  svc.node = name;
+  svc.lastFetch = 0;
+  svc.loading = false;
+  svc.items.clear();
+  const root = $("#node-services");
+  if (root) root.innerHTML = `<div class="svc-error"></div>`;
+}
+
+const servicePath = (node, name) => `/api/nodes/${enc(node)}/services/${enc(name)}`;
+const section = (name) => $(`#svc-${name}`);
+
+async function refreshServices(node, force = false) {
+  const root = $("#node-services");
+  if (!root || svc.node !== node || svc.loading) return;
+  if (!force && Date.now() - svc.lastFetch < SVC_REFRESH_MS) return;
+  if (!force && [...svc.items.values()].some((i) => i.busy)) return;
+  svc.loading = true;
+  svc.lastFetch = Date.now();
+  try {
+    const list = await apiSend("GET", `/api/nodes/${enc(node)}/services`);
+    if (svc.node !== node) return;
+    root.querySelector(".svc-error").innerHTML = list.services.length ? ""
+      : `<section class="panel wide"><h3>Services</h3><div class="muted">No services are listed in /etc/pimon/helper.yaml on this node.</div></section>`;
+    for (const s of list.services) {
+      // describe adds statistics for unbound; plain status comes from the list.
+      const full = s.kind === "unbound" && s.status.active_state === "active"
+        ? await apiSend("GET", servicePath(node, s.name)).catch(() => s) : s;
+      if (svc.node !== node) return;
+      let item = svc.items.get(s.name);
+      if (!item) {
+        item = { name: s.name, data: full, busy: false, tab: null, raw: {}, rec: null, prevQ: null };
+        svc.items.set(s.name, item);
+        root.insertAdjacentHTML("beforeend", serviceShell(full));
+        wireService(node, item);
+        openTab(node, item, full.kind === "unbound" && full.files.records ? "records" : `file:${Object.keys(full.files)[0] || ""}`);
+      }
+      item.data = full;
+      renderServiceStatus(item);
+    }
+  } catch (err) {
+    if (svc.node === node) {
+      root.querySelector(".svc-error").innerHTML = `<div class="error-box"><b>Services:</b> ${esc(err.message)}</div>`;
+    }
+  } finally {
+    svc.loading = false;
+  }
+}
+
+function serviceShell(s) {
+  const buttons = s.actions.filter((a) => a !== "flush_zone")
+    .map((a) => `<button type="button" class="btn" data-act="${a}">${esc(ACTION_LABEL[a] || a)}</button>`).join("");
+  const tabs = [];
+  if (s.kind === "unbound" && s.files.records) tabs.push(["records", "Records"]);
+  for (const fid of Object.keys(s.files)) tabs.push([`file:${fid}`, `${fid} (raw)`]);
+  tabs.push(["history", "History"]);
+  return `<section class="panel wide service" id="svc-${esc(s.name)}">
+    <div class="svc-head">
+      <h2>${esc(s.name)}</h2><span class="muted mono">${esc(s.unit)}</span>
+      <span class="svc-status"></span>
+      <span class="spacer"></span>
+      <div class="svc-actions" role="group" aria-label="${esc(s.name)} actions">${buttons}</div>
+    </div>
+    <div class="svc-stats"></div>
+    ${s.actions.includes("flush_zone") ? `<div class="svc-flush">
+      <label>Flush cached answers for <input type="text" class="zone-input" placeholder="example.lan" aria-label="Zone to flush"></label>
+      <button type="button" class="btn" data-act="flush_zone">Flush zone</button></div>` : ""}
+    <div class="svc-result" role="status" aria-live="polite"></div>
+    <div class="tabs" role="tablist" aria-label="${esc(s.name)} configuration">
+      ${tabs.map(([id, label]) => `<button type="button" role="tab" class="tab" data-tab="${esc(id)}" aria-selected="false">${esc(label)}</button>`).join("")}
+    </div>
+    ${tabs.map(([id]) => `<div class="tab-panel" role="tabpanel" data-panel="${esc(id)}" hidden></div>`).join("")}
+  </section>`;
+}
+
+function stateBadge(st) {
+  if (st.load_state === "not-found") return badge("critical", "Not installed");
+  switch (st.active_state) {
+    case "active": return badge("good", "Running");
+    case "failed": return badge("critical", "Failed");
+    case "activating": case "reloading": case "deactivating": return badge("warning", st.active_state);
+    case "inactive": return badge("offline", "Stopped");
+    default: return badge("offline", st.active_state || "Unknown");
+  }
+}
+
+function renderServiceStatus(item) {
+  const el = section(item.name);
+  if (!el) return;
+  const st = item.data.status;
+  const bits = [];
+  if (st.active_state === "active" && st.active_since) bits.push(`started ${fmtAgo(st.active_since)}`);
+  if (st.main_pid) bits.push(`PID ${st.main_pid}`);
+  if (st.n_restarts) bits.push(`${st.n_restarts} automatic restart${st.n_restarts > 1 ? "s" : ""}`);
+  if (st.unit_file_state) bits.push(`boot: ${st.unit_file_state}`);
+  el.querySelector(".svc-status").innerHTML = `${stateBadge(st)} <span class="muted">${esc(bits.join(" · "))}</span>`;
+
+  const stats = item.data.stats;
+  const statsEl = el.querySelector(".svc-stats");
+  if (!stats) { statsEl.innerHTML = ""; return; }
+  if (!stats.available) {
+    statsEl.innerHTML = `<div class="muted">Statistics unavailable: ${esc(stats.error)}${st.active_state === "active" ? " Enable remote-control in unbound.conf to see query statistics." : ""}</div>`;
+    return;
+  }
+  const v = stats.values;
+  const q = v["total.num.queries"], hits = v["total.num.cachehits"];
+  const now = Date.now() / 1000;
+  let qps = null;
+  if (item.prevQ && isNum(q) && q >= item.prevQ.q && now > item.prevQ.t) qps = (q - item.prevQ.q) / (now - item.prevQ.t);
+  if (isNum(q)) item.prevQ = { q, t: now };
+  const tile = (value, label) => `<div class="stat-tile"><div class="value">${value}</div><div class="label">${esc(label)}</div></div>`;
+  const tiles = [
+    tile(isNum(q) ? Math.round(q).toLocaleString() : dash, "Queries since start"),
+    tile(isNum(qps) ? qps.toFixed(1) : dash, "Queries/s (recent)"),
+    tile(isNum(q) && q > 0 && isNum(hits) ? fmtPct((hits / q) * 100) : dash, "Cache hit rate"),
+    tile(isNum(v["total.recursion.time.avg"]) ? `${(v["total.recursion.time.avg"] * 1000).toFixed(0)} ms` : dash, "Avg recursion time"),
+    tile(fmtDuration(v["time.up"]), "Unbound uptime"),
+  ];
+  if (isNum(v["num.answer.rcode.SERVFAIL"])) tiles.push(tile(Math.round(v["num.answer.rcode.SERVFAIL"]).toLocaleString(), "SERVFAIL answers"));
+  if (isNum(v["num.answer.rcode.NXDOMAIN"])) tiles.push(tile(Math.round(v["num.answer.rcode.NXDOMAIN"]).toLocaleString(), "NXDOMAIN answers"));
+  statsEl.innerHTML = `<div class="fleet-stats">${tiles.join("")}</div>`;
+}
+
+// -------- results
+
+function showResult(name, kind, msg, extra) {
+  const el = section(name)?.querySelector(".svc-result");
+  if (!el) return;
+  const blocks = [];
+  let text = msg;
+  if (typeof extra === "string" && extra.trim()) blocks.push(["Output", extra]);
+  else if (extra && typeof extra === "object") {
+    if (extra.rolled_back) {
+      text += extra.recovery?.ok === false
+        ? " The previous config was restored, but the service did not come back up: see the journal below."
+        : " The service is running on the previous config.";
+    }
+    if (extra.output) blocks.push(["Output", extra.output]);
+    if (extra.journal) blocks.push(["Recent journal", extra.journal]);
+    if (extra.recovery?.journal) blocks.push(["Journal after rollback", extra.recovery.journal]);
+  }
+  const cls = { good: "ok-box", pending: "info-box", critical: "error-box", warning: "warn-box" }[kind];
+  const label = { good: "Done", critical: "Failed", warning: "Check" }[kind];
+  el.innerHTML = `<div class="${cls}">${label ? badge(kind, label) + " " : ""}<span class="msg">${esc(text)}</span>
+    ${blocks.map(([l, t]) => `<details${kind === "good" ? "" : " open"}><summary>${esc(l)}</summary><pre class="mono out">${esc(t)}</pre></details>`).join("")}</div>`;
+}
+
+function setBusy(item, busy) {
+  item.busy = busy;
+  const el = section(item.name);
+  if (!el) return;
+  el.classList.toggle("busy", busy);
+  el.querySelectorAll(".svc-actions button, .svc-flush button, .editor-bar .save").forEach((b) => { b.disabled = busy; });
+}
+
+// Two-step confirmation instead of a blocking browser dialog.
+function confirmClick(btn, run) {
+  if (btn.dataset.armed === "1") {
+    clearTimeout(btn._disarm);
+    disarm(btn);
+    run();
+    return;
+  }
+  btn.dataset.armed = "1";
+  btn.dataset.label = btn.textContent;
+  btn.textContent = `Confirm ${btn.textContent.toLowerCase()}`;
+  btn.classList.add("danger");
+  btn._disarm = setTimeout(() => disarm(btn), 4000);
+}
+function disarm(btn) {
+  btn.dataset.armed = "";
+  if (btn.dataset.label) btn.textContent = btn.dataset.label;
+  btn.classList.remove("danger");
+}
+
+// -------- actions
+
+function wireService(node, item) {
+  const el = section(item.name);
+  el.querySelectorAll("[data-act]").forEach((btn) => btn.addEventListener("click", () => {
+    const action = btn.dataset.act;
+    let zone;
+    if (action === "flush_zone") {
+      zone = el.querySelector(".zone-input").value.trim();
+      if (!zone) { showResult(item.name, "warning", "Enter a zone name to flush, e.g. example.lan"); return; }
+    }
+    const go = () => runAction(node, item, action, zone);
+    if (CONFIRM_ACTIONS.has(action)) confirmClick(btn, go); else go();
+  }));
+  el.querySelectorAll("[role=tab]").forEach((btn) => btn.addEventListener("click", () => openTab(node, item, btn.dataset.tab)));
+}
+
+async function runAction(node, item, action, zone) {
+  const label = ACTION_LABEL[action] || action;
+  setBusy(item, true);
+  showResult(item.name, "pending", `${label}${zone ? ` ${zone}` : ""}: running…`);
+  try {
+    const r = await apiSend("POST", `${servicePath(node, item.name)}/actions/${action}`, zone ? { zone } : undefined);
+    showResult(item.name, "good", `${label}${zone ? ` ${zone}` : ""} completed.`, r.output);
+  } catch (err) {
+    showResult(item.name, "critical", err.message, err.detail);
+  } finally {
+    setBusy(item, false);
+    refreshServices(node, true);
+    reloadHistory(node, item);
+  }
+}
+
+// -------- tabs
+
+function openTab(node, item, tab) {
+  const el = section(item.name);
+  item.tab = tab;
+  el.querySelectorAll("[role=tab]").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
+  el.querySelectorAll(".tab-panel").forEach((p) => { p.hidden = p.dataset.panel !== tab; });
+  const panelEl = el.querySelector(`.tab-panel[data-panel="${CSS.escape(tab)}"]`);
+  if (!panelEl || panelEl.dataset.loaded) {
+    if (tab === "history" && panelEl) loadHistory(node, item, panelEl);
+    return;
+  }
+  panelEl.dataset.loaded = "1";
+  if (tab === "records") loadRecords(node, item, panelEl);
+  else if (tab.startsWith("file:")) loadRaw(node, item, tab.slice(5), panelEl);
+  else loadHistory(node, item, panelEl);
+}
+
+function editorBar(item) {
+  return `<div class="editor-bar">
+    <label>After saving
+      <select class="apply" aria-label="What to do after saving">
+        <option value="reload" selected>reload ${esc(item.name)}</option>
+        <option value="restart">restart ${esc(item.name)}</option>
+        <option value="none">nothing (apply later)</option>
+      </select></label>
+    <button type="button" class="btn primary save">Validate &amp; save</button>
+    <button type="button" class="btn revert">Discard changes</button>
+    <button type="button" class="btn refetch">Reload from Pi</button>
+    <span class="dirty muted" aria-live="polite"></span>
+  </div>`;
+}
+
+function saveSummary(r) {
+  const parts = [`Saved ${r.path}.`];
+  if (!r.changed) parts.push("(Content unchanged.)");
+  parts.push(r.validation?.ran ? "Validation passed." : "No validator configured.");
+  const a = r.applied || {};
+  if (a.skipped) parts.push(a.skipped + ".");
+  else if (a.mode === "none") parts.push("Not applied yet: reload or restart to use it.");
+  else parts.push(`${a.mode === "restart" ? "Restarted" : "Reloaded"}; service is running.`);
+  return parts.join(" ");
+}
+
+function saveError(err) {
+  if (err.status === 409) {
+    return "The file was changed on the Pi after you opened it. Use “Reload from Pi” to see the current version (your edits here will be lost), then re-apply them.";
+  }
+  return err.message;
+}
+
+// Keep the Records form and the raw view of the same file in step.
+function siblingChanged(node, item, fid) {
+  const el = section(item.name);
+  if (fid === "records") {
+    const recPanel = el.querySelector('.tab-panel[data-panel="records"]');
+    if (recPanel?.dataset.loaded && !recPanel.querySelector(".dirty")?.textContent) loadRecords(node, item, recPanel);
+  }
+  const rawPanel = el.querySelector(`.tab-panel[data-panel="file:${CSS.escape(fid)}"]`);
+  if (rawPanel?.dataset.loaded && !rawPanel.querySelector(".dirty")?.textContent) loadRaw(node, item, fid, rawPanel);
+}
+
+// -------- raw editor
+
+async function loadRaw(node, item, fid, panelEl) {
+  panelEl.innerHTML = `<div class="muted">Loading ${esc(fid)}…</div>`;
+  let f;
+  try {
+    f = await apiSend("GET", `${servicePath(node, item.name)}/files/${enc(fid)}`);
+  } catch (err) {
+    panelEl.innerHTML = `<div class="error-box">${esc(err.message)} <button type="button" class="btn retry">Retry</button></div>`;
+    panelEl.querySelector(".retry").addEventListener("click", () => loadRaw(node, item, fid, panelEl));
+    return;
+  }
+  const st = { sha: f.sha256, original: f.content };
+  item.raw[fid] = st;
+  panelEl.innerHTML = `<div class="editor-meta muted"><span class="mono">${esc(f.path)}</span>${f.exists ? "" : " · does not exist yet; saving creates it"}${fid === "records" && item.data.kind === "unbound" ? " · also edited by the Records tab, which only understands its own layout" : ""}</div>
+    <textarea class="code" spellcheck="false" rows="18" aria-label="${esc(fid)} config file"></textarea>
+    ${editorBar(item)}`;
+  const ta = panelEl.querySelector("textarea");
+  ta.value = f.content;
+  const dirtyEl = panelEl.querySelector(".dirty");
+  const markDirty = () => { dirtyEl.textContent = ta.value !== st.original ? "Unsaved changes" : ""; };
+  ta.addEventListener("input", markDirty);
+  panelEl.querySelector(".revert").addEventListener("click", () => { ta.value = st.original; markDirty(); });
+  panelEl.querySelector(".refetch").addEventListener("click", (ev) => {
+    const go = () => loadRaw(node, item, fid, panelEl);
+    if (dirtyEl.textContent) confirmClick(ev.currentTarget, go); else go();
+  });
+  panelEl.querySelector(".save").addEventListener("click", async () => {
+    const apply = panelEl.querySelector(".apply").value;
+    setBusy(item, true);
+    showResult(item.name, "pending", `Validating and saving ${fid}…`);
+    try {
+      const r = await apiSend("PUT", `${servicePath(node, item.name)}/files/${enc(fid)}`,
+        { content: ta.value, expected_sha256: st.sha, apply });
+      st.sha = r.sha256;
+      st.original = ta.value;
+      markDirty();
+      showResult(item.name, "good", saveSummary(r), r.validation?.output);
+      siblingChanged(node, item, fid);
+    } catch (err) {
+      showResult(item.name, "critical", saveError(err), err.detail);
+    } finally {
+      setBusy(item, false);
+      refreshServices(node, true);
+      reloadHistory(node, item);
+    }
+  });
+}
+
+// -------- records form (unbound)
+
+function cellInput(c, row, i) {
+  const v = row[c.f];
+  const attrs = `data-f="${c.f}" aria-label="${esc(c.label)}, row ${i + 1}"`;
+  if (c.opts) return `<select ${attrs}>${c.opts.map((o) => `<option${o === v ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+  if (c.check) return `<input type="checkbox" ${attrs}${v ? " checked" : ""}>`;
+  if (c.num) return `<input type="number" min="0" max="604800" ${attrs} value="${esc(v)}">`;
+  const val = c.list ? (v || []).join(", ") : v;
+  return `<input type="text" ${attrs} placeholder="${esc(c.ph || "")}" value="${esc(val)}">`;
+}
+
+function recSectionHtml(sec, rows) {
+  const head = sec.cols.map((c) => `<th>${esc(c.label)}</th>`).join("") + `<th><span class="sr-only">Remove</span></th>`;
+  const body = rows.map((row, i) => `<tr>${sec.cols.map((c) => `<td${c.wide ? ' class="wide"' : ""}>${cellInput(c, row, i)}</td>`).join("")}
+    <td><button type="button" class="btn icon" data-remove="${i}" aria-label="Remove ${esc(sec.title)} row ${i + 1}">✕</button></td></tr>`).join("");
+  return `<fieldset class="rec-section" data-sec="${sec.key}">
+    <legend>${esc(sec.title)} <span class="muted">(${rows.length})</span></legend>
+    <p class="muted hint">${esc(sec.hint)}</p>
+    ${rows.length ? `<div class="table-scroll"><table class="form-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>` : `<div class="muted">None.</div>`}
+    <button type="button" class="btn add" data-add="${sec.key}">${esc(sec.add)}</button>
+  </fieldset>`;
+}
+
+// Key order differs between the server's JSON and the form, so compare a
+// canonical, order-fixed projection when deciding whether there are edits.
+const canonRecords = (data) =>
+  JSON.stringify(REC_SECTIONS.map((sec) => (data[sec.key] || []).map((row) => sec.cols.map((c) => row[c.f]))));
+
+function collectRecords(panelEl) {
+  const out = {};
+  for (const sec of REC_SECTIONS) {
+    out[sec.key] = [...panelEl.querySelectorAll(`[data-sec="${sec.key}"] tbody tr`)].map((tr) => {
+      const row = {};
+      for (const c of sec.cols) {
+        const el = tr.querySelector(`[data-f="${c.f}"]`);
+        row[c.f] = c.check ? el.checked
+          : c.num ? (el.value === "" ? 3600 : Number(el.value))
+          : c.list ? el.value.split(",").map((x) => x.trim()).filter(Boolean)
+          : el.value.trim();
+      }
+      return row;
+    });
+  }
+  return out;
+}
+
+async function loadRecords(node, item, panelEl) {
+  panelEl.innerHTML = `<div class="muted">Loading records…</div>`;
+  let r;
+  try {
+    r = await apiSend("GET", `${servicePath(node, item.name)}/unbound-records`);
+  } catch (err) {
+    const raw = err.detail?.code === "unparseable";
+    panelEl.innerHTML = `<div class="${raw ? "warn-box" : "error-box"}">${esc(err.message)}
+      <div style="margin-top:8px">${raw ? `<button type="button" class="btn to-raw">Open raw editor</button> ` : ""}<button type="button" class="btn retry">Retry</button></div></div>`;
+    panelEl.querySelector(".retry").addEventListener("click", () => loadRecords(node, item, panelEl));
+    panelEl.querySelector(".to-raw")?.addEventListener("click", () => openTab(node, item, "file:records"));
+    return;
+  }
+  const st = { sha: r.sha256, original: r.records };
+  item.rec = st;
+  panelEl.innerHTML = `<div class="editor-meta muted">Writes <span class="mono">${esc(r.path)}</span>${r.exists ? "" : " (created on first save)"}.
+      Settings elsewhere in unbound's config are not shown here: use the raw files for anything else.</div>
+    <div class="rec-sections"></div>
+    ${editorBar(item)}`;
+  const sectionsEl = panelEl.querySelector(".rec-sections");
+  const dirtyEl = panelEl.querySelector(".dirty");
+  const render = (data) => { sectionsEl.innerHTML = REC_SECTIONS.map((sec) => recSectionHtml(sec, data[sec.key] || [])).join(""); };
+  const markDirty = () => {
+    dirtyEl.textContent = canonRecords(collectRecords(panelEl)) !== canonRecords(st.original) ? "Unsaved changes" : "";
+  };
+  render(st.original);
+
+  sectionsEl.addEventListener("input", markDirty);
+  sectionsEl.addEventListener("change", markDirty);
+  sectionsEl.addEventListener("click", (ev) => {
+    const add = ev.target.closest("[data-add]");
+    const remove = ev.target.closest("[data-remove]");
+    if (!add && !remove) return;
+    const data = collectRecords(panelEl);
+    if (add) {
+      const sec = REC_SECTIONS.find((s) => s.key === add.dataset.add);
+      data[sec.key].push(sec.blank());
+      render(data);
+      const rows = sectionsEl.querySelectorAll(`[data-sec="${sec.key}"] tbody tr`);
+      rows[rows.length - 1]?.querySelector("input, select")?.focus();
+    } else {
+      const key = remove.closest("[data-sec]").dataset.sec;
+      data[key].splice(Number(remove.dataset.remove), 1);
+      render(data);
+    }
+    markDirty();
+  });
+  panelEl.querySelector(".revert").addEventListener("click", () => { render(st.original); markDirty(); });
+  panelEl.querySelector(".refetch").addEventListener("click", (ev) => {
+    const go = () => loadRecords(node, item, panelEl);
+    if (dirtyEl.textContent) confirmClick(ev.currentTarget, go); else go();
+  });
+  panelEl.querySelector(".save").addEventListener("click", async () => {
+    const apply = panelEl.querySelector(".apply").value;
+    setBusy(item, true);
+    showResult(item.name, "pending", "Validating and saving records…");
+    try {
+      const res = await apiSend("PUT", `${servicePath(node, item.name)}/unbound-records`,
+        { records: collectRecords(panelEl), expected_sha256: st.sha, apply });
+      st.sha = res.sha256;
+      st.original = res.records;
+      render(res.records); // show the normalised values the server stored
+      markDirty();
+      showResult(item.name, "good", saveSummary(res), res.validation?.output);
+      siblingChanged(node, item, "records");
+    } catch (err) {
+      showResult(item.name, "critical", saveError(err), err.detail);
+    } finally {
+      setBusy(item, false);
+      refreshServices(node, true);
+      reloadHistory(node, item);
+    }
+  });
+}
+
+// -------- history
+
+async function loadHistory(node, item, panelEl) {
+  if (!panelEl.innerHTML) panelEl.innerHTML = `<div class="muted">Loading…</div>`;
+  try {
+    const a = await api(`/api/audit?node=${enc(node)}&service=${enc(item.name)}&limit=50`);
+    panelEl.innerHTML = `<p class="muted hint">Changes made from this dashboard (newest first). The Pi keeps the previous version of each edited file in /var/lib/pimon-helper/backups.</p>` +
+      table(["When", "User", "Action", "Result"], a.entries.map((e) => [
+        esc(fmtTime(e.ts)), esc(e.user || dash), esc(e.action),
+        (e.ok ? badge("good", "OK") : badge("critical", "Failed")) + (e.message && e.message !== "ok" ? ` <span class="muted">${esc(e.message)}</span>` : ""),
+      ]));
+  } catch (err) {
+    panelEl.innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+  }
+}
+
+function reloadHistory(node, item) {
+  const p = section(item.name)?.querySelector('.tab-panel[data-panel="history"]');
+  if (p?.dataset.loaded) loadHistory(node, item, p);
 }
 
 route();

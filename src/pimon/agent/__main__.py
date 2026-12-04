@@ -64,6 +64,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = AgentConfig.load(args.config)
         token = read_secret(cfg.token_file)
+        admin_token = (
+            read_secret(cfg.admin_token_file) if cfg.admin_token_file else None
+        )
+        if admin_token is not None and admin_token == token:
+            raise ConfigError("admin token must differ from the monitoring token")
     except ConfigError as exc:
         logging.getLogger("pimon.agent").error("%s", exc)
         return 2
@@ -72,14 +77,20 @@ def main(argv: list[str] | None = None) -> int:
 
     from pimon.agent.app import create_app
     from pimon.agent.collectors import Sampler
+    from pimon.helper.protocol import HelperClient
 
     sampler = Sampler(
         sample_interval=cfg.sample_interval_s,
         slow_interval=cfg.slow_interval_s,
         updates_interval=cfg.updates_interval_s,
     )
+    if admin_token:
+        logging.getLogger("pimon.agent").info(
+            "service control API enabled (helper socket %s)", cfg.helper_socket
+        )
+    helper = HelperClient(cfg.helper_socket) if admin_token else None
     uvicorn.run(
-        create_app(sampler, token),
+        create_app(sampler, token, admin_token=admin_token, helper=helper),
         host=cfg.listen_host,
         port=cfg.listen_port,
         log_level=cfg.log_level,
