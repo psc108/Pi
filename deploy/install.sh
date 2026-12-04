@@ -12,17 +12,30 @@ SRC_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROLE=""
 DRY_RUN=0
 WHEELHOUSE=""
+ALLOW_FROM=""
+FIREWALL=1
 
 usage() {
     cat <<EOF
-Usage: sudo $(basename "$0") --role agent|hub [--wheelhouse DIR] [--dry-run]
+Usage: sudo $(basename "$0") --role agent|hub [--allow-from ADDR] [--no-firewall]
+                              [--wheelhouse DIR] [--dry-run]
 
   --role agent       install the metrics agent (run on every Pi)
   --role hub         install the central dashboard (one host)
+  --allow-from ADDR  source address or CIDR allowed through ufw:
+                       agent: the hub's IP (port 9101 opened to it only;
+                              without it no agent rule is added)
+                       hub:   who may open the dashboard (default: this
+                              host's LAN subnet, e.g. 192.168.1.0/24)
+  --no-firewall      do not touch ufw
   --wheelhouse DIR   offline install: take all Python packages from DIR
                      (built with deploy/build-wheelhouse.sh), never from PyPI
   --dry-run          print the actions without changing anything
   -h, --help         show this help
+
+ufw rules are only added when ufw is installed and active; the installer never
+enables ufw itself. A hub polling an agent on the same host goes over loopback
+and needs no agent rule.
 EOF
 }
 
@@ -40,6 +53,8 @@ parse_args() {
         case "$1" in
             --role) ROLE="${2:-}"; shift 2 ;;
             --wheelhouse) WHEELHOUSE="${2:-}"; shift 2 ;;
+            --allow-from) ALLOW_FROM="${2:-}"; shift 2 ;;
+            --no-firewall) FIREWALL=0; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) log "unknown argument: $1"; usage; exit 64 ;;
@@ -56,6 +71,17 @@ parse_args() {
             exit 66
         fi
         WHEELHOUSE="$(cd "${WHEELHOUSE}" && pwd)"
+    fi
+    if [[ -n "${ALLOW_FROM}" ]]; then
+        if ! python3 -c 'import ipaddress, sys; ipaddress.ip_network(sys.argv[1], strict=False)' \
+            "${ALLOW_FROM}" 2>/dev/null; then
+            log "--allow-from ${ALLOW_FROM}: not an IP address or CIDR"
+            exit 64
+        fi
+        if [[ "${ALLOW_FROM}" == "0.0.0.0/0" || "${ALLOW_FROM}" == "::/0" ]]; then
+            log "--allow-from ${ALLOW_FROM}: refusing to open pimon to every address"
+            exit 64
+        fi
     fi
 }
 
@@ -134,6 +160,69 @@ install_config() {
     fi
 }
 
+# Port the service will actually bind: from the installed config if it sets one.
+configured_port() {
+    local cfg="${CONF_DIR}/${ROLE}.yaml" default_port="$1" port=""
+    if [[ -r "${cfg}" ]]; then
+        port="$(awk '/^listen_port:/ {print $2; exit}' "${cfg}")"
+    fi
+    if [[ "${port}" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "${port}"
+    else
+        printf '%s\n' "${default_port}"
+    fi
+}
+
+# Subnet of the interface carrying the default route, e.g. 192.168.1.0/24.
+lan_subnet() {
+    local dev
+    dev="$(ip -o -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+    [[ -n "${dev}" ]] || return 1
+    ip -o -4 route show dev "${dev}" proto kernel scope link 2>/dev/null | awk '{print $1; exit}'
+}
+
+# Open the service port in ufw. ufw default-denies inbound on the fleet Pis, so
+# without this the hub and agents silently drop connections. ufw itself skips
+# rules that already exist, which keeps re-runs idempotent.
+configure_firewall() {
+    if [[ "${FIREWALL}" -eq 0 ]]; then
+        log "--no-firewall: leaving ufw untouched"
+        return
+    fi
+    if ! command -v ufw >/dev/null 2>&1; then
+        log "ufw not installed: no firewall rule added"
+        return
+    fi
+    if [[ "${EUID}" -ne 0 ]]; then
+        log "not root (dry run): cannot read ufw status, showing the rule ufw would get"
+    elif ! ufw status 2>/dev/null | grep -q '^Status: active'; then
+        log "ufw is inactive: no firewall rule added (the installer never enables ufw)"
+        return
+    fi
+
+    local port src comment
+    if [[ "${ROLE}" == "hub" ]]; then
+        port="$(configured_port 8080)"
+        src="${ALLOW_FROM:-$(lan_subnet || true)}"
+        if [[ -z "${src}" ]]; then
+            log "could not work out the LAN subnet; re-run with --allow-from CIDR to open ${port}/tcp"
+            return
+        fi
+        comment="pimon hub dashboard"
+    else
+        port="$(configured_port 9101)"
+        src="${ALLOW_FROM}"
+        if [[ -z "${src}" ]]; then
+            log "WARNING: ufw is active and no --allow-from given: ${port}/tcp stays closed."
+            log "  The hub cannot reach this agent unless it runs on this host. Re-run with"
+            log "  --allow-from <hub-ip>, or: ufw allow from <hub-ip> to any port ${port} proto tcp"
+            return
+        fi
+        comment="pimon agent (hub only)"
+    fi
+    run ufw allow from "${src}" to any port "${port}" proto tcp comment "${comment}"
+}
+
 install_service() {
     local unit="pimon-${ROLE}.service"
     run install -m 644 "${SCRIPT_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
@@ -148,11 +237,12 @@ main() {
     ensure_user
     install_package
     install_config
+    configure_firewall
     install_service
     log "pimon-${ROLE} installed."
     if [[ "${ROLE}" == "agent" ]]; then
         log "Next: copy ${CONF_DIR}/agent.token to the hub as ${CONF_DIR}/tokens/$(hostname).token"
-        log "and add this node to the hub's ${CONF_DIR}/hub.yaml."
+        log "and add this node to the hub's ${CONF_DIR}/hub.yaml (url: http://$(hostname -I 2>/dev/null | awk '{print $1}'):$(configured_port 9101))."
     else
         log "Next: edit ${CONF_DIR}/hub.yaml (nodes, auth), then: systemctl restart pimon-hub"
     fi
