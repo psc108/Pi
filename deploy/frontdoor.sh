@@ -143,7 +143,6 @@ install_packages() {
         return
     fi
     log "installing ${missing[*]}"
-    NEW_NGINX=1
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
 }
 
@@ -229,7 +228,8 @@ publish_root() {
     # This host trusts its own CA too (curl, Python, the agents' checks later).
     install -D -m 644 "${R}${CA_DIR}/root.crt" \
         "/usr/local/share/ca-certificates/${DOMAIN}-root-ca.crt"
-    update-ca-certificates >/dev/null
+    # Its rehash step warns about the bundle file every time: not an error.
+    update-ca-certificates >/dev/null 2>&1 || die "update-ca-certificates failed"
 }
 
 # ---------------------------------------------------------------- 3. the certificate
@@ -353,10 +353,13 @@ setup_authelia() {
         read -r -p "  display name: " dn <"${TTY}"
         read -r -p "  email (Authelia's address for you; nothing is sent): " em <"${TTY}"
         [[ "${em}" =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]] || die "that is not an email address"
-        log "  choose a password: Authelia asks for it and hashes it (argon2id); it is never stored in clear"
+        log "  now type a password for ${u} and press Enter (nothing shows as you type)."
+        log "  Authelia hashes it (argon2id); it is never stored or shown in clear."
+        # Authelia insists on a terminal for its prompt, but its output must be
+        # captured for the hash: script(1) gives it a pseudo-terminal of its own.
         # shellcheck disable=SC2016  # a literal $argon2id$, not an expansion
-        hash="$("${AUTHELIA_BIN}" crypto hash generate argon2 --no-confirm <"${TTY}" \
-            | grep -oE '\$argon2id\$[^ ]+' | head -1)"
+        hash="$(script -qec "${AUTHELIA_BIN} crypto hash generate argon2 --no-confirm" /dev/null \
+            <"${TTY}" | tr -d '\r' | grep -oE '\$argon2id\$[^ ]+' | head -1)"
         [[ "${hash}" == \$argon2id\$* ]] || die "Authelia did not produce a password hash"
         write_file 640 "root:authelia" "${users}" <<EOF
 # Authelia users for ${DOMAIN}. Passwords are argon2id hashes from
@@ -633,16 +636,24 @@ port_taken_by_other() {  # port
     ss -Hltnp "sport = :$1" 2>/dev/null | grep -v '"nginx"' | grep -q .
 }
 
-setup_nginx() {
+check_ports() {
+    local p
     for p in 80 443; do
-        port_taken_by_other "${p}" && die "something other than nginx listens on :${p}: $(ss -Hltnp "sport = :${p}")"
+        if port_taken_by_other "${p}"; then
+            log "something other than nginx already listens on port ${p}:"
+            ss -Hltnp "sport = :${p}" | sed 's/^/  /' >&2
+            die "free port ${p} (stop or move that service), then re-run"
+        fi
     done
+}
+
+setup_nginx() {
     log "nginx: writing ${NGINX_SITE}"
     render_site | write_file 644 root:root "${NGINX_SITE}"
     mkdir -p "${R}/etc/nginx/sites-enabled"
     ln -sfn "${NGINX_SITE}" "${R}/etc/nginx/sites-enabled/pimon-frontdoor.conf"
-    # Drop the stock page only when this run installed nginx.
-    if [[ "${NEW_NGINX:-0}" -eq 1 && -L "${R}/etc/nginx/sites-enabled/default" ]]; then
+    # Drop Debian's stock welcome site (only the untouched symlink to it).
+    if [[ "$(readlink "${R}/etc/nginx/sites-enabled/default" 2>/dev/null)" == /etc/nginx/sites-available/default ]]; then
         rm -f "${R}/etc/nginx/sites-enabled/default"
     fi
     staged && return
@@ -684,9 +695,9 @@ setup_firewall() {
 
 # ---------------------------------------------------------------- main
 
-NEW_NGINX=0
 CERT_CHANGED=0
 HUB_CHANGED=0
+check_ports
 install_packages
 make_ca
 publish_root
