@@ -1759,7 +1759,7 @@ const STRESS_AREAS = [
   ["storage", "Storage", "root disk saturated (writes ~1-4 GB)"],
   ["network", "Network", "iperf3 to a peer, both directions"],
 ];
-const stz = { node: null, status: null, primed: false, lastJob: null, busy: false };
+const stz = { node: null, status: null, primed: false, lastJob: null, busy: false, histKey: null, open: null };
 const PEER_KEY = "pimon.stress.peer";
 
 function stressState(st) {
@@ -1821,13 +1821,18 @@ function ensureStressLayout(node) {
         </form>
       </div>
       <div class="stz-results"></div>
+      <div class="stz-history"></div>
       <div class="stz-job"></div>
     </section>
   </div>`;
-  Object.assign(stz, { node, status: null, primed: false, lastJob: null, busy: false });
+  Object.assign(stz, { node, status: null, primed: false, lastJob: null, busy: false, histKey: null, open: null });
   const root = $("#stz-root");
   root.querySelector(".stz-form").addEventListener("input", () => updateEstimate(root));
   root.querySelector(".stz-start").addEventListener("click", () => confirmStress(root, node));
+  root.querySelector(".stz-history").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-run]");
+    if (btn) openStressRun(node, Number(btn.dataset.run));
+  });
   root.querySelector(".stz-stop").addEventListener("click", () => {
     askConfirm(root.querySelector(".stz-confirm"), {
       title: "Stop the stress test?",
@@ -2034,10 +2039,62 @@ async function renderStressPage(node) {
   const resEl = root.querySelector(".stz-results");
   if (resEl.innerHTML !== resHtml) resEl.innerHTML = resHtml;
 
+  const histKey = `${st.running}|${st.job?.started}|${st.job?.finished}`;
+  if (histKey !== stz.histKey) {
+    stz.histKey = histKey;
+    renderStressHistory(node).catch(() => { stz.histKey = null; });
+  }
+
   const job = st.job;
   const jobEl = root.querySelector(".stz-job");
   if (!job) { jobEl.innerHTML = ""; return; }
   renderJob(jobEl, `<h3>Log</h3>`, st.log, `pimon-stress-${node}.log`);
+}
+
+const RUN_STATUS = { passed: ["good", "Passed"], failed: ["critical", "Failed"], stopped: ["warning", "Stopped"], error: ["critical", "Error"] };
+const AREA_BADGE = { pass: "good", fail: "critical", info: "offline", skipped: "warning" };
+
+function runBadge(run) {
+  const [k, l] = RUN_STATUS[run.status] || ["offline", run.status];
+  return badge(k, l);
+}
+
+// Every finished run is kept on the hub (the node keeps only its latest), with
+// the board serial, so what each Pi can do stays on record.
+async function renderStressHistory(node) {
+  const d = await api(`/api/nodes/${enc(node)}/assessments`);
+  const el = $("#stz-root .stz-history");
+  if (!el || stz.node !== node) return;
+  const q = d.queued;
+  const queued = q ? `<div class="info-box">${badge("warning", q.started ? "Assessment running" : "Assessment queued")} ${esc(q.reason)}${q.started ? "" : "; starts once the node is idle"}${q.last_error ? ` <span class="muted">(last try: ${esc(q.last_error)})</span>` : ""}</div>` : "";
+  const rows = d.runs.map((r) => [
+    esc(fmtTime(r.started)),
+    esc(r.trigger === "manual" ? "started by hand" : r.trigger),
+    esc(r.areas.join(", ")) + (r.burnin_s ? ` <span class="muted">+ ${Math.round(r.burnin_s / 60)} min burn-in</span>` : ""),
+    runBadge(r) + " " + Object.entries(r.results).map(([a, st]) => badge(AREA_BADGE[st] || "offline", a)).join(" "),
+    `<button type="button" class="btn small" data-run="${r.id}">${stz.open === r.id ? "Showing" : "View"}</button>`,
+  ]);
+  el.innerHTML = `<h3>History <span class="muted">· kept on the hub${d.runs[0]?.serial ? ` · board serial <span class="mono">${esc(d.runs[0].serial)}</span>` : ""}</span></h3>` +
+    queued + (rows.length ? table(["Started", "Why", "Areas", "Result", ""], rows) : `<div class="muted">No runs recorded yet.</div>`) +
+    `<div class="stz-run-detail"></div>`;
+  if (stz.open) openStressRun(node, stz.open, true);
+}
+
+async function openStressRun(node, id, keep = false) {
+  const el = $("#stz-root .stz-run-detail");
+  if (!el) return;
+  if (stz.open === id && !keep) {
+    stz.open = null;
+    el.innerHTML = "";
+    $("#stz-root").querySelectorAll("button[data-run]").forEach((b) => { b.textContent = "View"; });
+    return;
+  }
+  stz.open = id;
+  $("#stz-root").querySelectorAll("button[data-run]").forEach((b) => { b.textContent = Number(b.dataset.run) === id ? "Showing" : "View"; });
+  const run = await api(`/api/nodes/${enc(node)}/assessments/${id}`);
+  if (stz.open !== id) return;
+  el.innerHTML = stressResults({ job: run.job, running: false }).replace("Last run", "Run") +
+    (run.log ? `<details><summary>Log (end)</summary><pre class="mono out">${esc(run.log)}</pre></details>` : "");
 }
 
 // -------- cluster: groups, adding Pis
@@ -2070,6 +2127,7 @@ function ensureClusterLayout() {
         <label>Valid for <select class="cl-code-ttl">
           <option value="1">1 hour</option><option value="24" selected>24 hours</option>
           <option value="72">3 days</option><option value="168">7 days</option></select></label>
+        <label class="cl-code-assess-row"><input type="checkbox" class="cl-code-assess" checked> Stress-test each Pi after it joins <span class="muted">(about 55 min; records what it can do)</span></label>
         <button type="submit" class="btn primary">Create join code</button>
       </form>
       <div class="cl-code-out"></div>
@@ -2145,6 +2203,14 @@ function onClusterClick(ev) {
       action: "Remove",
       danger: true,
     }, () => clusterCall("DELETE", `/api/cluster/nodes/${enc(name)}`, undefined, `Removed ${name}.`));
+  } else if (act === "assess") {
+    askConfirm(root.querySelector(".cl-confirm"), {
+      title: `Assess ${name}?`,
+      body: "Runs the full stress test (CPU, memory, storage, network, then a burn-in: about 55 minutes) as soon as the Pi is idle, and keeps the results on the hub. Services on it are slow for the whole run.",
+      action: "Queue assessment",
+    }, () => clusterCall("POST", `/api/nodes/${enc(name)}/assessments`, undefined, `Assessment of ${name} queued.`));
+  } else if (act === "unassess") {
+    clusterCall("DELETE", `/api/nodes/${enc(name)}/assessments/queued`, undefined, `Queued assessment of ${name} cancelled.`);
   } else if (act === "revoke") {
     clusterCall("DELETE", `/api/cluster/join-codes/${name}`, undefined, `Join code #${name} revoked.`);
   } else if (act === "copy-cmd") {
@@ -2157,7 +2223,8 @@ async function createJoinCode() {
   const group = root.querySelector(".cl-code-group").value || null;
   const uses = Math.max(1, Math.min(50, parseInt(root.querySelector(".cl-code-uses").value, 10) || 1));
   const ttl = Number(root.querySelector(".cl-code-ttl").value);
-  const out = await clusterCall("POST", "/api/cluster/join-codes", { group, uses, ttl_hours: ttl },
+  const assess = root.querySelector(".cl-code-assess").checked;
+  const out = await clusterCall("POST", "/api/cluster/join-codes", { group, uses, ttl_hours: ttl, assess },
     `Join code created${group ? ` for “${group}”` : ""}.`);
   if (!out) return;
   cl.lastCode = out;
@@ -2165,7 +2232,7 @@ async function createJoinCode() {
     <div><b>On each new Pi</b> <span class="muted">(Raspberry Pi OS, network up, this repository cloned):</span></div>
     <pre class="mono out cl-cmd">${esc(out.command)}</pre>
     <div class="cl-code-actions"><button type="button" class="btn" data-act="copy-cmd">Copy command</button>
-    <span class="muted">Adds ${plural(uses, "Pi")}${group ? ` to “${esc(group)}”` : ""}; expires ${esc(fmtTime(out.expires))}. The code is shown only now: the hub keeps just a hash of it.</span></div>
+    <span class="muted">Adds ${plural(uses, "Pi")}${group ? ` to “${esc(group)}”` : ""}${assess ? ", each stress-tested once it is up" : ""}; expires ${esc(fmtTime(out.expires))}. The code is shown only now: the hub keeps just a hash of it.</span></div>
   </div>`;
 }
 
@@ -2198,11 +2265,25 @@ function renderClusterLists(d) {
   root.querySelector(".cl-groups").innerHTML = rows.join("") || `<div class="muted">No groups yet. Add one below, then put Pis in it.</div>`;
 
   const options = (sel) => [`<option value="">(none)</option>`, ...d.groups.map((g) => `<option value="${esc(g)}" ${g === sel ? "selected" : ""}>${esc(g)}</option>`)].join("");
-  root.querySelector(".cl-nodes").innerHTML = table(["Pi", "Group", "Added from", "Status", ""], d.nodes.map((n) => [
+  const assessCell = (n) => {
+    const a = d.assess?.[n.name] || {};
+    const q = a.queued;
+    const link = (html) => n.control ? `<a href="#/node/${enc(n.name)}/stress">${html}</a>` : html;
+    if (q) {
+      return (q.started ? badge("warning", "Assessing") : badge("warning", "Queued")) +
+        (q.last_error && !q.started ? ` <span class="muted" title="${esc(q.last_error)}">waiting</span>` : "") +
+        (ro || q.started ? "" : ` <button type="button" class="btn small" data-act="unassess" data-name="${esc(n.name)}">Cancel</button>`);
+    }
+    if (a.latest) return link(runBadge(a.latest)) + ` <span class="muted">${esc(fmtTime(a.latest.started))}</span>`;
+    return `<span class="muted">Not assessed</span>` +
+      (ro || !n.control ? "" : ` <button type="button" class="btn small" data-act="assess" data-name="${esc(n.name)}">Assess…</button>`);
+  };
+  root.querySelector(".cl-nodes").innerHTML = table(["Pi", "Group", "Added from", "Status", "Assessment", ""], d.nodes.map((n) => [
     `<a href="#/node/${enc(n.name)}"><b>${esc(n.name)}</b></a> <span class="muted mono">${esc(n.url.replace(/^https?:\/\//, ""))}</span>`,
     ro ? esc(n.group || "–") : `<select data-node="${esc(n.name)}" aria-label="Group for ${esc(n.name)}">${options(n.group)}</select>`,
     n.source === "joined" ? "join code" : `<span class="mono">hub.yaml</span>`,
     `${n.online ? badge("good", "Online") : badge("critical", "Offline")}${n.control ? "" : ` <span class="muted">read-only</span>`}`,
+    assessCell(n),
     n.source === "joined" && !ro ? `<button type="button" class="btn small danger" data-act="remove" data-name="${esc(n.name)}">Remove</button>` : "",
   ]));
 
@@ -2221,11 +2302,12 @@ function renderClusterLists(d) {
 async function renderClusterPage() {
   setCrumbs(`<a href="#/">Fleet</a> / cluster`);
   ensureClusterLayout();
-  const d = await api("/api/cluster");
+  const [d, assess] = await Promise.all([api("/api/cluster"), api("/api/assessments").catch(() => null)]);
   if (!$("#cl-root")) return;
+  d.assess = assess?.nodes || {};
   cl.data = d;
   pollInterval = 5000;
-  const key = JSON.stringify([d.manageable, d.groups, d.nodes, d.codes]);
+  const key = JSON.stringify([d.manageable, d.groups, d.nodes, d.codes, d.assess]);
   // Don't rebuild under an open dropdown.
   if (key === cl.key || $("#cl-root").contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
   cl.key = key;

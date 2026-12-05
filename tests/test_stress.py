@@ -468,4 +468,34 @@ def test_burn_in_yields_cpu_to_the_network_and_rates_both_directions(
     burn_res = st["job"]["results"]["burn-in"]
     netres = burn_res["metrics"]["network"]
     assert (netres["upload"], netres["download"]) == (939.0, 600.0)
-    assert netres["worst_pct"] == 63.73 and burn_res["status"] == "fail"
+    # Rated on the both-ways rate (941.5 less the other direction's ACKs),
+    # and reported, not scored: the burn-in is a stability soak.
+    assert netres["achievable_mbps"] == 916.5 and netres["worst_pct"] == 65.47
+    assert burn_res["areas"]["network"] == "info"
+
+
+def test_burn_in_is_a_stability_soak() -> None:
+    """pi-dns1's 10-minute burn-in: clock held, RAM at 99% apart from two
+    refills after OOM kills, network 359/713 while RAM was held. That is a
+    sound Pi; throttling or a sagging clock is not."""
+    wired = {"link_mbps": 1000, "achievable_mbps": 941.5, "mtu": 1500}
+    mem = [_s(mem_used_pct=99.2)] * 50 + [_s(mem_used_pct=80.0)] * 5
+    res = {
+        "cpu": cpu_result([_s(cpu=[99.8] * 4)], 1800),
+        "memory": memory_result(mem, 0, killed=2),
+        "network": network_result(
+            {"upload": 359.4, "download": 712.6}, wired, None, both_ways=True
+        ),
+    }
+    assert res["memory"]["status"] == "fail"  # mean 97.45%: fine solo, not here
+    ok = burnin_result(res)
+    assert ok["status"] == "pass", ok
+    assert ok["areas"] == {"cpu": "pass", "memory": "pass", "network": "info"}
+    assert "held at 99.2% median" in ok["achieved"]
+    assert "measured, not scored" in ok["achieved"]
+    throttled = burnin_result(res, throttled=0x4)
+    assert throttled["status"] == "fail" and "throttling" in throttled["achieved"]
+    low = {**res, "memory": memory_result([_s(mem_used_pct=97.0)] * 5, 0)}
+    assert burnin_result(low)["status"] == "fail"
+    bad = {**res, "memory": memory_result(mem, 2)}
+    assert "verification errors" in burnin_result(bad)["achieved"]

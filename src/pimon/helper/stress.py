@@ -108,6 +108,14 @@ def tcp_efficiency(mtu: int) -> float:
     return (mtu - 52) / (mtu + 38)
 
 
+def bidir_efficiency(mtu: int) -> float:
+    """Share of one direction left for data when both directions are busy:
+    each direction also carries the other's ACKs, about one minimum frame
+    (84 B on the wire) per two full data frames."""
+    frame = mtu + 38
+    return 2 * frame / (2 * frame + 84)
+
+
 def _meminfo() -> dict[str, int]:
     out = {}
     for line in (read_text("/proc/meminfo") or "").splitlines():
@@ -323,6 +331,15 @@ class Sampler(threading.Thread):
         return held or mine
 
 
+def _median(values: list[float]) -> float | None:
+    values = sorted(v for v in values if v is not None)
+    if not values:
+        return None
+    mid = len(values) // 2
+    m = values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+    return round(m, 2)
+
+
 def _mean(values: list[float]) -> float | None:
     values = [v for v in values if v is not None]
     return round(sum(values) / len(values), 2) if values else None
@@ -364,6 +381,7 @@ def memory_result(
     samples: list[dict[str, Any]], rc: int | None, killed: int = 0
 ) -> dict[str, Any]:
     used = _mean([s["mem_used_pct"] for s in samples])
+    median = _median([s["mem_used_pct"] for s in samples])
     peak = max((s["mem_used_pct"] or 0 for s in samples), default=None)
     low = min((s["mem_used_pct"] for s in samples if s["mem_used_pct"]), default=None)
     # A killed main worker exits -9; that is the kernel, not a memory error.
@@ -377,6 +395,7 @@ def memory_result(
         + ("; stress-ng reported errors (see log)" if errors else ""),
         "metrics": {
             "mean_used_pct": used,
+            "median_used_pct": median,
             "low_used_pct": low,
             "peak_used_pct": peak,
             "workers_killed": killed,
@@ -399,9 +418,15 @@ def storage_result(
 
 
 def network_result(
-    results: dict[str, float | None], net: dict[str, Any], error: str | None
+    results: dict[str, float | None],
+    net: dict[str, Any],
+    error: str | None,
+    both_ways: bool = False,
 ) -> dict[str, Any]:
     achievable = net.get("achievable_mbps")
+    if both_ways and achievable is not None:
+        # Measured on pi-dns1 with nothing else running: 930 up, 923 down.
+        achievable = round(achievable * bidir_efficiency(net.get("mtu") or 1500), 1)
     if error:
         return {"status": "skipped", "target": "", "achieved": error, "metrics": {}}
     worst = min((v for v in results.values() if v is not None), default=None)
@@ -419,7 +444,8 @@ def network_result(
     return {
         "status": "pass" if ok else "fail",
         "target": f">= {100 * TARGET:g}% of {achievable} Mbit/s achievable "
-        f"({port or link} Mbit/s port, MTU {net.get('mtu')})",
+        + ("each way with both directions busy " if both_ways else "")
+        + f"({port or link} Mbit/s port, MTU {net.get('mtu')})",
         "achieved": ", ".join(f"{k} {v} Mbit/s" for k, v in results.items())
         + (f" (worst {pct}%)" if pct is not None else "")
         + (
@@ -473,20 +499,59 @@ def parse_iperf_bidir(text: str) -> tuple[dict[str, float | None], str | None]:
     return {"upload": up, "download": round(rev / 1e6, 1) if rev else None}, None
 
 
-def burnin_result(res: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """During a burn-in the cores are shared with the memory, storage and
-    network loads, so they can't each be 99% busy with CPU work as well:
-    the CPU passes if the clock holds at its maximum; the others as usual."""
+def burnin_result(res: dict[str, dict[str, Any]], throttled: int = 0) -> dict[str, Any]:
+    """A stability soak: every load runs flat out together for the whole
+    burn-in. The areas share the cores, the memory bus and RAM itself, so
+    they can't each reach their solo maximum at once (on pi-dns1 the network
+    fell to 38-76% while RAM was held at 99%); the solo phases rate each
+    area. The burn-in passes if the Pi stays sound under the combined load:
+    clock held at its maximum, no throttling, memory held at the target
+    (a dip while a killed worker refills is allowed) with no verification
+    errors. Storage and network are measured and reported, not scored."""
+    out = {k: dict(v) for k, v in res.items()}
+    problems = []
     clock = res["cpu"]["metrics"]["freq_pct"]
-    others_ok = all(
-        v["status"] in ("pass", "info", "skipped") for k, v in res.items() if k != "cpu"
-    )
-    ok = others_ok and (clock is None or clock >= 100 * TARGET)
+    if clock is not None and clock < 100 * TARGET:
+        problems.append(f"clock fell to {clock}% of max")
+    out["cpu"]["status"] = "pass" if clock is None or clock >= 100 * TARGET else "fail"
+    mem = res.get("memory")
+    if mem:
+        m = mem["metrics"]
+        held = m.get("median_used_pct")
+        errors = m.get("stress_ng_rc") not in (0, None, -9)
+        if errors:
+            problems.append("memory verification errors")
+        if held is None or held < 100 * TARGET:
+            problems.append(f"memory held at only {held}%")
+        out["memory"]["status"] = (
+            "fail" if errors or not held or held < 100 * TARGET else "pass"
+        )
+    flags = decode_throttled(throttled & 0xF)["flags"]
+    for flag, what in (
+        ("under_voltage", "under-voltage"),
+        ("throttled", "throttling"),
+        ("arm_freq_capped", "clock capped"),
+        ("soft_temp_limit", "soft temperature limit"),
+    ):
+        if flags.get(flag):
+            problems.append(what)
+    for k in ("storage", "network"):
+        if k in out and out[k]["status"] in ("pass", "fail"):
+            out[k]["status"] = "info"
+    parts = []
+    for k, v in out.items():
+        note = " (measured, not scored)" if k in ("storage", "network") else ""
+        if k == "memory" and v["metrics"].get("median_used_pct") is not None:
+            note = f" (held at {v['metrics']['median_used_pct']}% median)"
+        parts.append(f"{k}: {v['achieved']}{note}")
     return {
-        "status": "pass" if ok else "fail",
-        "target": "every area at once; clock held at >= 99% of max",
-        "achieved": "; ".join(f"{k}: {v['achieved']}" for k, v in res.items()),
-        "metrics": {k: v["metrics"] for k, v in res.items()},
+        "status": "fail" if problems else "pass",
+        "target": "stable with every load at once: clock >= 99% of max, no "
+        "throttling, RAM held >= 99% with no errors",
+        "achieved": "; ".join(parts)
+        + (f" -- problems: {', '.join(problems)}" if problems else ""),
+        "metrics": {k: v["metrics"] for k, v in out.items()},
+        "areas": {k: v["status"] for k, v in out.items()},
     }
 
 
@@ -1048,9 +1113,14 @@ class StressTester:
                         if net_p:
                             out, _ = net_p.communicate(timeout=180)
                             both, err = parse_iperf_bidir(out or "")
-                            res["network"] = network_result(both, r["net"], err)
+                            res["network"] = network_result(
+                                both, r["net"], err, both_ways=True
+                            )
                         kill_all()
-                        job["results"]["burn-in"] = burnin_result(res)
+                        seen = 0
+                        for smp in win:
+                            seen |= smp["throttled"] or 0
+                        job["results"]["burn-in"] = burnin_result(res, seen)
                     save()
                 job["status"] = (
                     "passed"

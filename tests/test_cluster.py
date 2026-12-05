@@ -136,8 +136,12 @@ def test_join_with_a_code_adds_the_pi_to_its_group(tmp_path: Path) -> None:
         assert r.status_code == 200, r.text
         assert r.json() == {
             "name": "pi-new", "url": "http://testclient:9101", "group": "group 1",
-            "control": True, "rejoined": False,
+            "control": True, "rejoined": False, "assessment_queued": True,
         }  # fmt: skip
+        # Queued for a stress-test assessment, run once the Pi is up and idle.
+        queued = c.get("/api/assessments", headers=_basic()).json()["nodes"]
+        assert queued["pi-new"]["queued"]["reason"] == "joined the cluster"
+        assert queued["pi1"]["queued"] is None
         # The hub checked both tokens against the agent before accepting.
         probes = [q for q in seen if q.url.host == "testclient"]
         assert [q.url.path for q in probes][:2] == ["/api/v1/info", "/api/v1/os"]

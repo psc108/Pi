@@ -102,6 +102,11 @@ class HubConfig(BaseModel):
     tls_certfile: Path | None = None
     tls_keyfile: Path | None = None
     log_level: str = "info"
+    # iperf3 server (`iperf3 -s`) for the network part of a new Pi's
+    # assessment, when the node has no stress.peer of its own.
+    stress_peer: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$"
+    )
     nodes: list[NodeConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")

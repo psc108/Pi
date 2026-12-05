@@ -15,6 +15,7 @@ was given, so a code alone cannot point the hub at some other host.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import ipaddress
 import logging
@@ -22,6 +23,7 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -70,7 +72,8 @@ CREATE TABLE IF NOT EXISTS join_codes (
     expires    REAL NOT NULL,
     created    REAL NOT NULL,
     created_by TEXT,
-    revoked    INTEGER NOT NULL DEFAULT 0
+    revoked    INTEGER NOT NULL DEFAULT 0,
+    assess     INTEGER NOT NULL DEFAULT 1
 );
 """
 
@@ -86,6 +89,11 @@ class Registry:
         self.store = store
         self.tokens_dir = tokens_dir
         store.executescript(SCHEMA)
+        # Databases from before join codes could queue an assessment.
+        with contextlib.suppress(sqlite3.OperationalError):
+            store.execute(
+                "ALTER TABLE join_codes ADD COLUMN assess INTEGER NOT NULL DEFAULT 1"
+            )
 
     # ---- groups
 
@@ -191,7 +199,12 @@ class Registry:
     # ---- join codes
 
     def new_code(
-        self, group: str | None, uses: int, ttl_s: float, user: str | None
+        self,
+        group: str | None,
+        uses: int,
+        ttl_s: float,
+        user: str | None,
+        assess: bool = True,
     ) -> dict[str, Any]:
         if group is not None:
             self._require_group(group)
@@ -199,20 +212,33 @@ class Registry:
         now = time.time()
         code_id = self.store.execute(
             "INSERT INTO join_codes (digest, grp, uses_left, expires, created, "
-            "created_by) VALUES (?, ?, ?, ?, ?, ?)",
-            (_digest(code), group, uses, now + ttl_s, now, user),
+            "created_by, assess) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (_digest(code), group, uses, now + ttl_s, now, user, int(assess)),
         )
-        return {"id": code_id, "code": code, "group": group, "expires": now + ttl_s}
+        return {
+            "id": code_id,
+            "code": code,
+            "group": group,
+            "expires": now + ttl_s,
+            "assess": assess,
+        }
 
     def codes(self) -> list[dict[str, Any]]:
         rows = self.store.query(
-            "SELECT id, grp, uses_left, used, expires, created, created_by "
+            "SELECT id, grp, uses_left, used, expires, created, created_by, assess "
             "FROM join_codes WHERE revoked = 0 AND uses_left > 0 AND expires > ? "
             "ORDER BY id DESC",
             (time.time(),),
         )
-        keys = ("id", "group", "uses_left", "used", "expires", "created", "created_by")
-        return [dict(zip(keys, r, strict=True)) for r in rows]
+        keys = ("id", "group", "uses_left", "used", "expires", "created",
+                "created_by", "assess")  # fmt: skip
+        return [dict(zip(keys, r, strict=True)) | {"assess": bool(r[7])} for r in rows]
+
+    def code_assesses(self, code_id: int) -> bool:
+        rows = self.store.query(
+            "SELECT assess FROM join_codes WHERE id = ?", (code_id,)
+        )
+        return bool(rows and rows[0][0])
 
     def revoke(self, code_id: int) -> None:
         self.store.execute("UPDATE join_codes SET revoked = 1 WHERE id = ?", (code_id,))
@@ -263,6 +289,8 @@ class CodeBody(BaseModel):
     group: str | None = Field(default=None, max_length=32)
     uses: int = Field(default=1, ge=1, le=50)
     ttl_hours: float = Field(default=24, gt=0, le=168)
+    # Stress-test each Pi that joins with this code, to record what it can do.
+    assess: bool = True
 
 
 class JoinBody(BaseModel):
@@ -302,7 +330,11 @@ async def _resolves_to(host: str, addr: str) -> bool:
 
 
 def create_cluster_router(
-    cfg: HubConfig, poller: Poller, store: Store, registry: Registry
+    cfg: HubConfig,
+    poller: Poller,
+    store: Store,
+    registry: Registry,
+    assessments: Any = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
     limiter = _FailureLimiter()
@@ -388,7 +420,9 @@ def create_cluster_router(
     def new_code(
         body: CodeBody, request: Request, user: str | None = Depends(manage)
     ) -> dict:
-        out = registry.new_code(body.group, body.uses, body.ttl_hours * 3600, user)
+        out = registry.new_code(
+            body.group, body.uses, body.ttl_hours * 3600, user, body.assess
+        )
         hub = str(request.base_url).rstrip("/")
         out["command"] = f"sudo ./deploy/install.sh --join {hub} --code {out['code']}"
         audit(
@@ -397,7 +431,7 @@ def create_cluster_router(
             f"join code #{out['id']}",
             True,
             f"group {body.group or 'none'}, {body.uses} use(s), "
-            f"{body.ttl_hours:g} h",
+            f"{body.ttl_hours:g} h" + (", assess on join" if body.assess else ""),
         )
         return out
 
@@ -459,7 +493,21 @@ def create_cluster_router(
         if group is not None and group in registry.groups():
             registry.assign(body.name, group)
         poller.add_node(node)
+        assess = (
+            assessments is not None
+            and cfg.control_enabled(node)
+            and await asyncio.to_thread(registry.code_assesses, code_id)
+        )
+        if assess:
+            await asyncio.to_thread(
+                assessments.request,
+                body.name,
+                "re-joined the cluster" if rejoin else "joined the cluster",
+                None,
+            )
         msg = f"{url}, group {group or 'none'} (code #{code_id})"
+        if assess:
+            msg += "; assessment queued"
         log.info("%s %s: %s", "re-joined" if rejoin else "joined", body.name, msg)
         await asyncio.to_thread(
             audit, None, body.name, "rejoin" if rejoin else "join", True, msg
@@ -470,6 +518,7 @@ def create_cluster_router(
             "group": group,
             "control": cfg.control_enabled(node),
             "rejoined": rejoin,
+            "assessment_queued": assess,
         }
 
     return router

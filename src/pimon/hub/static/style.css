@@ -284,3 +284,5 @@ body.role-operator #os-root .svc-actions, body.role-viewer #os-root .svc-actions
 body.role-operator #os-root .stale-actions, body.role-viewer #os-root .stale-actions,
 body.role-operator #stz-root .svc-actions, body.role-viewer #stz-root .svc-actions,
 body.role-operator #stz-root .stz-form, body.role-viewer #stz-root .stz-form { display: none; }
+.stz-run-detail { margin-bottom: 18px; }
+.stz-history h3 { margin-top: 18px; }

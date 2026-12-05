@@ -281,6 +281,23 @@ off, or to stop the dashboard rebooting a node, set this in `helper.yaml`:
   `/var/lib/pimon/nodes/` (0600). Pis in hub.yaml keep working as before and
   can be grouped too. **Remove** on the Cluster page forgets a joined Pi; it
   leaves pimon installed on the Pi itself.
+- **Assessment**: with **Stress-test each Pi after it joins** ticked (the
+  default), the hub queues a full stress test for every Pi that joins with
+  that code: CPU, memory, storage, network (if a peer is known), then the
+  node's default burn-in, about 55 minutes. It starts as soon as the Pi is up
+  and idle (retried for 6 hours if it is busy, e.g. with an OS upgrade). The
+  Cluster page shows each Pi's latest result, and **Assess…** queues one for
+  any Pi, such as those in hub.yaml. The network part uses the node's own
+  `stress.peer`, else the hub's `stress_peer`; with neither it is left out.
+
+### Assessment records
+
+The hub keeps every finished stress run, whether started by hand, queued
+from the Cluster page, or on joining: the results, the rated maximums, the
+whole-run temperature, clock and power summary, and the end of the log. Each
+is stored against the node name *and* the board serial, so the record of what
+a Pi can do survives a rename. The node itself keeps only its latest run.
+Runs are never pruned. The stress page lists them under **History**.
 
 ### Stress test from the dashboard
 
@@ -315,6 +332,16 @@ Things to know before running it on a busy Pi:
   the peer's firewall, e.g. `sudo ufw allow from 192.168.1.0/24 to any port
   5201 proto tcp`.
 - Nothing else can start while a test runs: no deploys, OS jobs or reboots.
+- The burn-in is a stability soak, not a second rating. Every ticked load
+  runs flat out together, the CPU and memory loads at `nice 19` so the
+  network and disk are not starved. The areas share the cores, the memory bus
+  and RAM, so they cannot each reach their solo maximum at once: on a Pi 4
+  holding 99% of RAM, the network fell to 38-76% of gigabit. The burn-in
+  passes if the clock holds at maximum with no throttling, and RAM is held at
+  99% or more (median, so a dip while a worker killed by the kernel refills
+  is allowed) with no verification errors. Storage and network are measured
+  and shown, not scored. Network runs both ways at once, rated against the
+  both-ways rate (916.5 Mbit/s on gigabit, after the other direction's ACKs).
 
 ### Development
 
@@ -347,6 +374,7 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/stress`, `POST …/stress/start`, `POST …/stress/stop` | Basic + `X-Pimon-Request: 1` on `POST` |
 | hub | `GET /api/cluster`; `POST/PUT /api/cluster/groups`, `DELETE …/groups/{group}`; `PUT /api/cluster/nodes/{name}/group`, `DELETE /api/cluster/nodes/{name}`; `POST /api/cluster/join-codes`, `DELETE …/join-codes/{id}` | Basic + `X-Pimon-Request: 1` on changes |
 | hub | `POST /api/join` (`{"code", "name", "port", "token", "admin_token"}`) | join code only (used by `install.sh --join`) |
+| hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
 
 ## Configuration reference
 
@@ -375,6 +403,7 @@ dashboard hides them.
 | `info_refresh_s` | `600` | How often static info is re-fetched |
 | `request_timeout_s` | `4` | Per-request timeout to agents |
 | `retention_days` | `7` | History retention (pruned hourly) |
+| `stress_peer` | none | iperf3 server for new Pis' assessments, when the node has no `stress.peer` |
 | `auth.username` / `auth.password_hash` | unset | Dashboard password login (admin); hash from `pimon-hub hash-password`. Local-only once `proxy_auth` is set |
 | `proxy_auth.secret_file` | n/a | Shared secret the front door sends as `X-Pimon-Proxy-Secret` (≥ 32 chars, 640 root:pimon) |
 | `proxy_auth.trusted_proxies` | `[127.0.0.1, ::1]` | Addresses/CIDRs the front door connects from |

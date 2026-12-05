@@ -5,6 +5,8 @@ database: /var/lib/pimon/hub.db
 poll_interval_s: 5
 info_refresh_s: 600           # how often static info (model, firmware, OS) is re-fetched
 retention_days: 7
+# iperf3 server (`iperf3 -s`) for the network part of a new Pi's assessment.
+# stress_peer: 192.168.1.128
 request_timeout_s: 4
 log_level: info
 

@@ -13,10 +13,11 @@ from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
 
 from pimon import __version__
+from pimon.hub.assess import Assessments, create_assess_router
 from pimon.hub.auth import AuthMiddleware
 from pimon.hub.cluster import Registry, create_cluster_router
 from pimon.hub.config import HubConfig
-from pimon.hub.control import create_router
+from pimon.hub.control import AgentControl, create_router
 from pimon.hub.poller import NodeState, Poller
 from pimon.hub.store import Store
 
@@ -86,11 +87,15 @@ def create_app(
         else:
             joined.append(node)
     poller = Poller(cfg, store, transport=transport, extra_nodes=joined)
+    control = AgentControl(cfg, poller)
+    assessments = Assessments(cfg, store, poller, control)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await poller.start()
+        assessments.start()
         yield
+        await assessments.stop()
         await poller.stop()
         store.close()
 
@@ -104,6 +109,7 @@ def create_app(
     app.state.poller = poller
     app.state.store = store
     app.state.registry = registry
+    app.state.assessments = assessments
     app.add_middleware(AuthMiddleware, cfg=cfg)
 
     def _node(name: str) -> NodeState:
@@ -167,7 +173,8 @@ def create_app(
             "series": store.history(name, wanted, since),
         }
 
-    app.include_router(create_router(cfg, poller, store))
-    app.include_router(create_cluster_router(cfg, poller, store, registry))
+    app.include_router(create_router(cfg, poller, store, control, assessments))
+    app.include_router(create_cluster_router(cfg, poller, store, registry, assessments))
+    app.include_router(create_assess_router(poller, assessments))
     app.mount("/", RevalidatingStaticFiles(directory=STATIC_DIR, html=True), name="ui")
     return app

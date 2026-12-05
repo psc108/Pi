@@ -150,8 +150,16 @@ class AgentControl:
         return payload
 
 
-def create_router(cfg: HubConfig, poller: Poller, store: Store) -> APIRouter:
-    control = AgentControl(cfg, poller)
+def create_router(
+    cfg: HubConfig,
+    poller: Poller,
+    store: Store,
+    control: AgentControl | None = None,
+    assessments: Any = None,
+) -> APIRouter:
+    """`assessments` (pimon.hub.assess.Assessments) records every finished
+    stress run the dashboard sees and follows runs started from it."""
+    control = control or AgentControl(cfg, poller)
     router = APIRouter(prefix="/api")
     mutating = [Depends(require_csrf_header)]
 
@@ -332,7 +340,10 @@ def create_router(cfg: HubConfig, poller: Poller, store: Store) -> APIRouter:
 
     @router.get("/nodes/{name}/stress")
     async def stress_status(name: str) -> Any:
-        return await control.call(control.node(name), "GET", "/stress")
+        st = await control.call(control.node(name), "GET", "/stress")
+        if assessments is not None:
+            await asyncio.to_thread(assessments.record, name, st)
+        return st
 
     @router.post("/nodes/{name}/stress/start", dependencies=mutating)
     async def stress_start(request: Request, name: str, body: StressBody) -> Any:
@@ -340,6 +351,8 @@ def create_router(cfg: HubConfig, poller: Poller, store: Store) -> APIRouter:
         label = "start " + ",".join(body.areas)
         if body.burnin_s:
             label += f" + burn-in {round(body.burnin_s / 60, 1):g}m"
+        if assessments is not None:
+            assessments.watch(name)
         return await audited(
             request,
             name,
