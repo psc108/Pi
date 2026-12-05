@@ -58,6 +58,10 @@ UNIT = "pimon-stress.service"
 AREAS = ("cpu", "memory", "storage", "network")
 TOOLS = {"stress-ng": "stress-ng", "fio": "fio", "iperf3": "iperf3"}
 TARGET = 0.99
+# Memory is steered to this, a little above TARGET: the kernel keeps
+# reclaiming (zram swap, cache) under pressure, so aiming at exactly 99%
+# leaves the average just under it.
+MEM_SETPOINT = 0.993
 RAMP_S = 15  # load settles before the hold window is measured
 MIN_HOLD_S, MAX_HOLD_S = 60, 3600
 MAX_BURNIN_S = 4 * 3600
@@ -695,7 +699,7 @@ class StressTester:
                 total, avail = mem["MemTotal"], mem["MemAvailable"]
                 # Leave 1% of RAM (less a margin for page tables and stress-ng
                 # itself) so the total in use lands just above 99%.
-                want = avail - int(total * (1 - TARGET)) + int(total * 0.003)
+                want = avail - int(total * (1 - MEM_SETPOINT))
                 return max(workers * (64 << 20), want)
 
             def vm_cmd(workers: int, nbytes: int, t: int) -> list[str]:
@@ -712,11 +716,11 @@ class StressTester:
                 def top_up(left: float) -> None:
                     mem = _meminfo()
                     total, avail = mem["MemTotal"], mem["MemAvailable"]
-                    short = avail - int(total * (1 - TARGET)) + int(total * 0.002)
+                    short = avail - int(total * (1 - MEM_SETPOINT))
                     # Let the first fill finish before judging it, and add
                     # nothing in the last seconds, when workers start exiting.
                     settling = t - left < 6
-                    if settling or short < 16 << 20 or left < 8 or len(extra) >= 20:
+                    if settling or short < 4 << 20 or left < 8 or len(extra) >= 40:
                         return
                     say(
                         f"memory: {100 * (total - avail) / total:.2f}% in use, "
@@ -936,6 +940,8 @@ class StressTester:
                 job["summary"] = _summary(sampler.samples)
                 job.update(phase="done", finished=_now())
                 save()
+                for area, res in job["results"].items():
+                    say(f"{area}: {res['status']}: {res['achieved']}")
                 say(f"result: {job['status']}")
         return 0 if job["status"] == "passed" else 1
 

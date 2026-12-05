@@ -273,7 +273,7 @@ def test_memory_passes_the_total_to_stress_ng(
     )
     tester.run_job(["memory"], 2, 0, None)
     log = tester.status()["log"]
-    want = 3 * gib - int(4 * gib * 0.01) + int(4 * gib * 0.003)
+    want = 3 * gib - int(4 * gib * (1 - stress.MEM_SETPOINT))
     assert f"--vm-bytes {want} " in log
     assert f"{want >> 20} MiB in total" in log
 
