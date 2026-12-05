@@ -15,6 +15,8 @@ WHEELHOUSE=""
 ALLOW_FROM=""
 FIREWALL=1
 ENABLE_CONTROL=0
+# Files this run created: the first-install setup hints are shown only for these.
+CREATED=()
 
 usage() {
     cat <<EOF
@@ -146,6 +148,7 @@ write_secret_file() {
         return
     fi
     log "generating ${path}"
+    CREATED+=("${path}")
     if [[ "${DRY_RUN}" -eq 0 ]]; then
         (umask 027 && python3 -c 'import secrets; print(secrets.token_hex(32))' >"${path}")
         chown "root:${SERVICE_USER}" "${path}"
@@ -161,12 +164,68 @@ install_config() {
     else
         run install -m 640 -o root -g "${SERVICE_USER}" \
             "${SCRIPT_DIR}/config/${ROLE}.yaml.example" "${cfg}"
+        CREATED+=("${cfg}")
     fi
     if [[ "${ROLE}" == "agent" ]]; then
         write_secret_file "${CONF_DIR}/agent.token"
     else
         run install -d -m 750 -o root -g "${SERVICE_USER}" "${CONF_DIR}/tokens"
     fi
+}
+
+created_this_run() {
+    local f
+    for f in "${CREATED[@]}"; do
+        [[ "${f}" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# Addresses that mean "this host" in a hub.yaml node url.
+is_local_host() {
+    local host="$1" addr
+    case "${host}" in
+        localhost | 127.0.0.1 | ::1 | "$(hostname)" | "$(hostname -f 2>/dev/null || true)") return 0 ;;
+    esac
+    for addr in $(hostname -I 2>/dev/null || true); do
+        [[ "${host}" == "${addr}" ]] && return 0
+    done
+    return 1
+}
+
+# The local hub's entry for this host, if a hub runs here and lists it:
+# name, token_file, admin_token_file, has_auth separated by \x1f (not a tab:
+# read would merge consecutive tabs and shift empty fields).
+local_hub_entry() {
+    local hub_cfg="${CONF_DIR}/hub.yaml" py="${PREFIX}/venv/bin/python" name host rest
+    [[ -r "${hub_cfg}" && -x "${py}" ]] || return 1
+    while IFS=$'\x1f' read -r name host rest; do
+        if is_local_host "${host}"; then
+            printf '%s\x1f%s\n' "${name}" "${rest}"
+            return 0
+        fi
+    done < <("${py}" - "${hub_cfg}" 2>/dev/null <<'PYEOF'
+import sys
+from urllib.parse import urlsplit
+
+import yaml
+
+cfg = yaml.safe_load(open(sys.argv[1])) or {}
+auth = "yes" if cfg.get("auth") else ""
+for node in cfg.get("nodes") or []:
+    host = urlsplit(str(node.get("url", ""))).hostname or ""
+    fields = [node.get("name", ""), host, node.get("token_file", ""),
+              node.get("admin_token_file", ""), auth]
+    print("\x1f".join(str(f or "") for f in fields))
+PYEOF
+)
+    return 1
+}
+
+# Does ufw already have an allow rule for this TCP port (from anywhere)?
+ufw_allows_port() {
+    [[ "${EUID}" -eq 0 ]] || return 1
+    ufw status 2>/dev/null | grep -qE "^${1}/tcp[[:space:]]+ALLOW"
 }
 
 # Port the service will actually bind: from the installed config if it sets one.
@@ -221,6 +280,14 @@ configure_firewall() {
     else
         port="$(configured_port 9101)"
         src="${ALLOW_FROM}"
+        if [[ -z "${src}" ]] && local_hub_entry >/dev/null; then
+            log "ufw: ${port}/tcp stays closed; the hub on this host reaches the agent locally"
+            return
+        fi
+        if [[ -z "${src}" ]] && ufw_allows_port "${port}"; then
+            log "ufw: keeping the existing rule for ${port}/tcp"
+            return
+        fi
         if [[ -z "${src}" ]]; then
             log "WARNING: ufw is active and no --allow-from given: ${port}/tcp stays closed."
             log "  The hub cannot reach this agent unless it runs on this host. Re-run with"
@@ -310,17 +377,50 @@ main() {
     install_control
     install_service
     log "pimon-${ROLE} installed."
-    if [[ "${ROLE}" == "agent" ]]; then
+    setup_hints
+}
+
+# What is left to do by hand. A first install gets the full checklist; a re-run
+# (e.g. a dashboard deploy) only mentions steps that are verifiably missing,
+# which it can check when the hub runs on this host.
+setup_hints() {
+    if [[ "${ROLE}" == "hub" ]]; then
+        if created_this_run "${CONF_DIR}/hub.yaml"; then
+            log "Next: edit ${CONF_DIR}/hub.yaml (nodes, auth), then: systemctl restart pimon-hub"
+        fi
+        return
+    fi
+    local entry name token_file admin_file has_auth
+    if entry="$(local_hub_entry)"; then
+        IFS=$'\x1f' read -r name token_file admin_file has_auth <<<"${entry}"
+        if [[ -z "${token_file}" || ! -f "${token_file}" ]]; then
+            log "Next: copy ${CONF_DIR}/agent.token to ${token_file:-the token_file} for node '${name}' in ${CONF_DIR}/hub.yaml"
+        fi
+        if [[ "${ENABLE_CONTROL}" -eq 1 ]]; then
+            if [[ -z "${admin_file}" ]]; then
+                log "Service control: set admin_token_file for node '${name}' in ${CONF_DIR}/hub.yaml"
+                log "  (copy ${CONF_DIR}/agent-admin.token to ${CONF_DIR}/tokens/${name}.admin.token)"
+            elif [[ ! -f "${admin_file}" ]]; then
+                log "Service control: copy ${CONF_DIR}/agent-admin.token to ${admin_file}"
+            fi
+            if [[ -z "${has_auth}" ]]; then
+                log "Service control is off until ${CONF_DIR}/hub.yaml has an 'auth' section"
+            fi
+        fi
+        return
+    fi
+    if created_this_run "${CONF_DIR}/agent.token"; then
         log "Next: copy ${CONF_DIR}/agent.token to the hub as ${CONF_DIR}/tokens/$(hostname).token"
         log "and add this node to the hub's ${CONF_DIR}/hub.yaml (url: http://$(hostname -I 2>/dev/null | awk '{print $1}'):$(configured_port 9101))."
-        if [[ "${ENABLE_CONTROL}" -eq 1 ]]; then
-            log "Service control: copy ${CONF_DIR}/agent-admin.token to the hub as"
-            log "  ${CONF_DIR}/tokens/$(hostname).admin.token, set admin_token_file on the node"
-            log "  in hub.yaml, and make sure hub.yaml has 'auth' (control is off without it)."
-        fi
-    else
-        log "Next: edit ${CONF_DIR}/hub.yaml (nodes, auth), then: systemctl restart pimon-hub"
+    fi
+    if [[ "${ENABLE_CONTROL}" -eq 1 ]] && created_this_run "${CONF_DIR}/agent-admin.token"; then
+        log "Service control: copy ${CONF_DIR}/agent-admin.token to the hub as"
+        log "  ${CONF_DIR}/tokens/$(hostname).admin.token, set admin_token_file on the node"
+        log "  in hub.yaml, and make sure hub.yaml has 'auth' (control is off without it)."
     fi
 }
 
-main "$@"
+# Sourcing (for tests) defines the functions without running anything.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
