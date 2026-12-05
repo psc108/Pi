@@ -1,0 +1,30 @@
+# iperf3 server for pimon's network stress test and new-Pi assessments.
+# Install on the machine named as the peer (stress.peer / stress_peer):
+#   sudo install -m 0644 deploy/systemd/pimon-iperf3.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pimon-iperf3
+[Unit]
+Description=iperf3 server for pimon network stress tests
+Documentation=https://iperf.fr/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/iperf3 --server --port 5201
+Restart=always
+RestartSec=5
+# Runs unprivileged and needs no files: lock it down.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

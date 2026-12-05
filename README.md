@@ -2,9 +2,10 @@
 
 ## Purpose
 
-`pimon` monitors any number of Raspberry Pis (built and tested against the Pi 4B)
-from one dashboard. It is phase 1 of a wider admin/monitor/update platform; the
-agent API is the place later administration and update actions will hang off.
+`pimon` monitors and manages any number of Raspberry Pis (built and tested
+against the Pi 4B) from one dashboard: live readings and history, service
+control, pimon and OS updates, hardware stress tests, and a cluster of Pis in
+ordered groups, with sign-in through an Authelia front door.
 
 ```
 ┌──────────────┐   HTTPS/HTTP + bearer token   ┌────────────────────────────┐
@@ -21,6 +22,32 @@ agent API is the place later administration and update actions will hang off.
 - **Hub** (`pimon-hub`, one per fleet): polls every agent, keeps history in
   SQLite, flags offline nodes, and serves the dashboard. It can run on one of the
   Pis or on any Linux box.
+
+### What's built so far
+
+| Area | What it does | Details |
+|---|---|---|
+| Monitoring | Agent on each Pi, hub polls every 5 s; SQLite history; fleet and per-node dashboard; offline and throttling flags | [What is collected](#what-is-collected) |
+| Service control | unbound start/stop/reload, cache flush, live stats, config and DNS records editing with backups and rollback | [Service control](#service-control-unbound) |
+| pimon updates | Check for and deploy a pimon commit on a node from the dashboard | [Deploying updates](#deploying-updates-from-the-dashboard) |
+| OS updates | Refresh, upgrade, restart outdated services, reboot | [OS updates](#os-updates-from-the-dashboard) |
+| Stress test | CPU, memory, storage and network each held within 1% of the node's rated maximum, then a burn-in stability soak | [Stress test](#stress-test-from-the-dashboard) |
+| Assessments | Every stress run kept on the hub by node and board serial; new Pis assessed automatically when they join | [Assessment records](#assessment-records) |
+| Cluster | Ordered groups; new Pis added with a one-time join code (`install.sh --join`) | [Groups and adding Pis](#groups-and-adding-pis) |
+| Sign-in and roles | Authelia front door (viewer/operator/admin); local-only password login as the fallback | [Security notes](#security-notes) |
+
+Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
+front door:
+
+- Front-door install on the hub Pi: NGINX + Authelia (password + TOTP), TLS
+  from our own CA, and the `/api/join` bypass rule.
+- Moving the hub: a stable hub name, renaming a node while keeping its
+  history, group, audit and assessments, hub backup/restore onto new
+  hardware, and agents' firewall rules updated from the hub.
+- Agent TLS, issued by the hub's CA at join.
+- Cluster-wide updates, one group at a time: deploy pimon, upgrade the OS,
+  restart outdated services, reboot if needed, wait for health, and stop on a
+  failure. Pis in a group update together; the hub's own Pi goes last.
 
 ### What is collected
 
@@ -328,9 +355,8 @@ Things to know before running it on a busy Pi:
 - At 99% memory, the kernel kills the stress workers first if anything else
   grows (`OOMScoreAdjust=1000`). Real services can still be squeezed.
 - The storage test writes several GB to the SD card, which causes some wear.
-- The network test needs `iperf3 -s` on the peer, with TCP 5201 allowed in
-  the peer's firewall, e.g. `sudo ufw allow from 192.168.1.0/24 to any port
-  5201 proto tcp`.
+- The network test needs an iperf3 server on the peer, with TCP 5201 allowed
+  in the peer's firewall: see [Network test peer](#network-test-peer-iperf3).
 - Nothing else can start while a test runs: no deploys, OS jobs or reboots.
 - The burn-in is a stability soak, not a second rating. Every ticked load
   runs flat out together, the CPU and memory loads at `nice 19` so the
@@ -342,6 +368,59 @@ Things to know before running it on a busy Pi:
   is allowed) with no verification errors. Storage and network are measured
   and shown, not scored. Network runs both ways at once, rated against the
   both-ways rate (916.5 Mbit/s on gigabit, after the other direction's ACKs).
+
+### Network test peer (iperf3)
+
+The network stress test, and the network part of a new Pi's assessment,
+measure against an `iperf3` server on another machine on the LAN: the *peer*.
+Any Linux box on gigabit Ethernet will do (today stourport, 192.168.1.128);
+it must not be the Pi under test. Wi-Fi peers can't fill a gigabit link.
+
+Point pimon at it with `stress.peer` in a node's helper.yaml (the dashboard
+remembers the last peer you typed), and `stress_peer` in the hub's hub.yaml
+for new Pis' assessments.
+
+**Install and run it as a service** (Debian, Ubuntu or Raspberry Pi OS),
+from a clone of this repository on the peer:
+
+```bash
+sudo apt-get install -y --no-install-recommends iperf3
+# If apt asks whether to start iperf3 as a daemon, answer No: the unit below does it.
+sudo install -m 0644 deploy/systemd/pimon-iperf3.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now pimon-iperf3
+```
+
+`pimon-iperf3` listens on TCP 5201, starts at boot, restarts itself if it
+exits, and runs as an unprivileged throwaway user. If an `iperf3 -s` started
+by hand is still running, stop it first (`pkill -x iperf3`), or the service
+can't bind the port.
+
+**Open the port** to the LAN only:
+
+```bash
+sudo ufw allow from 192.168.1.0/24 to any port 5201 proto tcp
+```
+
+On a host whose firewall is managed some other way, add the same rule there.
+
+**Day to day:**
+
+| Task | Command |
+|---|---|
+| Is it running? | `systemctl status pimon-iperf3` |
+| Restart it (e.g. a test aborted and it reports "busy") | `sudo systemctl restart pimon-iperf3` |
+| Stop it / start it | `sudo systemctl stop pimon-iperf3` / `sudo systemctl start pimon-iperf3` |
+| Don't start at boot | `sudo systemctl disable --now pimon-iperf3` |
+| Its log | `journalctl -u pimon-iperf3 -n 50` |
+| Check it from a Pi (30 s, both ways) | `iperf3 -c <peer> -P 4 -t 30 --bidir` |
+| Run one by hand instead, in the foreground | `iperf3 -s` (Ctrl-C to stop) |
+
+One server runs one test at a time: a second Pi testing at the same moment
+gets "the server is busy". Its network test is skipped if the peer is busy
+when the test starts, and fails if it becomes busy part-way through.
+Assess new Pis one at a time, or give each its own port with a second copy of
+the unit (`--port 5202`, and that port in `stress.port`).
 
 ### Development
 
