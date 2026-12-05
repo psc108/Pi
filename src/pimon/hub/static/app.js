@@ -75,9 +75,23 @@ async function loadMe() {
   $("#whoami").title = me.via === "proxy" ? "Signed in through the front door" : "";
 }
 
+// Behind the front door an expired Authelia session turns API calls into a
+// plain 401: reload, and NGINX sends the browser to the sign-in page. Not more
+// than once in 30 s, so a hub-side 401 can't cause a reload loop.
+function reauthIfLapsed(resp) {
+  if (resp.status !== 401 || me.via !== "proxy") return;
+  const last = Number(sessionStorage.getItem("pimon.reauth") || 0);
+  if (Date.now() - last < 30000) return;
+  sessionStorage.setItem("pimon.reauth", String(Date.now()));
+  location.reload();
+}
+
 async function api(path) {
   const resp = await fetch(path, { headers: { Accept: "application/json" } });
-  if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText} for ${path}`);
+  if (!resp.ok) {
+    reauthIfLapsed(resp);
+    throw new Error(`${resp.status} ${resp.statusText} for ${path}`);
+  }
   return resp.json();
 }
 
@@ -667,6 +681,7 @@ async function apiSend(method, path, body) {
   let data = null;
   try { data = await resp.json(); } catch { /* non-JSON error body */ }
   if (!resp.ok) {
+    reauthIfLapsed(resp);
     const err = new Error(errorMessage(data, resp));
     err.detail = data?.detail;
     err.status = resp.status;

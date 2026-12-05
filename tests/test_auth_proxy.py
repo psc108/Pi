@@ -183,3 +183,41 @@ def test_join_through_the_front_door_uses_the_real_client(app, tmp_path: Path) -
             json={"code": code, "name": "pi-x", "token": TOKEN},
         )
         assert r.status_code == 403
+
+
+def test_join_command_behind_the_front_door_pins_the_ca(tmp_path: Path) -> None:
+    """NGINX talks http to the hub, but a new Pi must join over https on the
+    public name, trusting the cluster CA by its fingerprint."""
+    import hashlib
+    import ssl
+    import subprocess
+
+    key, crt = tmp_path / "ca.key", tmp_path / "ca.crt"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+         "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(key), "-out", str(crt),
+         "-days", "1", "-subj", "/CN=test root"],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    cfg = _cfg(tmp_path).model_copy(update={"ca_file": crt})
+    fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(crt.read_text())).hexdigest()
+    with TestClient(create_app(cfg, transport=_agent([])), client=FRONT_DOOR) as c:
+        r = c.post(
+            "/api/cluster/join-codes",
+            json={},
+            headers={**_as("carol", "admins"), "Host": "pimon.pi.home.arpa"},
+        )
+        cmd = r.json()["command"]
+        assert cmd.startswith(
+            "sudo ./deploy/install.sh --join https://pimon.pi.home.arpa "
+        )
+        assert cmd.endswith(f" --ca-fingerprint {fp}")
+        # The local password login (ssh tunnel) keeps the address it used.
+        cred = base64.b64encode(f"admin:{PW}".encode()).decode()
+        r = c.post(
+            "/api/cluster/join-codes",
+            json={},
+            headers={"Authorization": f"Basic {cred}", **CSRF},
+        )
+        assert "--join http://testserver --code" in r.json()["command"]
+        assert "--ca-fingerprint" not in r.json()["command"]

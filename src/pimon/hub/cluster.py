@@ -24,6 +24,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import ssl
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -423,8 +424,7 @@ def create_cluster_router(
         out = registry.new_code(
             body.group, body.uses, body.ttl_hours * 3600, user, body.assess
         )
-        hub = str(request.base_url).rstrip("/")
-        out["command"] = f"sudo ./deploy/install.sh --join {hub} --code {out['code']}"
+        out["command"] = _join_command(cfg, request, out["code"])
         audit(
             user,
             "-",
@@ -522,6 +522,37 @@ def create_cluster_router(
         }
 
     return router
+
+
+HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$")
+
+
+def ca_fingerprint(ca_file: Path | None) -> str | None:
+    """SHA-256 of the cluster root CA certificate (DER), lower-case hex."""
+    if ca_file is None:
+        return None
+    try:
+        der = ssl.PEM_cert_to_DER_cert(ca_file.read_text())
+    except (OSError, ValueError) as exc:
+        log.warning("ca_file %s: %s", ca_file, exc)
+        return None
+    return hashlib.sha256(der).hexdigest()
+
+
+def _join_command(cfg: HubConfig, request: Request, code: str) -> str:
+    """The install.sh line for a new Pi, pointing at the hub the way the
+    admin reached it. Behind the front door that is https on its public name
+    (NGINX talks plain http to the hub, so base_url would say http), with the
+    root CA pinned by fingerprint: the new Pi doesn't trust it yet."""
+    hub = str(request.base_url).rstrip("/")
+    extra = ""
+    host = request.headers.get("host", "")
+    if request.scope.get("pimon.via") == "proxy" and HOST_RE.match(host):
+        hub = f"https://{host}"
+        fp = ca_fingerprint(cfg.ca_file)
+        if fp:
+            extra = f" --ca-fingerprint {fp}"
+    return f"sudo ./deploy/install.sh --join {hub} --code {code}{extra}"
 
 
 async def _verify_agent(

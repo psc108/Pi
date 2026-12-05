@@ -34,13 +34,11 @@ ordered groups, with sign-in through an Authelia front door.
 | Stress test | CPU, memory, storage and network each held within 1% of the node's rated maximum, then a burn-in stability soak | [Stress test](#stress-test-from-the-dashboard) |
 | Assessments | Every stress run kept on the hub by node and board serial; new Pis assessed automatically when they join | [Assessment records](#assessment-records) |
 | Cluster | Ordered groups; new Pis added with a one-time join code (`install.sh --join`) | [Groups and adding Pis](#groups-and-adding-pis) |
-| Sign-in and roles | Authelia front door (viewer/operator/admin); local-only password login as the fallback | [Security notes](#security-notes) |
+| Front door | `deploy/frontdoor.sh`: HTTPS from the cluster's own CA, Authelia sign-in (password + TOTP), roles viewer/operator/admin; local-only password login as the fallback | [Front door](#front-door-https-and-sign-in) |
 
 Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
 front door:
 
-- Front-door install on the hub Pi: NGINX + Authelia (password + TOTP), TLS
-  from our own CA, and the `/api/join` bypass rule.
 - Moving the hub: a stable hub name, renaming a node while keeping its
   history, group, audit and assessments, hub backup/restore onto new
   hardware, and agents' firewall rules updated from the hub.
@@ -149,6 +147,8 @@ service itself is listening.
 | `--no-firewall` | off | Leave ufw untouched |
 | `--enable-control` | off | Agent only: install the root helper and an admin token (see [Service control](#service-control-unbound)) |
 | `--wheelhouse DIR` | unset | Offline install from a wheelhouse |
+| `--join URL` / `--code CODE` / `--name NAME` | unset | Add this Pi to a hub with a join code (see [Groups and adding Pis](#groups-and-adding-pis)) |
+| `--ca-fingerprint SHA256` | unset | With an `https://` join URL: fetch the cluster CA from `http://<hub>/ca.crt`, check its fingerprint, and trust it |
 | `--dry-run` | off | Print actions only |
 
 ### Service control (unbound)
@@ -275,6 +275,95 @@ running, and vice versa for reboots.
 OS updates are on by default once `--enable-control` is set up. To turn them
 off, or to stop the dashboard rebooting a node, set this in `helper.yaml`:
 `os_updates: {enabled: false}` or `os_updates: {allow_reboot: false}`.
+
+### Front door: HTTPS and sign-in
+
+`deploy/frontdoor.sh` turns the hub's Pi into the cluster's front door:
+
+```
+browser ──https──▶ NGINX :443 ──is this person signed in?──▶ Authelia 127.0.0.1:9091
+                      │ Remote-User / Remote-Groups + X-Pimon-Proxy-Secret
+                      └──────────────▶ pimon hub 127.0.0.1:8080
+```
+
+| Name | What it is |
+|---|---|
+| `pimon.pi.home.arpa` | the dashboard |
+| `auth.pi.home.arpa` | the Authelia sign-in page |
+| `pi.home.arpa` | the cluster's domain (`--domain`). `home.arpa` is reserved for home networks (RFC 8375), and browsers treat it as a real domain, unlike a made-up `.home` |
+
+What it sets up, all on the front-door Pi:
+
+1. **The cluster CA.** A root key (ECDSA P-384, 10 years, encrypted with a
+   passphrase you choose) and an issuing CA (P-256, 5 years). Both may only
+   vouch for names under `pi.home.arpa`: even if a key leaked, nothing it
+   signed would be trusted for any other site. Kept in `/etc/pimon/ca/`
+   (root only); the root certificate is published as
+   `/etc/pimon/pi.home.arpa-root-ca.crt` and at `http://pimon.pi.home.arpa/ca.crt`.
+2. **A certificate** for both names (P-256, 397 days).
+3. **Authelia** `v4.39.28`, downloaded from GitHub and checked against a pinned
+   SHA-256. It requires a password and TOTP. You add the first user, in
+   group `admins`, when the script asks.
+4. **The proxy secret** (`/etc/pimon/proxy.secret`), and `proxy_auth` plus
+   `ca_file` in hub.yaml. The hub then restarts.
+5. **NGINX**: http redirects to https; everything except `/api/join` and
+   `/healthz` needs a signed-in person. API calls with an expired session
+   get a 401, and the dashboard reloads to sign in again.
+6. **ufw**: 80 and 443 open to the LAN.
+
+**Run it** on the hub's Pi, from the repository:
+
+```bash
+sudo ./deploy/frontdoor.sh                      # asks for the CA passphrase and your user
+sudo ./deploy/frontdoor.sh --stage /tmp/fd     # preview: writes the files under /tmp/fd only
+```
+
+It is safe to re-run: it keeps the CA, Authelia's secrets and users, and
+the proxy secret. It renews the certificate when 30 days or fewer remain,
+which needs no passphrase.
+
+**Then, once:**
+
+1. **DNS.** On the unbound Records page in pimon, add a local zone
+   `pi.home.arpa` (type `static`) and A records for `pimon.pi.home.arpa` and
+   `auth.pi.home.arpa` pointing at the front-door Pi. When the hub moves,
+   only these records change.
+2. **Trust the root CA** on each device you browse from. Download
+   `http://pimon.pi.home.arpa/ca.crt`, check its SHA-256 fingerprint against
+   the one the script printed, then import it as a trusted root (Windows:
+   `certmgr.msc` › Trusted Root Certification Authorities; macOS: Keychain
+   Access, then *Always Trust*; Firefox: Settings › Certificates › Import;
+   Linux: copy it to `/usr/local/share/ca-certificates/` and run
+   `update-ca-certificates`).
+3. **Sign in** at `https://pimon.pi.home.arpa`. The first time, Authelia asks
+   you to register a TOTP app and sends a one-time code by "email": with no
+   mail server it is written to `/var/lib/authelia/notification.txt` on the
+   Pi (`sudo cat` it).
+
+**People and roles.** Add users to `/etc/authelia/users.yml`, then
+`sudo systemctl restart authelia`. Make each password hash with
+`authelia crypto hash generate argon2`. Groups map to pimon roles:
+`admins` → admin, `operators` → operator, `viewers` → viewer (see
+[Security notes](#security-notes)).
+
+**When Authelia is down,** the hub's password login (`auth` in hub.yaml)
+still works, from the Pi itself only:
+`ssh -L 8080:127.0.0.1:8080 <front-door Pi>`, then `http://127.0.0.1:8080`.
+
+**Adding Pis through the front door.** A join code made at
+`https://pimon.pi.home.arpa` gives an `https://` command with
+`--ca-fingerprint`. The new Pi fetches the root CA over http, keeps it only
+if the fingerprint matches, trusts it, then joins over https.
+`/api/join` skips Authelia (a new Pi can't sign in), so the join code is its
+credential, as before.
+
+**Lifetimes.** Certificate: 397 days, re-run the script in its last 30
+days. Issuing CA: 5 years; to replace it, delete
+`/etc/pimon/ca/intermediate.*`, re-run the script and give it the root
+passphrase, then re-run with `--renew-cert`. Root: 10 years. The root key is
+needed only to replace the issuing CA, so you can move
+`/etc/pimon/ca/root.key` (it is encrypted) to offline storage and bring it
+back when needed.
 
 ### Groups and adding Pis
 
@@ -496,6 +585,7 @@ dashboard hides them.
 | `request_timeout_s` | `4` | Per-request timeout to agents |
 | `retention_days` | `7` | History retention (pruned hourly) |
 | `stress_peer` | none | iperf3 server for new Pis' assessments, when the node has no `stress.peer` |
+| `ca_file` | none | The cluster root CA certificate (written by `frontdoor.sh`); join commands made through the front door pin its fingerprint |
 | `auth.username` / `auth.password_hash` | unset | Dashboard password login (admin); hash from `pimon-hub hash-password`. Local-only once `proxy_auth` is set |
 | `proxy_auth.secret_file` | n/a | Shared secret the front door sends as `X-Pimon-Proxy-Secret` (≥ 32 chars, 640 root:pimon) |
 | `proxy_auth.trusted_proxies` | `[127.0.0.1, ::1]` | Addresses/CIDRs the front door connects from |

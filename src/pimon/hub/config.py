@@ -107,6 +107,9 @@ class HubConfig(BaseModel):
     stress_peer: str | None = Field(
         default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$"
     )
+    # The cluster CA's root certificate (public; deploy/frontdoor.sh makes it).
+    # Join commands pin its SHA-256 so a new Pi can trust the front door.
+    ca_file: Path | None = None
     nodes: list[NodeConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")

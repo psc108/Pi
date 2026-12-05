@@ -18,6 +18,7 @@ ENABLE_CONTROL=0
 JOIN_URL=""
 JOIN_CODE=""
 JOIN_NAME=""
+CA_FINGERPRINT=""
 # Files this run created: the first-install setup hints are shown only for these.
 CREATED=()
 
@@ -43,6 +44,11 @@ Usage: sudo $(basename "$0") --role agent|hub [--allow-from ADDR] [--no-firewall
                      implies --role agent --enable-control and opens the
                      agent port to the hub only
   --name NAME        node name on the hub (default: this host's name)
+  --ca-fingerprint SHA256
+                     with an https --join URL: fetch the cluster's root CA
+                     from http://<hub>/ca.crt, check it has this SHA-256
+                     fingerprint, and trust it (the dashboard's join command
+                     includes it when you use the front door)
   --wheelhouse DIR   offline install: take all Python packages from DIR
                      (built with deploy/build-wheelhouse.sh), never from PyPI
   --dry-run          print the actions without changing anything
@@ -74,6 +80,7 @@ parse_args() {
             --join) JOIN_URL="${2:-}"; shift 2 ;;
             --code) JOIN_CODE="${2:-}"; shift 2 ;;
             --name) JOIN_NAME="${2:-}"; shift 2 ;;
+            --ca-fingerprint) CA_FINGERPRINT="${2:-}"; shift 2 ;;
             --dry-run) DRY_RUN=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) log "unknown argument: $1"; usage; exit 64 ;;
@@ -415,6 +422,17 @@ join_defaults() {
         log "--code: not a join code (they start with pmj-); copy it from the dashboard"
         exit 64
     fi
+    if [[ -n "${CA_FINGERPRINT}" ]]; then
+        CA_FINGERPRINT="$(tr -d ':' <<<"${CA_FINGERPRINT}" | tr 'A-F' 'a-f')"
+        if [[ ! "${CA_FINGERPRINT}" =~ ^[0-9a-f]{64}$ ]]; then
+            log "--ca-fingerprint: expected a SHA-256 fingerprint (64 hex digits)"
+            exit 64
+        fi
+        if [[ "${JOIN_URL}" != https://* ]]; then
+            log "--ca-fingerprint goes with an https:// --join URL"
+            exit 64
+        fi
+    fi
     JOIN_NAME="${JOIN_NAME:-$(hostname)}"
     if [[ ! "${JOIN_NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]]; then
         log "--name ${JOIN_NAME}: 1-63 chars of letters, digits, '.', '_' or '-'"
@@ -440,6 +458,50 @@ join_defaults() {
     fi
 }
 
+# Fetch the cluster's root CA over plain http and keep it only if its SHA-256
+# matches the fingerprint from the dashboard: the fingerprint, copied from a
+# signed-in page, is what makes the download trustworthy.
+fetch_cluster_ca() {  # url fingerprint dest
+    python3 - "$1" "$2" "$3" <<'PYCA'
+import hashlib, ssl, sys, urllib.request
+url, want, dest = sys.argv[1:4]
+try:
+    with urllib.request.urlopen(url, timeout=15) as resp:
+        pem = resp.read(65536).decode("ascii")
+    der = ssl.PEM_cert_to_DER_cert(pem)
+except (OSError, ValueError, UnicodeDecodeError) as exc:
+    print(f"[pimon-install] cannot fetch the cluster CA from {url}: {exc}", file=sys.stderr)
+    sys.exit(1)
+got = hashlib.sha256(der).hexdigest()
+if got != want:
+    print(f"[pimon-install] the CA at {url} has fingerprint {got}, not {want}: "
+          "refusing it (wrong hub, or someone in the way)", file=sys.stderr)
+    sys.exit(1)
+with open(dest, "w") as fh:
+    fh.write(ssl.DER_cert_to_PEM_cert(der))
+PYCA
+}
+
+trust_cluster_ca() {
+    local host dest tmp
+    host="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname)' "${JOIN_URL}")"
+    dest="/usr/local/share/ca-certificates/pimon-cluster-${host}.crt"
+    log "checking the cluster CA at http://${host}/ca.crt against the fingerprint"
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        return
+    fi
+    tmp="$(mktemp)"
+    if ! fetch_cluster_ca "http://${host}/ca.crt" "${CA_FINGERPRINT}" "${tmp}"; then
+        rm -f "${tmp}"
+        exit 1
+    fi
+    install -D -m 644 "${tmp}" "${dest}"
+    rm -f "${tmp}"
+    update-ca-certificates >/dev/null
+    JOIN_CAFILE="${dest}"
+    log "trusting the cluster CA (${dest})"
+}
+
 # Register this Pi with the hub: send the join code and this agent's tokens.
 # The hub accepts only after reaching the agent back with them.
 join_hub() {
@@ -450,6 +512,9 @@ join_hub() {
         scheme="https"
         host="$(hostname -f 2>/dev/null || hostname)"
     fi
+    if [[ -n "${CA_FINGERPRINT}" ]]; then
+        trust_cluster_ca
+    fi
     log "joining ${JOIN_URL} as '${JOIN_NAME}' (agent ${scheme}, port ${port})"
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         log "(dry run: not contacting the hub)"
@@ -458,8 +523,8 @@ join_hub() {
     # Tokens are read from their files by python, never put on a command line.
     JOIN_URL="${JOIN_URL}" JOIN_CODE="${JOIN_CODE}" JOIN_NAME="${JOIN_NAME}" \
         AGENT_PORT="${port}" AGENT_SCHEME="${scheme}" AGENT_HOST="${host}" \
-        CONF_DIR="${CONF_DIR}" python3 - <<'PYJOIN'
-import json, os, socket, sys, time, urllib.error, urllib.request
+        JOIN_CAFILE="${JOIN_CAFILE:-}" CONF_DIR="${CONF_DIR}" python3 - <<'PYJOIN'
+import json, os, socket, ssl, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 env = os.environ
@@ -499,7 +564,8 @@ req = urllib.request.Request(
     method="POST",
 )
 try:
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    ctx = ssl.create_default_context(cafile=env.get("JOIN_CAFILE") or None)
+    with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
         out = json.load(resp)
 except urllib.error.HTTPError as exc:
     try:

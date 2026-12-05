@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import socket
@@ -96,3 +97,67 @@ def test_join_reports_the_hubs_reason(tmp_path: Path, agent_port: int) -> None:
         server.shutdown()
     assert proc.returncode == 1
     assert "refused the join (HTTP 403): join code is not valid" in proc.stderr
+
+
+def _ca_server(pem: str) -> HTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - http.server API
+            data = pem.encode()
+            self.send_response(200 if self.path == "/ca.crt" else 404)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
+def test_the_cluster_ca_is_trusted_only_with_the_right_fingerprint(
+    tmp_path: Path,
+) -> None:
+    """Behind the front door the join URL is https with the cluster's own CA:
+    install.sh fetches it over http, so the pinned fingerprint is what counts."""
+    key, crt = tmp_path / "k.pem", tmp_path / "c.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+         "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(key), "-out", str(crt),
+         "-days", "1", "-subj", "/CN=test root"],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    der = subprocess.run(
+        ["openssl", "x509", "-in", str(crt), "-outform", "DER"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    good = hashlib.sha256(der).hexdigest()
+    server = _ca_server(crt.read_text())
+    url = f"http://127.0.0.1:{server.server_port}/ca.crt"
+    try:
+        for fp, ok in ((good, True), ("0" * 64, False)):
+            dest = tmp_path / f"out-{ok}.crt"
+            proc = subprocess.run(
+                ["bash", "-c", f'source "{INSTALL_SH}"; fetch_cluster_ca "$@"', "x",
+                 url, fp, str(dest)],
+                capture_output=True, text=True,
+            )  # fmt: skip
+            assert (proc.returncode == 0) is ok, proc.stderr
+            assert dest.exists() is ok
+            if not ok:
+                assert "refusing it" in proc.stderr
+    finally:
+        server.shutdown()
+    assert "BEGIN CERTIFICATE" in (tmp_path / "out-True.crt").read_text()
+
+
+def test_ca_fingerprint_needs_https(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        [str(INSTALL_SH), "--join", "http://hub:8080", "--code", "pmj-abcdefghijkl",
+         "--ca-fingerprint", "ab" * 32, "--dry-run"],
+        capture_output=True, text=True,
+    )  # fmt: skip
+    assert proc.returncode == 64 and "goes with an https://" in proc.stderr
