@@ -5,6 +5,7 @@ import os
 import subprocess
 import time
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -215,6 +216,8 @@ def shims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         (bin_dir / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     monkeypatch.setattr(stress, "RAMP_S", 1)
+    # This machine's own OOM kills must not show up as the test's.
+    monkeypatch.setattr(stress, "_oom_kills", lambda: 0)
     # Don't let this machine's own temperature trip the 85 C stop mid-test.
     real = stress.Sampler.sample
     monkeypatch.setattr(
@@ -311,7 +314,7 @@ def test_memory_is_topped_up_when_the_kernel_frees_some(
     # (the 20 s hold leaves room for two, not one every 3 s check).
     adds = [ln for ln in log.splitlines() if "$ stress-ng --vm 1 " in ln]
     assert 1 <= len(adds) <= 2, log
-    assert all("--vm-bytes 268435456 " in a and "--quiet" in a for a in adds)
+    assert all("--vm-bytes 268435456 " in a and "--oomable --quiet" in a for a in adds)
     job = tester.status()["job"]
     assert "memory" in job["results"], (job, log)
     assert job["results"]["memory"]["metrics"]["stress_ng_rc"] == 0
@@ -388,9 +391,50 @@ def test_memory_backs_off_when_the_kernel_kills_workers(
     tester.run_job(["memory"], 24, 0, None)
     st = tester.status()
     res = st["job"]["results"]["memory"]
-    assert "the kernel killed a stress worker" in st["log"]
+    assert "the kernel killed 1 stress worker(s)" in st["log"]
     assert "now aiming at 99.1%" in st["log"]
     assert res["metrics"]["workers_killed"] >= 1
     assert "killed" in res["achieved"] and res["metrics"]["stress_ng_rc"] == 0
     adds = [ln for ln in st["log"].splitlines() if "$ stress-ng --vm 1 " in ln]
     assert len(adds) <= 2  # 10 s quiet after each kill, not a refill storm
+
+
+def test_restarted_workers_are_seen_through_the_oom_counter(
+    tester: StressTester, shims: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stress-ng restarts a worker the kernel kills, so nothing exits: in the
+    pi-dns1 burn-in memory swung 99% -> 80% -> 99% while more was added. Count
+    kills from /proc/vmstat, give back the newest top-up, and add nothing while
+    the restarted worker is still claiming its memory."""
+    gib = 1 << 30
+    t0 = time.monotonic()
+    kills = {"n": 0}
+
+    def meminfo() -> dict[str, int]:
+        el = time.monotonic() - t0
+        if el < 8:  # settled short of the target: one top-up goes in
+            used = 0.95
+        elif el < 9:  # the kernel kills a worker...
+            kills["n"] = 1
+            used = 0.80
+        else:  # ...stress-ng restarts it and it climbs back, 1% a second
+            used = min(0.95, 0.80 + 0.01 * (el - 9))
+        return {"MemTotal": 4 * gib, "MemAvailable": int(4 * gib * (1 - used))}
+
+    monkeypatch.setattr(stress, "_meminfo", meminfo)
+    monkeypatch.setattr(stress, "_oom_kills", lambda: kills["n"])
+    (shims / "stress-ng").write_text("#!/bin/sh\nsleep 31\n")
+    tester.run_job(["memory"], 30, 0, None)
+    st = tester.status()
+    log = st["log"]
+    assert "the kernel killed 1 stress worker(s)" in log, log
+    assert "gave back the last top-up" in log
+    assert st["job"]["results"]["memory"]["metrics"]["workers_killed"] == 1
+    # One top-up before the kill; none while the restarted worker climbs
+    # (9 s to 24 s), one more only after it has levelled out.
+    times = [ln[1:9] for ln in log.splitlines() if "% in use, adding" in ln]
+    adds = [ln for ln in log.splitlines() if "$ stress-ng --vm 1 " in ln]
+    assert len(adds) == len(times) <= 3, log
+    start = datetime.strptime(log.splitlines()[0][1:9], "%H:%M:%S")
+    secs = [(datetime.strptime(x, "%H:%M:%S") - start).seconds for x in times]
+    assert not [x for x in secs if 10 <= x < 23], (secs, log)

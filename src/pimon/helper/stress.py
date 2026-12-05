@@ -115,6 +115,17 @@ def _meminfo() -> dict[str, int]:
     return out
 
 
+def _oom_kills() -> int | None:
+    """How many processes the kernel's OOM killer has killed since boot.
+    stress-ng restarts a killed worker, so its exit can't be seen: count here."""
+    for line in (read_text("/proc/vmstat") or "").splitlines():
+        key, _, value = line.partition(" ")
+        if key == "oom_kill":
+            with contextlib.suppress(ValueError):
+                return int(value)
+    return None
+
+
 def _root_block_device() -> str | None:
     """Whole-disk name (mmcblk0, sda, nvme0n1) holding the root filesystem."""
     dev = os.stat("/").st_dev
@@ -749,7 +760,10 @@ class StressTester:
             ) -> list[str]:
                 return ["stress-ng", "--vm", str(workers), "--vm-bytes", str(nbytes),
                         "--vm-keep", "--vm-locked", "--verify", "--timeout", f"{t}s",
-                        *(["--quiet"] if quiet else ["--metrics-brief"])]  # fmt: skip
+                        # A killed top-up stays dead (--oomable) instead of
+                        # being restarted into the same shortage.
+                        *(["--oomable", "--quiet"] if quiet
+                          else ["--metrics-brief"])]  # fmt: skip
 
             def memory_topper(
                 t: int, main: subprocess.Popen
@@ -767,34 +781,62 @@ class StressTester:
                 st = {"killed": 0, "aim_permille": round(MEM_SETPOINT * 1000)}
                 quiet_until = [time.monotonic() + 6]  # let the first fill land
                 gone: set[int] = set()
+                oom_seen = [_oom_kills()]
+                last_used: list[float | None] = [None]
 
-                def top_up(left: float) -> None:
-                    now = time.monotonic()
+                def killed_now(left: float) -> int:
+                    exited = 0
                     for q in [main, *extra]:
                         # Exited well before the end: killed by the kernel.
                         if q.pid not in gone and q.poll() is not None and left > 10:
                             gone.add(q.pid)
-                            st["killed"] += 1
-                            st["aim_permille"] = max(
-                                round(TARGET * 1000) + 1, st["aim_permille"] - 2
-                            )
-                            say(
-                                f"memory: the kernel killed a stress worker (out of "
-                                f"memory); now aiming at {st['aim_permille'] / 10}%"
-                            )
-                            quiet_until[0] = now + 10
-                    if now < quiet_until[0] or left < 8 or len(extra) >= 40:
-                        return
+                            exited += 1
+                    oom = _oom_kills()
+                    counted = 0
+                    if oom is not None and oom_seen[0] is not None:
+                        counted = max(0, oom - oom_seen[0])
+                    oom_seen[0] = oom
+                    return max(exited, counted)
+
+                def top_up(left: float) -> None:
+                    now = time.monotonic()
+                    kills = killed_now(left)
+                    if kills:
+                        st["killed"] += kills
+                        st["aim_permille"] = max(
+                            round(TARGET * 1000) + 1, st["aim_permille"] - 2 * kills
+                        )
+                        # stress-ng restarts a killed worker, which claims its
+                        # memory again: make room for it by giving back the
+                        # newest top-up rather than fighting over the same RAM.
+                        shed = next(
+                            (q for q in reversed(extra) if q.poll() is None), None
+                        )
+                        if shed is not None:
+                            with contextlib.suppress(ProcessLookupError):
+                                os.killpg(shed.pid, signal.SIGTERM)
+                            gone.add(shed.pid)
+                        say(
+                            f"memory: the kernel killed {kills} stress worker(s) "
+                            f"(out of memory); now aiming at "
+                            f"{st['aim_permille'] / 10}%"
+                            + ("; gave back the last top-up" if shed else "")
+                        )
+                        quiet_until[0] = now + TOPUP_SETTLE_S
                     mem = _meminfo()
                     total, avail = mem["MemTotal"], mem["MemAvailable"]
+                    used = (total - avail) / total
+                    # Still climbing (a fill or a restarted worker claiming its
+                    # memory): judge once it levels out, not part-way up.
+                    rising = last_used[0] is not None and used - last_used[0] > 0.003
+                    last_used[0] = used
+                    if rising or now < quiet_until[0] or left < 8 or len(extra) >= 40:
+                        return
                     short = avail - int(total * (1 - st["aim_permille"] / 1000))
                     if short < 4 << 20:
                         return
                     add = min(short, TOPUP_MAX)
-                    say(
-                        f"memory: {100 * (total - avail) / total:.2f}% in use, "
-                        f"adding {add >> 20} MiB"
-                    )
+                    say(f"memory: {100 * used:.2f}% in use, adding {add >> 20} MiB")
                     extra.append(spawn(vm_cmd(1, add, int(left), quiet=True)))
                     quiet_until[0] = now + TOPUP_SETTLE_S
 
