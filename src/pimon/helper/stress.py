@@ -1,0 +1,938 @@
+"""Hardware stress test: push each area to within 1% of its rated maximum.
+
+Targets come from the node's own hardware (the same sources the agent's
+node card uses): core count and maximum CPU clock, total RAM, the root block
+device, and the default-route network interface and its link speed.
+
+| area    | load                         | pass if, averaged over the hold     |
+|---------|------------------------------|-------------------------------------|
+| cpu     | stress-ng on every core      | each core >= 99% busy and the clock |
+|         |                              | >= 99% of its maximum               |
+| memory  | stress-ng vm, written+verified| >= 99% of RAM in use, no errors    |
+| storage | fio seq/random read/write    | root device busy >= 99% of the time |
+| network | iperf3 to a peer, both ways  | >= 99% of the achievable TCP rate   |
+|         |                              | (link speed less protocol overhead) |
+| burn-in | all of the above at once     | each area as above                  |
+
+Temperature and supply voltage are watched throughout: the run stops at the
+rated limit (85 C by default) or on under-voltage, and the report records
+peak temperature, lowest clock and any throttling.
+
+Runs as the transient unit `pimon-stress.service` with OOMScoreAdjust=1000,
+so at 99% memory the kernel kills the stressor before any real service.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ipaddress
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from pimon.agent.hardware import decode_revision, read_text
+from pimon.agent.vcgencmd import decode_throttled, parse_throttled
+from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, StressConfig
+from pimon.helper.deploy import UNIT as DEPLOY_UNIT
+from pimon.helper.deploy import _read_json, _write_json
+from pimon.helper.osupdate import APT_ENV, APT_OPTS
+from pimon.helper.osupdate import UNIT as OS_UNIT
+from pimon.helper.protocol import HelperError
+
+log = logging.getLogger("pimon.helper.stress")
+
+Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
+UNIT = "pimon-stress.service"
+AREAS = ("cpu", "memory", "storage", "network")
+TOOLS = {"stress-ng": "stress-ng", "fio": "fio", "iperf3": "iperf3"}
+TARGET = 0.99
+RAMP_S = 15  # load settles before the hold window is measured
+MIN_HOLD_S, MAX_HOLD_S = 60, 3600
+MAX_BURNIN_S = 4 * 3600
+LOG_TAIL_BYTES = 24_000
+_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9-]{1,63})*$")
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _set_oom_score(value: int) -> None:
+    with contextlib.suppress(OSError):
+        Path("/proc/self/oom_score_adj").write_text(str(value))
+
+
+def _oom_victim() -> None:
+    """preexec_fn for load generators: first in line for the OOM killer."""
+    _set_oom_score(1000)
+
+
+def valid_peer(peer: Any) -> str | None:
+    if peer in (None, ""):
+        return None
+    if not isinstance(peer, str) or len(peer) > 253:
+        raise HelperError("invalid", "peer must be a host name or IP address")
+    with contextlib.suppress(ValueError):
+        return str(ipaddress.ip_address(peer))
+    if not _HOST_RE.match(peer):
+        raise HelperError("invalid", "peer must be a host name or IP address")
+    return peer
+
+
+# ---------------------------------------------------------------- hardware
+
+
+def tcp_efficiency(mtu: int) -> float:
+    """Share of an Ethernet link TCP payload can use: IPv4+TCP+timestamps
+    (52 B) out of each frame on the wire (MTU + 38 B framing)."""
+    return (mtu - 52) / (mtu + 38)
+
+
+def _meminfo() -> dict[str, int]:
+    out = {}
+    for line in (read_text("/proc/meminfo") or "").splitlines():
+        key, _, rest = line.partition(":")
+        with contextlib.suppress(ValueError, IndexError):
+            out[key] = int(rest.split()[0]) * 1024
+    return out
+
+
+def _root_block_device() -> str | None:
+    """Whole-disk name (mmcblk0, sda, nvme0n1) holding the root filesystem."""
+    dev = os.stat("/").st_dev
+    path = Path(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}")
+    try:
+        real = path.resolve(strict=True)
+    except OSError:
+        return None
+    return real.parent.name if (real / "partition").exists() else real.name
+
+
+def _default_iface() -> str | None:
+    for line in (read_text("/proc/net/route") or "").splitlines()[1:]:
+        fields = line.split()
+        if len(fields) > 2 and fields[1] == "00000000":
+            return fields[0]
+    return None
+
+
+def _wifi_bitrate(iface: str) -> float | None:
+    if not shutil.which("iw"):
+        return None
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        out = subprocess.run(
+            ["iw", "dev", iface, "link"], capture_output=True, text=True, timeout=5
+        ).stdout
+        m = re.search(r"tx bitrate:\s*([\d.]+)\s*MBit/s", out)
+        if m:
+            return float(m.group(1))
+    return None
+
+
+def rated() -> dict[str, Any]:
+    """The node's rated maxima, from the same sources as the node card."""
+    revision = None
+    for line in (read_text("/proc/cpuinfo") or "").splitlines():
+        if line.lower().startswith("revision"):
+            revision = decode_revision(line.split(":", 1)[1].strip())
+    max_khz = read_text("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+    mem = _meminfo()
+    iface = _default_iface()
+    net: dict[str, Any] = {"iface": iface}
+    if iface:
+        base = Path("/sys/class/net") / iface
+        wireless = (base / "wireless").exists() or (base / "phy80211").exists()
+        mtu = int(read_text(base / "mtu") or 1500)
+        net.update(wireless=wireless, mtu=mtu)
+        if wireless:
+            net["link_mbps"] = _wifi_bitrate(iface)
+            net["achievable_mbps"] = None  # no meaningful rating on Wi-Fi
+        else:
+            speed = read_text(base / "speed")
+            link = int(speed) if speed and speed.lstrip("-").isdigit() else -1
+            net["link_mbps"] = link if link > 0 else None
+            net["achievable_mbps"] = (
+                round(link * tcp_efficiency(mtu), 1) if link > 0 else None
+            )
+    return {
+        "model": read_text("/proc/device-tree/model"),
+        "board_memory_mb": (revision or {}).get("memory_mb"),
+        "cores": os.cpu_count() or 1,
+        "max_freq_mhz": int(max_khz) // 1000 if max_khz else None,
+        "mem_total": mem.get("MemTotal"),
+        "block_device": _root_block_device(),
+        "net": net,
+        "temp_limit_c": None,  # filled in from config
+    }
+
+
+# ---------------------------------------------------------------- sampling
+
+
+class Sampler(threading.Thread):
+    """One sample a second; flags an abort on over-temperature/under-voltage."""
+
+    def __init__(self, temp_limit: float, block: str | None, live: Callable) -> None:
+        super().__init__(name="stress-sampler", daemon=True)
+        self.temp_limit = temp_limit
+        self.block = block
+        self.live = live
+        self.samples: list[dict[str, Any]] = []
+        self.phase = "starting"
+        self.abort: str | None = None
+        self.stop_event = threading.Event()
+        self._prev_cpu: list[tuple[int, int]] | None = None
+        self._prev_io: tuple[float, int] | None = None
+
+    @staticmethod
+    def _cpu_times() -> list[tuple[int, int]]:
+        out = []
+        for line in (read_text("/proc/stat") or "").splitlines():
+            if line.startswith("cpu") and line[3:4].isdigit():
+                v = [int(x) for x in line.split()[1:9]]
+                idle = v[3] + v[4]
+                out.append((sum(v) - idle, sum(v)))
+        return out
+
+    def _io_ticks(self) -> int | None:
+        for line in (read_text("/proc/diskstats") or "").splitlines():
+            f = line.split()
+            if len(f) > 12 and f[2] == self.block:
+                return int(f[12])  # ms spent doing I/O
+        return None
+
+    @staticmethod
+    def _throttled() -> int | None:
+        if not shutil.which("vcgencmd"):
+            return None
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            out = subprocess.run(
+                ["vcgencmd", "get_throttled"], capture_output=True, text=True, timeout=3
+            ).stdout
+            return parse_throttled(out)
+        return None
+
+    def sample(self) -> dict[str, Any]:
+        now = time.monotonic()
+        cpu = self._cpu_times()
+        per_core = None
+        if self._prev_cpu and len(self._prev_cpu) == len(cpu):
+            per_core = [
+                round(100 * (b1 - b0) / (t1 - t0), 1) if t1 > t0 else 0.0
+                for (b0, t0), (b1, t1) in zip(self._prev_cpu, cpu, strict=True)
+            ]
+        self._prev_cpu = cpu
+        busy = None
+        ticks = self._io_ticks() if self.block else None
+        if ticks is not None:
+            if self._prev_io:
+                dt = (now - self._prev_io[0]) * 1000
+                busy = round(min(100.0, 100 * (ticks - self._prev_io[1]) / dt), 1)
+            self._prev_io = (now, ticks)
+        mem = _meminfo()
+        total, avail = mem.get("MemTotal"), mem.get("MemAvailable")
+        temp = read_text("/sys/class/thermal/thermal_zone0/temp")
+        freq = read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+        throttled = self._throttled()
+        return {
+            "t": _now(),
+            "phase": self.phase,
+            "cpu": per_core,
+            "freq_mhz": int(freq) // 1000 if freq else None,
+            "temp_c": round(int(temp) / 1000, 1) if temp else None,
+            "mem_used_pct": (
+                round(100 * (total - avail) / total, 2)
+                if total and avail is not None
+                else None
+            ),
+            "disk_busy_pct": busy,
+            "throttled": throttled,
+        }
+
+    def run(self) -> None:
+        while not self.stop_event.wait(1.0):
+            s = self.sample()
+            if s["cpu"] is None:
+                continue
+            self.samples.append(s)
+            if s["temp_c"] is not None and s["temp_c"] >= self.temp_limit:
+                self.abort = (
+                    f"temperature reached {s['temp_c']} C "
+                    f"(limit {self.temp_limit:g} C)"
+                )
+            if s["throttled"] is not None and s["throttled"] & 1:
+                self.abort = "under-voltage detected: the power supply cannot keep up"
+            self.live(s)
+
+    def window(self, phase: str, skip_s: float = RAMP_S) -> list[dict[str, Any]]:
+        mine = [s for s in self.samples if s["phase"] == phase]
+        if not mine:
+            return []
+        start = mine[0]["t"] + skip_s
+        held = [s for s in mine if s["t"] >= start]
+        return held or mine
+
+
+def _mean(values: list[float]) -> float | None:
+    values = [v for v in values if v is not None]
+    return round(sum(values) / len(values), 2) if values else None
+
+
+def cpu_result(samples: list[dict[str, Any]], max_mhz: int | None) -> dict[str, Any]:
+    cores = [s["cpu"] for s in samples if s["cpu"]]
+    per_core = (
+        [_mean([c[i] for c in cores]) for i in range(len(cores[0]))] if cores else []
+    )
+    freqs = [s["freq_mhz"] for s in samples if s["freq_mhz"]]
+    mean_freq = _mean(freqs)
+    worst = min(per_core) if per_core else None
+    freq_pct = round(100 * mean_freq / max_mhz, 2) if mean_freq and max_mhz else None
+    ok = (
+        worst is not None
+        and worst >= 100 * TARGET
+        and (freq_pct is None or freq_pct >= 100 * TARGET)
+    )
+    return {
+        "status": "pass" if ok else "fail",
+        "target": f">= {100 * TARGET:g}% busy on every core at >= {100 * TARGET:g}% of "
+        f"{max_mhz or '?'} MHz",
+        "achieved": (
+            f"lowest core {worst}% busy, clock {freq_pct}% of max"
+            if worst is not None
+            else "no samples"
+        ),
+        "metrics": {
+            "per_core_pct": per_core,
+            "mean_freq_mhz": mean_freq,
+            "min_freq_mhz": min(freqs) if freqs else None,
+            "freq_pct": freq_pct,
+        },
+    }
+
+
+def memory_result(samples: list[dict[str, Any]], rc: int | None) -> dict[str, Any]:
+    used = _mean([s["mem_used_pct"] for s in samples])
+    peak = max((s["mem_used_pct"] or 0 for s in samples), default=None)
+    errors = rc not in (0, None)
+    ok = used is not None and used >= 100 * TARGET and not errors
+    return {
+        "status": "pass" if ok else "fail",
+        "target": f">= {100 * TARGET:g}% of RAM in use, written and verified",
+        "achieved": f"{used}% in use (peak {peak}%)"
+        + ("; stress-ng reported errors (see log)" if errors else ""),
+        "metrics": {"mean_used_pct": used, "peak_used_pct": peak, "stress_ng_rc": rc},
+    }
+
+
+def storage_result(
+    samples: list[dict[str, Any]], fio: dict[str, dict[str, float]]
+) -> dict[str, Any]:
+    busy = _mean([s["disk_busy_pct"] for s in samples])
+    ok = busy is not None and busy >= 100 * TARGET
+    return {
+        "status": "pass" if ok else "fail",
+        "target": f"device busy >= {100 * TARGET:g}% of the time",
+        "achieved": f"{busy}% busy" if busy is not None else "device not found",
+        "metrics": {"mean_busy_pct": busy, **fio},
+    }
+
+
+def network_result(
+    results: dict[str, float | None], net: dict[str, Any], error: str | None
+) -> dict[str, Any]:
+    achievable = net.get("achievable_mbps")
+    if error:
+        return {"status": "skipped", "target": "", "achieved": error, "metrics": {}}
+    worst = min((v for v in results.values() if v is not None), default=None)
+    if achievable is None:
+        return {
+            "status": "info",
+            "target": "no rated TCP rate for this link (Wi-Fi or unknown speed)",
+            "achieved": ", ".join(f"{k} {v} Mbit/s" for k, v in results.items()),
+            "metrics": {**results, "link_mbps": net.get("link_mbps")},
+        }
+    pct = round(100 * worst / achievable, 2) if worst is not None else None
+    ok = pct is not None and pct >= 100 * TARGET
+    return {
+        "status": "pass" if ok else "fail",
+        "target": f">= {100 * TARGET:g}% of {achievable} Mbit/s achievable "
+        f"({net.get('link_mbps')} Mbit/s link, MTU {net.get('mtu')})",
+        "achieved": ", ".join(f"{k} {v} Mbit/s" for k, v in results.items())
+        + (f" (worst {pct}%)" if pct is not None else ""),
+        "metrics": {**results, "worst_pct": pct, "achievable_mbps": achievable},
+    }
+
+
+def parse_fio(text: str) -> dict[str, float]:
+    try:
+        job = json.loads(text[text.index("{") :])["jobs"][0]
+    except (ValueError, KeyError, IndexError):
+        return {}
+    out = {}
+    for side in ("read", "write"):
+        if job[side]["io_bytes"]:
+            out["mb_s"] = round(job[side]["bw"] / 1024, 1)
+            out["iops"] = round(job[side]["iops"])
+            out["lat_ms"] = round(job[side]["clat_ns"]["mean"] / 1e6, 2)
+    return out
+
+
+def parse_iperf(text: str) -> tuple[float | None, str | None]:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None, "iperf3 gave no result"
+    if data.get("error"):
+        return None, data["error"]
+    end = data.get("end", {})
+    sums = end.get("sum_received") or end.get("sum") or {}
+    bps = sums.get("bits_per_second")
+    return (round(bps / 1e6, 1) if bps else None), None
+
+
+def burnin_result(res: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """During a burn-in the cores are shared with the memory, storage and
+    network loads, so they can't each be 99% busy with CPU work as well:
+    the CPU passes if the clock holds at its maximum; the others as usual."""
+    clock = res["cpu"]["metrics"]["freq_pct"]
+    others_ok = all(
+        v["status"] in ("pass", "info") for k, v in res.items() if k != "cpu"
+    )
+    ok = others_ok and (clock is None or clock >= 100 * TARGET)
+    return {
+        "status": "pass" if ok else "fail",
+        "target": "every area at once; clock held at >= 99% of max",
+        "achieved": "; ".join(f"{k}: {v['achieved']}" for k, v in res.items()),
+        "metrics": {k: v["metrics"] for k, v in res.items()},
+    }
+
+
+# ---------------------------------------------------------------- the tester
+
+
+class StressTester:
+    def __init__(
+        self,
+        cfg: StressConfig,
+        runner: Runner,
+        config_path: Path = DEFAULT_CONFIG_PATH,
+    ) -> None:
+        self.cfg = cfg
+        self._run_cmd = runner
+        self.config_path = config_path
+        self._stopping = threading.Event()
+
+    @property
+    def state_file(self) -> Path:
+        return self.cfg.state_dir / "state.json"
+
+    @property
+    def live_file(self) -> Path:
+        return self.cfg.state_dir / "live.json"
+
+    @property
+    def log_file(self) -> Path:
+        return self.cfg.state_dir / "stress.log"
+
+    def _active(self, unit: str) -> bool:
+        try:
+            proc = self._run_cmd(["systemctl", "is-active", unit], 10.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HelperError("failed", f"systemctl failed: {exc}") from exc
+        return proc.stdout.strip() in ("active", "activating", "reloading")
+
+    def running(self) -> bool:
+        return self._active(UNIT)
+
+    def _log_tail(self) -> str:
+        try:
+            with self.log_file.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - LOG_TAIL_BYTES))
+                data = fh.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+        return data if size <= LOG_TAIL_BYTES else "…" + data.split("\n", 1)[-1]
+
+    # ------------------------------------------------------------ helper ops
+
+    def status(self) -> dict[str, Any]:
+        r = rated()
+        r["temp_limit_c"] = self.cfg.temp_limit_c
+        return {
+            "configured": True,
+            "rated": r,
+            "defaults": {
+                "hold_s": self.cfg.hold_s,
+                "burnin_s": self.cfg.burnin_s,
+                "peer": self.cfg.peer,
+                "port": self.cfg.port,
+            },
+            "tools": {t: bool(shutil.which(t)) for t in TOOLS},
+            "running": self.running(),
+            "job": _read_json(self.state_file),
+            "live": _read_json(self.live_file),
+            "log": self._log_tail(),
+        }
+
+    def start(self, request: dict[str, Any]) -> dict[str, Any]:
+        areas = request.get("areas")
+        if (
+            not isinstance(areas, list)
+            or not areas
+            or not all(a in AREAS for a in areas)
+        ):
+            raise HelperError(
+                "invalid", f"areas must be a list from {', '.join(AREAS)}"
+            )
+        areas = [a for a in AREAS if a in areas]
+        hold_s = request.get("hold_s", self.cfg.hold_s)
+        burnin_s = request.get("burnin_s", self.cfg.burnin_s)
+        if not isinstance(hold_s, int) or not MIN_HOLD_S <= hold_s <= MAX_HOLD_S:
+            raise HelperError(
+                "invalid", f"hold_s must be {MIN_HOLD_S}-{MAX_HOLD_S} seconds"
+            )
+        if not isinstance(burnin_s, int) or not (
+            burnin_s == 0 or MIN_HOLD_S <= burnin_s <= MAX_BURNIN_S
+        ):
+            raise HelperError(
+                "invalid", f"burnin_s must be 0 or {MIN_HOLD_S}-{MAX_BURNIN_S} seconds"
+            )
+        peer = valid_peer(request.get("peer", self.cfg.peer))
+        if "network" in areas and not peer:
+            raise HelperError(
+                "invalid", "the network test needs a peer running iperf3 -s"
+            )
+        for unit, what in (
+            (UNIT, "a stress test"),
+            (OS_UNIT, "an OS update job"),
+            (DEPLOY_UNIT, "a pimon deploy"),
+        ):
+            if self._active(unit):
+                raise HelperError("conflict", f"{what} is running")
+        total = len(areas) * (hold_s + RAMP_S) + (burnin_s + RAMP_S if burnin_s else 0)
+        job = {
+            "areas": areas,
+            "hold_s": hold_s,
+            "burnin_s": burnin_s,
+            "peer": peer,
+            "status": "starting",
+            "phase": "launching",
+            "started": _now(),
+            "expected_s": total,
+        }
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _write_json(self.state_file, job)
+        with contextlib.suppress(OSError):
+            self.live_file.unlink()
+        cmd = [
+            "systemd-run",
+            f"--unit={UNIT}",
+            "--collect",
+            "--quiet",
+            "--description=pimon stress test",
+            "--property=OOMScoreAdjust=1000",
+            f"--property=RuntimeMaxSec={total + 1200}",
+            "--",
+            sys.executable,
+            "-m",
+            "pimon.helper.stress",
+            "--config",
+            str(self.config_path),
+            "--areas",
+            ",".join(areas),
+            "--hold",
+            str(hold_s),
+            "--burnin",
+            str(burnin_s),
+            *(["--peer", peer] if peer else []),
+        ]
+        proc = self._run_cmd(cmd, 30.0)
+        if proc.returncode != 0:
+            job.update(
+                status="failed", error="could not start the test", finished=_now()
+            )
+            _write_json(self.state_file, job)
+            raise HelperError(
+                "failed",
+                "could not start the stress test",
+                {"output": (proc.stderr or proc.stdout).strip()},
+            )
+        log.info("stress test started: %s", ", ".join(areas))
+        return job
+
+    def stop(self) -> dict[str, Any]:
+        if not self.running():
+            raise HelperError("conflict", "no stress test is running")
+        proc = self._run_cmd(["systemctl", "stop", "--no-block", UNIT], 30.0)
+        if proc.returncode != 0:
+            raise HelperError(
+                "failed", "could not stop the test", {"output": proc.stderr.strip()}
+            )
+        return {"stopping": True}
+
+    # ------------------------------------------------------------ the job
+
+    def run_job(
+        self, areas: list[str], hold_s: int, burnin_s: int, peer: str | None
+    ) -> int:
+        job = _read_json(self.state_file) or {"started": _now()}
+        r = rated()
+        r["temp_limit_c"] = self.cfg.temp_limit_c
+        job.update(status="running", rated=r, results={}, error=None)
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # `systemctl stop` sends SIGTERM: finish cleanly and keep the results.
+        with contextlib.suppress(ValueError):  # not the main thread (tests)
+            signal.signal(signal.SIGTERM, lambda *_: self._stopping.set())
+        # The unit starts everything at OOMScoreAdjust=1000; the controller
+        # steps out of the line so a report is always written.
+        _set_oom_score(0)
+        workdir = self.cfg.work_dir / "pimon-stress"
+        procs: list[subprocess.Popen] = []
+
+        with self.log_file.open("w") as logfh:
+
+            def say(msg: str) -> None:
+                logfh.write(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}\n")
+                logfh.flush()
+
+            def save() -> None:
+                _write_json(self.state_file, job)
+
+            def live(sample: dict[str, Any]) -> None:
+                _write_json(self.live_file, sample)
+
+            sampler = Sampler(self.cfg.temp_limit_c, r["block_device"], live)
+
+            def phase(name: str) -> None:
+                sampler.phase = name
+                job["phase"] = name
+                job["phase_started"] = _now()
+                save()
+                say(f"== {name}")
+
+            def spawn(cmd: list[str]) -> subprocess.Popen:
+                say("$ " + " ".join(cmd))
+                p = subprocess.Popen(
+                    cmd,
+                    stdout=logfh,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    preexec_fn=_oom_victim,  # noqa: PLW1509 - no threads touch fork state
+                )
+                procs.append(p)
+                return p
+
+            def capture(cmd: list[str]) -> subprocess.Popen:
+                say("$ " + " ".join(cmd))
+                p = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=logfh,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    start_new_session=True,
+                    preexec_fn=_oom_victim,  # noqa: PLW1509
+                )
+                procs.append(p)
+                return p
+
+            def wait(seconds: float, *watch: subprocess.Popen) -> None:
+                """Sleep through a phase, bailing out on stop/abort."""
+                end = time.monotonic() + seconds
+                while time.monotonic() < end:
+                    if self._stopping.is_set():
+                        raise _Stop("stopped from the dashboard")
+                    if sampler.abort:
+                        raise _Stop(sampler.abort)
+                    if watch and all(p.poll() is not None for p in watch):
+                        return
+                    time.sleep(0.5)
+
+            def kill_all() -> None:
+                for p in procs:
+                    if p.poll() is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(p.pid, signal.SIGTERM)
+                for p in procs:
+                    try:
+                        p.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(p.pid, signal.SIGKILL)
+                procs.clear()
+
+            def vm_bytes_per_worker(workers: int) -> int:
+                mem = _meminfo()
+                total, avail = mem["MemTotal"], mem["MemAvailable"]
+                # Leave 1% of RAM (less a margin for page tables and stress-ng
+                # itself) so the total in use lands just above 99%.
+                want = avail - int(total * (1 - TARGET)) + int(total * 0.003)
+                return max(64 << 20, want // workers)
+
+            def stress_cpu(t: int) -> subprocess.Popen:
+                return spawn(
+                    ["stress-ng", "--cpu", "0", "--cpu-method", "all",
+                     "--timeout", f"{t}s", "--metrics-brief"]
+                )  # fmt: skip
+
+            def stress_vm(t: int, workers: int) -> subprocess.Popen:
+                per = vm_bytes_per_worker(workers)
+                say(f"memory: {workers} worker(s) x {per >> 20} MiB")
+                return spawn(
+                    ["stress-ng", "--vm", str(workers), "--vm-bytes", str(per),
+                     "--vm-keep", "--vm-locked", "--verify", "--timeout", f"{t}s",
+                     "--metrics-brief"]
+                )  # fmt: skip
+
+            def fio(name: str, rw: str, bs: str, t: int, size: str) -> subprocess.Popen:
+                return capture(
+                    ["fio", f"--name={name}", f"--filename={workdir / 'fio.dat'}",
+                     f"--size={size}", f"--rw={rw}", f"--bs={bs}", "--iodepth=32",
+                     "--ioengine=libaio", "--direct=1", "--time_based",
+                     f"--runtime={t}", "--output-format=json"]
+                )  # fmt: skip
+
+            def iperf(t: int, mode: str) -> subprocess.Popen:
+                flags = {"upload": [], "download": ["-R"], "both": ["--bidir"]}[mode]
+                return capture(
+                    ["iperf3", "-c", str(peer), "-p", str(self.cfg.port), "-t", str(t),
+                     "-P", "4", "-J", *flags]
+                )  # fmt: skip
+
+            def fio_size() -> str:
+                free = shutil.disk_usage(workdir).free
+                return f"{max(256, min(1024, free // 4 >> 20))}M"
+
+            def reachable() -> str | None:
+                say(f"checking iperf3 server {peer}:{self.cfg.port}")
+                try:
+                    p = subprocess.run(
+                        ["iperf3", "-c", str(peer), "-p", str(self.cfg.port),
+                         "-t", "1", "-J"],
+                        capture_output=True, text=True, timeout=30, check=False,
+                    )  # fmt: skip
+                except subprocess.TimeoutExpired:
+                    return f"no answer from iperf3 on {peer}:{self.cfg.port}"
+                _, err = parse_iperf(p.stdout)
+                if err or p.returncode:
+                    return (
+                        f"cannot reach iperf3 on {peer}:{self.cfg.port} "
+                        f"({err or 'exit ' + str(p.returncode)}); run `iperf3 -s` "
+                        "there and allow TCP 5201 in its firewall"
+                    )
+                return None
+
+            try:
+                sampler.start()
+                missing = [t for t in TOOLS if not shutil.which(t)]
+                if missing:
+                    phase("install tools")
+                    rc = subprocess.run(
+                        ["apt-get", "-y", *APT_OPTS, "--no-install-recommends",
+                         "install", *[TOOLS[t] for t in missing]],
+                        stdout=logfh, stderr=subprocess.STDOUT,
+                        env={**os.environ, **APT_ENV}, timeout=900, check=False,
+                    ).returncode  # fmt: skip
+                    if rc:
+                        raise HelperError(
+                            "failed", f"installing {', '.join(missing)} failed"
+                        )
+                if {"storage"} & set(areas) or burnin_s:
+                    workdir.mkdir(parents=True, exist_ok=True)
+
+                plan = list(areas) + (["burn-in"] if burnin_s else [])
+                for area in plan:
+                    t = (burnin_s if area == "burn-in" else hold_s) + RAMP_S
+                    phase(area)
+                    if area == "cpu":
+                        p = stress_cpu(t)
+                        wait(t + 5, p)
+                        kill_all()
+                        job["results"]["cpu"] = cpu_result(
+                            sampler.window("cpu"), r["max_freq_mhz"]
+                        )
+                    elif area == "memory":
+                        p = stress_vm(t, r["cores"])
+                        wait(t + 30, p)
+                        rc = p.wait(timeout=60) if p.poll() is None else p.returncode
+                        kill_all()
+                        job["results"]["memory"] = memory_result(
+                            sampler.window("memory"), rc
+                        )
+                    elif area == "storage":
+                        size, quarter, fio_out = fio_size(), max(10, t // 4), {}
+                        for name, rw, bs in (
+                            ("seq-write", "write", "1M"),
+                            ("seq-read", "read", "1M"),
+                            ("rand-read", "randread", "4k"),
+                            ("rand-write", "randwrite", "4k"),
+                        ):
+                            sampler.phase = f"storage:{name}"
+                            job["phase"] = f"storage: {name}"
+                            save()
+                            p = fio(name, rw, bs, quarter, size)
+                            out, _ = p.communicate(timeout=quarter + 120)
+                            if self._stopping.is_set():
+                                raise _Stop("stopped from the dashboard")
+                            if sampler.abort:
+                                raise _Stop(sampler.abort)
+                            fio_out[name] = parse_fio(out or "")
+                            say(f"{name}: {fio_out[name]}")
+                            procs.clear()
+                        samples = [
+                            s
+                            for name in fio_out
+                            for s in sampler.window(f"storage:{name}", skip_s=5)
+                        ]
+                        job["results"]["storage"] = storage_result(samples, fio_out)
+                    elif area == "network":
+                        error = reachable()
+                        speeds: dict[str, float | None] = {}
+                        if not error:
+                            for mode in ("upload", "download"):
+                                sampler.phase = f"network:{mode}"
+                                job["phase"] = f"network: {mode}"
+                                save()
+                                p = iperf(max(10, t // 2), mode)
+                                out, _ = p.communicate(timeout=t + 60)
+                                if self._stopping.is_set():
+                                    raise _Stop("stopped from the dashboard")
+                                if sampler.abort:
+                                    raise _Stop(sampler.abort)
+                                speeds[mode], err = parse_iperf(out or "")
+                                say(f"{mode}: {speeds[mode]} Mbit/s {err or ''}")
+                                procs.clear()
+                        job["results"]["network"] = network_result(
+                            speeds, r["net"], error
+                        )
+                    else:  # burn-in: everything at once
+                        burn = [stress_cpu(t), stress_vm(t, 2)]
+                        fio_p = None
+                        if "storage" in areas:
+                            fio_p = fio("burn-rw", "randrw", "64k", t, fio_size())
+                        net_p = None
+                        if "network" in areas and not reachable():
+                            net_p = iperf(t, "both")
+                        wait(t + 10, *burn)
+                        rc = (
+                            burn[1].wait(timeout=60)
+                            if burn[1].poll() is None
+                            else burn[1].returncode
+                        )
+                        win = sampler.window("burn-in")
+                        res = {
+                            "cpu": cpu_result(win, r["max_freq_mhz"]),
+                            "memory": memory_result(win, rc),
+                        }
+                        if fio_p:
+                            out, _ = fio_p.communicate(timeout=180)
+                            res["storage"] = storage_result(win, parse_fio(out or ""))
+                        if net_p:
+                            out, _ = net_p.communicate(timeout=180)
+                            mbps, err = parse_iperf(out or "")
+                            res["network"] = network_result(
+                                {"both ways": mbps}, r["net"], err
+                            )
+                        kill_all()
+                        job["results"]["burn-in"] = burnin_result(res)
+                    save()
+                job["status"] = (
+                    "passed"
+                    if all(
+                        v["status"] in ("pass", "info", "skipped")
+                        for v in job["results"].values()
+                    )
+                    else "failed"
+                )
+            except _Stop as stop:
+                kill_all()
+                job.update(status="stopped", error=str(stop))
+                say(f"STOPPED: {stop}")
+            except HelperError as exc:
+                kill_all()
+                job.update(status="error", error=exc.message)
+                say(f"FAILED: {exc.message}")
+            except Exception as exc:  # noqa: BLE001 - always record the outcome
+                kill_all()
+                job.update(status="error", error=f"unexpected error: {exc}")
+                say(f"FAILED: unexpected error: {exc!r}")
+            finally:
+                sampler.stop_event.set()
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(workdir)
+                job["summary"] = _summary(sampler.samples)
+                job.update(phase="done", finished=_now())
+                save()
+                say(f"result: {job['status']}")
+        return 0 if job["status"] == "passed" else 1
+
+
+class _Stop(Exception):
+    pass
+
+
+def _summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    """Whole-run temperature, clock and power findings."""
+    temps = [s["temp_c"] for s in samples if s["temp_c"] is not None]
+    # Lowest clock *under CPU load*: between phases the governor rightly idles.
+    freqs = [
+        s["freq_mhz"]
+        for s in samples
+        if s["freq_mhz"] and s["phase"] in ("cpu", "burn-in")
+    ]
+    seen = 0
+    for s in samples:
+        seen |= s["throttled"] or 0
+    flags = decode_throttled(seen & 0xF)["flags"] if samples else {}
+    return {
+        "peak_temp_c": max(temps) if temps else None,
+        "min_freq_mhz": min(freqs) if freqs else None,
+        "under_voltage": bool(flags.get("under_voltage")),
+        "freq_capped": bool(flags.get("arm_freq_capped")),
+        "throttled": bool(flags.get("throttled")),
+        "soft_temp_limit": bool(flags.get("soft_temp_limit")),
+        "samples": len(samples),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    from pimon.helper.ops import run_command
+
+    parser = argparse.ArgumentParser(
+        prog="pimon-stress", description="pimon stress test"
+    )
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument("--areas", required=True)
+    parser.add_argument("--hold", type=int, required=True)
+    parser.add_argument("--burnin", type=int, default=0)
+    parser.add_argument("--peer", default=None)
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
+    )
+    cfg = HelperConfig.load(args.config)
+    if not cfg.stress.enabled:
+        log.error("stress tests are disabled in %s", args.config)
+        return 2
+    areas = [a for a in args.areas.split(",") if a in AREAS]
+    tester = StressTester(cfg.stress, run_command, args.config)
+    return tester.run_job(areas, args.hold, args.burnin, valid_peer(args.peer))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

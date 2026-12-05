@@ -106,10 +106,12 @@ function route() {
   const sm = hash.match(/^#\/node\/([^/]+)\/service\/([a-z0-9_-]+)$/);
   const um = hash.match(/^#\/node\/([^/]+)\/updates$/);
   const om = hash.match(/^#\/node\/([^/]+)\/os$/);
+  const xm = hash.match(/^#\/node\/([^/]+)\/stress$/);
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
     : um ? { kind: "updates", name: decodeURIComponent(um[1]) }
       : om ? { kind: "os", name: decodeURIComponent(om[1]) }
+        : xm ? { kind: "stress", name: decodeURIComponent(xm[1]) }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
   svcCards.node = null;
   chartState.clear();
@@ -129,6 +131,7 @@ async function tick() {
     else if (current.kind === "service") await renderServicePage(current.name, current.svc);
     else if (current.kind === "updates") await renderUpdatesPage(current.name);
     else if (current.kind === "os") await renderOsPage(current.name);
+    else if (current.kind === "stress") await renderStressPage(current.name);
     else await renderNode(current.name);
     $("#last-refresh").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (err) {
@@ -1141,15 +1144,17 @@ async function renderServiceCards(node) {
   svcCards.loading = true;
   svcCards.lastFetch = Date.now();
   try {
-    const [list, deploy, os] = await Promise.all([
+    const [list, deploy, os, stressSt] = await Promise.all([
       apiSend("GET", `/api/nodes/${enc(node)}/services`),
       // Older agents lack these APIs; just leave their cards out.
       apiSend("GET", `/api/nodes/${enc(node)}/deploy`).catch(() => null),
       apiSend("GET", `/api/nodes/${enc(node)}/os`).catch(() => null),
+      apiSend("GET", `/api/nodes/${enc(node)}/stress`).catch(() => null),
     ]);
     if (current?.kind !== "node" || current.name !== node) return;
     const cards = list.services.map((s) => serviceCard(node, s));
     if (os?.configured) cards.push(osCard(node, os));
+    if (stressSt?.configured) cards.push(stressCard(node, stressSt));
     if (deploy?.configured) cards.push(updatesCard(node, deploy));
     root.innerHTML = cards.length ? `<h3>Management</h3><div class="svc-cards">${cards.join("")}</div>` : "";
   } catch (err) {
@@ -1712,6 +1717,295 @@ function renderStale(root, node, st, busy) {
   }
   const btn = el.querySelector(".stale-restart");
   if (btn) btn.disabled = busy || !el.querySelector(".stale-pick:checked");
+}
+
+// -------- stress test
+
+const STRESS_AREAS = [
+  ["cpu", "CPU", "every core busy at full clock"],
+  ["memory", "Memory", "99% of RAM written and verified"],
+  ["storage", "Storage", "root disk saturated (writes ~1-4 GB)"],
+  ["network", "Network", "iperf3 to a peer, both directions"],
+];
+const stz = { node: null, status: null, primed: false, lastJob: null, busy: false };
+const PEER_KEY = "pimon.stress.peer";
+
+function stressState(st) {
+  const job = st.job;
+  if (st.running) return ["warning", `Running: ${job?.phase || "starting"}`];
+  if (!job) return ["offline", "Not run"];
+  const res = Object.values(job.results || {});
+  const passed = res.filter((r) => r.status === "pass").length;
+  const scored = res.filter((r) => r.status === "pass" || r.status === "fail").length;
+  if (job.status === "passed") return ["good", `Passed ${passed}/${scored}`];
+  if (job.status === "failed") return ["critical", `Failed: ${passed}/${scored} passed`];
+  if (job.status === "stopped") return ["warning", "Stopped"];
+  if (job.status === "starting" || job.status === "running") return ["critical", "Interrupted"];
+  return ["critical", "Error"];
+}
+
+function hwLine(r) {
+  const mem = r.board_memory_mb ? `${r.board_memory_mb / 1024} GB` : r.mem_total ? fmtBytes(r.mem_total) : "?";
+  return `${r.cores} cores${r.max_freq_mhz ? ` @ ${r.max_freq_mhz} MHz` : ""} · ${mem}`;
+}
+
+function stressCard(node, st) {
+  const [kind, label] = stressState(st);
+  const job = st.job;
+  return `<a class="card svc-card" href="#/node/${enc(node)}/stress">
+    <div class="card-head"><span class="name">Stress test</span><span class="muted">${esc(hwLine(st.rated))}</span></div>
+    <div class="svc-card-row">${badge(kind, label)}${job?.summary?.peak_temp_c ? `<span class="muted">peak ${job.summary.peak_temp_c}°C</span>` : ""}</div>
+    <div class="svc-card-foot muted"><span>${esc(job?.finished ? `last run ${fmtAgo(job.finished)}` : "CPU, memory, storage, network")}</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
+function ensureStressLayout(node) {
+  if ($("#stz-root")?.dataset.node === node) return;
+  view.innerHTML = `<div id="stz-root" data-node="${esc(node)}">
+    <section class="panel wide">
+      <div class="svc-head">
+        <h2>Stress test</h2><span class="muted stz-where"></span>
+        <span class="stz-status"></span><span class="spacer"></span>
+        <div class="svc-actions">
+          <button type="button" class="btn primary stz-start">Start…</button>
+          <button type="button" class="btn danger stz-stop" hidden>Stop test</button>
+        </div>
+      </div>
+      <div class="stz-confirm"></div>
+      <div class="svc-result stz-result" role="status" aria-live="polite"></div>
+      <div class="stz-live"></div>
+      <div class="stz-grid">
+        <div><h3>Rated maximums <span class="muted">· from this node's hardware</span></h3><div class="stz-rated"></div></div>
+        <form class="stz-form" onsubmit="return false">
+          <h3>Test plan</h3>
+          <fieldset class="stz-areas">${STRESS_AREAS.map(([id, name, what]) =>
+            `<label><input type="checkbox" name="area" value="${id}" checked> <b>${name}</b> <span class="muted">${what}</span></label>`).join("")}
+          </fieldset>
+          <label>Hold each area at target for <input type="number" class="stz-hold" min="1" max="60" step="1"> min</label>
+          <label>Then burn-in (everything at once) for <input type="number" class="stz-burnin" min="0" max="240" step="5"> min <span class="muted">(0 = skip)</span></label>
+          <label class="stz-peer-row">iperf3 peer <input type="text" class="stz-peer" placeholder="e.g. stourport" maxlength="253" autocomplete="off" spellcheck="false">
+            <span class="muted">run <span class="mono">iperf3 -s</span> there; allow TCP <span class="stz-port">5201</span></span></label>
+          <div class="muted stz-estimate"></div>
+        </form>
+      </div>
+      <div class="stz-results"></div>
+      <div class="stz-job"></div>
+    </section>
+  </div>`;
+  Object.assign(stz, { node, status: null, primed: false, lastJob: null, busy: false });
+  const root = $("#stz-root");
+  root.querySelector(".stz-form").addEventListener("input", () => updateEstimate(root));
+  root.querySelector(".stz-start").addEventListener("click", () => confirmStress(root, node));
+  root.querySelector(".stz-stop").addEventListener("click", () => {
+    askConfirm(root.querySelector(".stz-confirm"), {
+      title: "Stop the stress test?",
+      body: "Load generators are stopped straight away; results so far are kept.",
+      action: "Stop test",
+      danger: true,
+    }, () => stressCall(node, "stop"));
+  });
+}
+
+function stressPlan(root) {
+  const areas = [...root.querySelectorAll('.stz-areas input:checked')].map((c) => c.value);
+  const hold = Math.max(1, Math.min(60, parseInt(root.querySelector(".stz-hold").value, 10) || 5));
+  const burnin = Math.max(0, Math.min(240, parseInt(root.querySelector(".stz-burnin").value, 10) || 0));
+  const peer = root.querySelector(".stz-peer").value.trim();
+  return { areas, hold, burnin, peer };
+}
+
+function updateEstimate(root) {
+  const { areas, hold, burnin, peer } = stressPlan(root);
+  const mins = areas.length * (hold + 0.25) + (burnin ? burnin + 0.25 : 0);
+  const notes = [];
+  if (!areas.length) notes.push("pick at least one area");
+  if (areas.includes("network") && !peer) notes.push("the network test needs a peer");
+  root.querySelector(".stz-peer-row").classList.toggle("dim", !areas.includes("network"));
+  const missing = Object.entries(stz.status?.tools || {}).filter(([, ok]) => !ok).map(([t]) => t);
+  if (missing.length) notes.push(`${missing.join(", ")} will be installed from apt first`);
+  root.querySelector(".stz-estimate").innerHTML = `About <b>${Math.round(mins)} min</b> in total.${notes.length ? ` <span class="warn-text">${esc(notes.join("; "))}.</span>` : ""}`;
+  const st = stz.status;
+  root.querySelector(".stz-start").disabled = stz.busy || !st || st.running || !areas.length || (areas.includes("network") && !peer);
+}
+
+function confirmStress(root, node) {
+  const { areas, hold, burnin, peer } = stressPlan(root);
+  const r = stz.status.rated;
+  const effects = [
+    "DNS, proxy and database on this Pi will be slow for the whole run",
+    areas.includes("memory") && "memory goes to 99%: if anything else grows, the kernel kills the stress workers first, but services can still be squeezed",
+    areas.includes("storage") && "the SD card gets several GB of writes (some wear)",
+    areas.includes("network") && `the ${r.net.iface} link is saturated to ${peer}`,
+    `the run stops by itself at ${r.temp_limit_c}°C or on under-voltage`,
+  ].filter(Boolean);
+  askConfirm(root.querySelector(".stz-confirm"), {
+    title: `Stress ${node}: ${areas.join(", ")}${burnin ? ` + ${burnin} min burn-in` : ""}?`,
+    body: `${hold} min at target per area. ${effects.map((e) => esc(e[0].toUpperCase() + e.slice(1))).join(". ")}.`,
+    action: "Start stress test",
+    danger: true,
+  }, () => {
+    if (peer) localStorage.setItem(PEER_KEY, peer);
+    stressCall(node, "start", { areas, hold_s: hold * 60, burnin_s: burnin * 60, ...(peer ? { peer } : {}) });
+  });
+}
+
+function setStzResult(kind, msg, extra) {
+  const el = $("#stz-root .stz-result");
+  if (!el) return;
+  const cls = { good: "ok-box", pending: "info-box", critical: "error-box", warning: "warn-box" }[kind];
+  const label = { good: "Done", critical: "Failed", warning: "Note" }[kind];
+  const out = typeof extra === "string" ? extra : extra?.output;
+  el.innerHTML = `<div class="${cls}">${label ? badge(kind, label) + " " : ""}<span class="msg">${esc(msg)}</span>${out ? `<details open><summary>Output</summary><pre class="mono out">${esc(out)}</pre></details>` : ""}</div>`;
+}
+
+async function stressCall(node, what, body) {
+  stz.busy = true;
+  setStzResult("pending", what === "start" ? "Starting the stress test…" : "Stopping…");
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/stress/${what}`, body);
+    setStzResult("pending", what === "start"
+      ? "Running. Live readings below; the page can be closed, the test carries on and keeps its results."
+      : "Stopping: load generators are being shut down.");
+  } catch (err) {
+    setStzResult("critical", err.message, err.detail);
+  } finally {
+    stz.busy = false;
+    clearTimeout(pollTimer);
+    tick();
+  }
+}
+
+function stressLive(st) {
+  const s = st.live;
+  const r = st.rated;
+  const job = st.job || {};
+  if (!st.running || !s) return "";
+  const tile = (value, label, warn) => `<div class="stat-tile${warn ? " tile-warn" : ""}"><div class="value">${value}</div><div class="label">${esc(label)}</div></div>`;
+  const cpu = s.cpu?.length ? (s.cpu.reduce((a, b) => a + b, 0) / s.cpu.length).toFixed(1) : dash;
+  const elapsed = Date.now() / 1000 - job.started;
+  const flags = s.throttled ? decodeThrottleShort(s.throttled) : "none";
+  return `<div class="stz-phase"><b>${esc(job.phase || "")}</b> <span class="muted">· ${fmtDuration(elapsed)} of about ${fmtDuration(job.expected_s || 0)}</span></div>
+    <div class="fleet-stats svc-stats">
+      ${tile(`${cpu}%`, `CPU (${s.cpu?.map((c) => Math.round(c)).join(" / ") || "-"})`)}
+      ${tile(s.freq_mhz ? `${s.freq_mhz}` : dash, `MHz (max ${r.max_freq_mhz || "?"})`, r.max_freq_mhz && s.freq_mhz < 0.99 * r.max_freq_mhz)}
+      ${tile(s.temp_c != null ? `${s.temp_c}°` : dash, `°C (stop at ${r.temp_limit_c})`, s.temp_c >= 80)}
+      ${tile(s.mem_used_pct != null ? `${s.mem_used_pct}%` : dash, "memory in use")}
+      ${tile(s.disk_busy_pct != null ? `${s.disk_busy_pct}%` : dash, `${r.block_device || "disk"} busy`)}
+      ${tile(esc(flags), "throttling", !!s.throttled)}
+    </div>`;
+}
+
+function decodeThrottleShort(raw) {
+  const names = { 0: "under-voltage", 1: "freq capped", 2: "throttled", 3: "soft temp limit" };
+  return Object.entries(names).filter(([bit]) => raw & (1 << bit)).map(([, n]) => n).join(", ") || "none";
+}
+
+function stressResults(st) {
+  const job = st.job;
+  if (!job?.results || (!Object.keys(job.results).length && !job.summary)) return "";
+  const statusBadge = { pass: ["good", "Pass"], fail: ["critical", "Fail"], info: ["offline", "Measured"], skipped: ["warning", "Skipped"] };
+  const rows = Object.entries(job.results).map(([area, res]) => {
+    const [k, l] = statusBadge[res.status] || ["offline", res.status];
+    return [`<b>${esc(area)}</b>`, badge(k, l), esc(res.target), esc(res.achieved)];
+  });
+  const sm = job.summary || {};
+  const power = [
+    sm.under_voltage && badge("critical", "Under-voltage"),
+    sm.throttled && badge("warning", "Throttled"),
+    sm.freq_capped && badge("warning", "Clock capped"),
+    sm.soft_temp_limit && badge("warning", "Soft temp limit"),
+  ].filter(Boolean).join(" ") || badge("good", "None seen");
+  const [kind, label] = stressState(st);
+  return `<h3>${st.running ? "Results so far" : "Last run"} <span class="muted">· ${esc(fmtTime(job.started))}${job.finished ? ` · ${fmtDuration(job.finished - job.started)}` : ""}</span> ${st.running ? "" : badge(kind, label)}</h3>` +
+    (job.error ? `<div class="warn-box">${badge(job.status === "stopped" ? "warning" : "critical", job.status === "stopped" ? "Stopped" : "Error")} ${esc(job.error)}</div>` : "") +
+    (rows.length ? table(["Area", "Result", "Target (rated)", "Achieved"], rows) : "") +
+    (job.summary ? kv([
+      ["Peak temperature", sm.peak_temp_c != null ? `${sm.peak_temp_c}°C <span class="muted">(limit ${esc(job.rated?.temp_limit_c ?? "")}°C)</span>` : dash],
+      ["Lowest clock", sm.min_freq_mhz ? `${sm.min_freq_mhz} MHz <span class="muted">(max ${esc(job.rated?.max_freq_mhz ?? "?")})</span>` : dash],
+      ["Power / throttling", power],
+    ]) : "");
+}
+
+function stressJobFinished(st) {
+  const job = st.job;
+  const key = job ? String(job.started) : "";
+  if (stz.lastJob === null) { stz.lastJob = st.running ? "" : key; return; }
+  if (!job || st.running || job.phase !== "done" || stz.lastJob === key) return;
+  stz.lastJob = key;
+  const [kind, label] = stressState(st);
+  const msg = job.status === "stopped" ? `Stopped: ${job.error}.`
+    : job.status === "error" ? `The test could not run: ${job.error}.`
+      : `${label}. Results below.`;
+  setStzResult(kind === "good" ? "good" : kind === "warning" ? "warning" : "critical", msg);
+}
+
+async function renderStressPage(node) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / stress test`);
+  ensureStressLayout(node);
+  let st;
+  try {
+    st = await apiSend("GET", `/api/nodes/${enc(node)}/stress`);
+  } catch (err) {
+    if (stz.status?.running) {
+      setStzResult("pending", "Lost contact with the node (it may be busy); retrying…");
+      pollInterval = 3000;
+      return;
+    }
+    throw err;
+  }
+  if (stz.node !== node) return;
+  stz.status = st;
+  pollInterval = st.running ? 2000 : 5000;
+  const root = $("#stz-root");
+  if (!st.configured) {
+    root.querySelector(".stz-rated").innerHTML = `<div class="muted">Stress tests are disabled in <span class="mono">/etc/pimon/helper.yaml</span> on this node.</div>`;
+    root.querySelectorAll("button, input").forEach((b) => { b.disabled = true; });
+    return;
+  }
+  const r = st.rated;
+  if (!stz.primed) {
+    stz.primed = true;
+    root.querySelector(".stz-hold").value = Math.round(st.defaults.hold_s / 60);
+    root.querySelector(".stz-burnin").value = Math.round(st.defaults.burnin_s / 60);
+    root.querySelector(".stz-peer").value = localStorage.getItem(PEER_KEY) || st.defaults.peer || "";
+    root.querySelector(".stz-port").textContent = st.defaults.port;
+  }
+  stressJobFinished(st);
+  const [kind, label] = stressState(st);
+  root.querySelector(".stz-where").textContent = r.model || "";
+  root.querySelector(".stz-status").innerHTML = badge(kind, label);
+  root.querySelector(".stz-start").hidden = st.running;
+  root.querySelector(".stz-stop").hidden = !st.running;
+  root.querySelector(".stz-form").classList.toggle("dim", st.running);
+  root.querySelectorAll(".stz-form input").forEach((i) => { i.disabled = st.running; });
+  // Drop a confirmation bar that no longer applies (start while running, stop after it ended).
+  const go = root.querySelector(".stz-confirm .go");
+  if (go && (go.textContent === "Start stress test") === st.running) root.querySelector(".stz-confirm").innerHTML = "";
+
+  const net = r.net || {};
+  const html = kv([
+    ["Board", `${esc(r.model || "unknown")}${r.board_memory_mb ? ` <span class="muted">(${r.board_memory_mb} MB)</span>` : ""}`],
+    ["CPU", `${r.cores} cores, max ${r.max_freq_mhz ?? "?"} MHz`],
+    ["Memory", r.mem_total ? `${fmtBytes(r.mem_total)} usable <span class="muted">(99% = ${fmtBytes(r.mem_total * 0.99)})</span>` : dash],
+    ["Storage", r.block_device ? `<span class="mono">${esc(r.block_device)}</span> <span class="muted">(target: busy 99% of the time)</span>` : dash],
+    ["Network", net.iface ? `<span class="mono">${esc(net.iface)}</span> ${net.wireless ? "Wi-Fi" : "wired"}${net.link_mbps ? `, ${net.link_mbps} Mbit/s link` : ""}${net.achievable_mbps ? ` <span class="muted">(${net.achievable_mbps} achievable over TCP)</span>` : net.wireless ? ` <span class="muted">(measured only: no rated rate on Wi-Fi)</span>` : ""}` : dash],
+    ["Stops at", `${r.temp_limit_c}°C or under-voltage`],
+  ]);
+  const ratedEl = root.querySelector(".stz-rated");
+  if (ratedEl.innerHTML !== html) ratedEl.innerHTML = html;
+  updateEstimate(root);
+
+  const liveHtml = stressLive(st);
+  const liveEl = root.querySelector(".stz-live");
+  if (liveEl.innerHTML !== liveHtml) liveEl.innerHTML = liveHtml;
+  const resHtml = stressResults(st);
+  const resEl = root.querySelector(".stz-results");
+  if (resEl.innerHTML !== resHtml) resEl.innerHTML = resHtml;
+
+  const job = st.job;
+  const jobEl = root.querySelector(".stz-job");
+  if (!job) { jobEl.innerHTML = ""; return; }
+  renderJob(jobEl, `<h3>Log</h3>`, st.log, `pimon-stress-${node}.log`);
 }
 
 // -------- job log (deploy / OS updates)

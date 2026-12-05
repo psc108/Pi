@@ -345,3 +345,32 @@ def test_os_restart_passes_units() -> None:
             "action": "restart",
             "units": ["unbound.service"],
         }
+
+
+def test_stress_endpoints_relay() -> None:
+    helper = RecordingHelper()
+    app = create_app(
+        FakeSampler(),  # type: ignore[arg-type]
+        TOKEN,
+        manage_sampler=False,
+        admin_token=ADMIN,
+        helper=helper,
+    )
+    admin = {"Authorization": f"Bearer {ADMIN}"}
+    with TestClient(app) as client:
+        assert client.get("/api/v1/stress").status_code == 401
+        client.get("/api/v1/stress", headers=admin)
+        assert helper.requests[-1] == {"op": "stress_status"}
+        client.post(
+            "/api/v1/stress/start",
+            headers=admin,
+            json={"areas": ["cpu", "network"], "hold_s": 300, "peer": "stourport"},
+        )
+        assert helper.requests[-1] == {
+            "op": "stress_start",
+            "areas": ["cpu", "network"],
+            "hold_s": 300,
+            "peer": "stourport",
+        }
+        client.post("/api/v1/stress/stop", headers=admin)
+        assert helper.requests[-1] == {"op": "stress_stop"}

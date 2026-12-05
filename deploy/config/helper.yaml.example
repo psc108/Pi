@@ -42,3 +42,10 @@ services:
 #   enabled: true
 #   mode: full-upgrade      # or "upgrade" (never adds or removes packages)
 #   allow_reboot: true
+
+# Stress test ("Stress test" card). On by default.
+# stress:
+#   temp_limit_c: 85.0      # stop the run here (the Pi's rated maximum)
+#   hold_s: 300             # per area, once at target
+#   burnin_s: 1800          # all areas at once afterwards; 0 = skip
+#   peer: stourport         # iperf3 -s host for the network test

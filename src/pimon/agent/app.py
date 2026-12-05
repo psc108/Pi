@@ -38,6 +38,13 @@ class OsActionRequest(BaseModel):
     units: list[str] | None = Field(default=None, max_length=100)
 
 
+class StressRequest(BaseModel):
+    areas: list[str] = Field(min_length=1, max_length=4)
+    hold_s: int | None = None
+    burnin_s: int | None = None
+    peer: str | None = Field(default=None, max_length=253)
+
+
 class DeployRequest(BaseModel):
     target_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
@@ -174,6 +181,20 @@ def create_app(
     def deploy_start(body: DeployRequest) -> Any:
         log.info("deploy: start %s requested", body.target_sha[:12])
         return call({"op": "deploy_start", "target": body.target_sha})
+
+    @app.get("/api/v1/stress", dependencies=admin)
+    def stress_status() -> Any:
+        return call({"op": "stress_status"})
+
+    @app.post("/api/v1/stress/start", dependencies=admin)
+    def stress_start(body: StressRequest) -> Any:
+        log.info("stress: start %s requested", ",".join(body.areas))
+        return call({"op": "stress_start", **body.model_dump(exclude_none=True)})
+
+    @app.post("/api/v1/stress/stop", dependencies=admin)
+    def stress_stop() -> Any:
+        log.info("stress: stop requested")
+        return call({"op": "stress_stop"})
 
     @app.get("/api/v1/os", dependencies=admin)
     def os_status() -> Any:

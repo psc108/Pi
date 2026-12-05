@@ -469,3 +469,31 @@ def test_os_restart_forwards_units_and_audits(tmp_path: Path) -> None:
         assert b'"unbound.service"' in bodies[-1]
         audit = client.get("/api/audit?node=pi1&service=os", headers=_basic()).json()
         assert audit["entries"][0]["action"] == "restart unbound, squid"
+
+
+def test_stress_proxy_csrf_and_audit(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path in ("/api/v1/metrics", "/api/v1/info"):
+            return httpx.Response(200, json={**SNAPSHOT, "timestamp": time.time()})
+        return httpx.Response(200, json={"status": "starting"})
+
+    app = create_app(_control_config(tmp_path), transport=httpx.MockTransport(handler))
+    h = {**_basic(), "X-Pimon-Request": "1"}
+    body = {"areas": ["cpu", "memory"], "burnin_s": 1800}
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/nodes/pi1/stress/start", headers=_basic(), json=body
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post("/api/nodes/pi1/stress/start", headers=h, json=body).status_code
+            == 200
+        )
+        client.post("/api/nodes/pi1/stress/stop", headers=h)
+        audit = client.get("/api/audit?node=pi1&service=stress", headers=_basic())
+        assert [e["action"] for e in audit.json()["entries"]] == [
+            "stop",
+            "start cpu,memory + burn-in 30m",
+        ]

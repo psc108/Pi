@@ -102,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         "read_file",
         "deploy_status",
         "os_status",
+        "stress_status",
     ):
         log.info(
             "request from uid %s: op=%s service=%s action=%s file=%s apply=%s",

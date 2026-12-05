@@ -20,6 +20,7 @@ from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, ServiceConfig
 from pimon.helper.deploy import Deployer
 from pimon.helper.osupdate import OsUpdater
 from pimon.helper.protocol import HelperError
+from pimon.helper.stress import StressTester
 
 log = logging.getLogger(__name__)
 
@@ -131,6 +132,7 @@ class Helper:
         config_path: Path = DEFAULT_CONFIG_PATH,
         deployer: Deployer | None = None,
         os_updater: OsUpdater | None = None,
+        stress: StressTester | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -141,6 +143,9 @@ class Helper:
         if os_updater is None and cfg.os_updates.enabled:
             os_updater = OsUpdater(cfg.os_updates, runner, config_path)
         self.os_updater = os_updater
+        if stress is None and cfg.stress.enabled:
+            stress = StressTester(cfg.stress, runner, config_path)
+        self.stress = stress
 
     # ------------------------------------------------------------ dispatch
 
@@ -161,6 +166,9 @@ class Helper:
                 "os_status": self._op_os_status,
                 "os_start": self._op_os_start,
                 "os_reboot": self._op_os_reboot,
+                "stress_status": self._op_stress_status,
+                "stress_start": self._op_stress_start,
+                "stress_stop": self._op_stress_stop,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -495,6 +503,26 @@ class Helper:
         updater = self._os()
         with self._lock():
             return updater.reboot()
+
+    # ------------------------------------------------------------ stress test
+
+    def _stress(self) -> StressTester:
+        if self.stress is None:
+            raise HelperError("forbidden", "stress tests are disabled in helper.yaml")
+        return self.stress
+
+    def _op_stress_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self.stress is None:
+            return {"configured": False}
+        return self.stress.status()
+
+    def _op_stress_start(self, request: dict[str, Any]) -> dict[str, Any]:
+        tester = self._stress()
+        with self._lock():
+            return tester.start(request)
+
+    def _op_stress_stop(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._stress().stop()
 
     # ------------------------------------------------------------ write path
 

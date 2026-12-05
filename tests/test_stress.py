@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from pimon.helper import stress
+from pimon.helper.config import HelperConfig, StressConfig
+from pimon.helper.ops import Helper
+from pimon.helper.protocol import HelperError
+from pimon.helper.stress import (
+    StressTester,
+    burnin_result,
+    cpu_result,
+    memory_result,
+    network_result,
+    parse_fio,
+    parse_iperf,
+    storage_result,
+    tcp_efficiency,
+    valid_peer,
+)
+
+
+def _s(**kw: object) -> dict:
+    base = {
+        "t": 0.0,
+        "phase": "x",
+        "cpu": [100.0] * 4,
+        "freq_mhz": 1800,
+        "temp_c": 60.0,
+        "mem_used_pct": 50.0,
+        "disk_busy_pct": 0.0,
+        "throttled": 0,
+    }
+    return {**base, **kw}
+
+
+def test_gigabit_achievable_rate() -> None:
+    assert round(1000 * tcp_efficiency(1500), 1) == 941.5
+
+
+def test_cpu_result_needs_every_core_and_full_clock() -> None:
+    ok = cpu_result([_s(cpu=[99.6, 99.9, 100.0, 99.2])] * 3, 1800)
+    assert ok["status"] == "pass" and ok["metrics"]["freq_pct"] == 100.0
+    one_slow = cpu_result([_s(cpu=[100.0, 100.0, 100.0, 97.0])], 1800)
+    assert one_slow["status"] == "fail" and "lowest core 97.0%" in one_slow["achieved"]
+    throttled = cpu_result([_s(freq_mhz=1800), _s(freq_mhz=1500)], 1800)
+    assert throttled["status"] == "fail"
+    assert throttled["metrics"]["min_freq_mhz"] == 1500
+    assert throttled["metrics"]["freq_pct"] == 91.67
+
+
+def test_memory_result() -> None:
+    assert memory_result([_s(mem_used_pct=99.3)] * 2, 0)["status"] == "pass"
+    assert memory_result([_s(mem_used_pct=98.5)], 0)["status"] == "fail"
+    bad = memory_result([_s(mem_used_pct=99.5)], 2)
+    assert bad["status"] == "fail" and "errors" in bad["achieved"]
+
+
+def test_storage_result() -> None:
+    fio = {"seq-write": {"mb_s": 21.4}}
+    ok = storage_result([_s(disk_busy_pct=99.8), _s(disk_busy_pct=100.0)], fio)
+    assert ok["status"] == "pass" and ok["metrics"]["seq-write"] == {"mb_s": 21.4}
+    assert storage_result([_s(disk_busy_pct=80.0)], {})["status"] == "fail"
+
+
+def test_network_result() -> None:
+    wired = {"link_mbps": 1000, "achievable_mbps": 941.5, "mtu": 1500}
+    ok = network_result({"upload": 935.0, "download": 940.1}, wired, None)
+    assert ok["status"] == "pass" and ok["metrics"]["worst_pct"] == 99.31
+    slow = network_result({"upload": 600.0, "download": 940.0}, wired, None)
+    assert slow["status"] == "fail"
+    wifi = {"link_mbps": 433.3, "achievable_mbps": None}
+    assert network_result({"upload": 120.0}, wifi, None)["status"] == "info"
+    assert network_result({}, wired, "cannot reach")["status"] == "skipped"
+
+
+def test_burnin_ignores_core_share_but_not_clock() -> None:
+    res = {
+        "cpu": cpu_result([_s(cpu=[70.0] * 4)], 1800),
+        "memory": memory_result([_s(mem_used_pct=99.2)], 0),
+    }
+    assert burnin_result(res)["status"] == "pass"
+    res["cpu"] = cpu_result([_s(cpu=[70.0] * 4, freq_mhz=1200)], 1800)
+    assert burnin_result(res)["status"] == "fail"
+
+
+def test_parsers() -> None:
+    write = {"io_bytes": 1, "bw": 20480, "iops": 20.4, "clat_ns": {"mean": 1.5e6}}
+    fio = {"jobs": [{"read": {"io_bytes": 0}, "write": write}]}
+    assert parse_fio("fio-3.36 noise\n" + json.dumps(fio)) == {
+        "mb_s": 20.0,
+        "iops": 20,
+        "lat_ms": 1.5,
+    }
+    assert parse_fio("garbage") == {}
+    ok = {"end": {"sum_received": {"bits_per_second": 941.2e6}}}
+    assert parse_iperf(json.dumps(ok)) == (941.2, None)
+    assert parse_iperf(json.dumps({"error": "unable to connect"})) == (
+        None,
+        "unable to connect",
+    )
+
+
+def test_valid_peer() -> None:
+    assert valid_peer("stourport") == "stourport"
+    assert valid_peer("192.168.1.10") == "192.168.1.10"
+    assert valid_peer("") is None
+    for bad in ("-c evil", "host;reboot", "a" * 300, 5):
+        with pytest.raises(HelperError):
+            valid_peer(bad)
+
+
+class FakeSystemd:
+    def __init__(self) -> None:
+        self.active: set[str] = set()
+        self.ran: list[list[str]] = []
+
+    def __call__(
+        self, cmd: Sequence[str], timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = list(cmd)
+        self.ran.append(cmd)
+        if cmd[:2] == ["systemctl", "is-active"]:
+            on = cmd[2] in self.active
+            return subprocess.CompletedProcess(
+                cmd, 0 if on else 3, "active\n" if on else "", ""
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+@pytest.fixture
+def tester(tmp_path: Path) -> StressTester:
+    cfg = StressConfig(state_dir=tmp_path / "state", work_dir=tmp_path / "work")
+    (tmp_path / "work").mkdir()
+    return StressTester(cfg, FakeSystemd())
+
+
+def test_start_validation_and_launch(tester: StressTester) -> None:
+    fake: FakeSystemd = tester._run_cmd  # type: ignore[assignment]
+    for req, why in (
+        ({"areas": []}, "areas"),
+        ({"areas": ["gpu"]}, "areas"),
+        ({"areas": ["cpu"], "hold_s": 5}, "hold_s"),
+        ({"areas": ["cpu"], "burnin_s": 30}, "burnin_s"),
+        ({"areas": ["network"]}, "peer"),
+        ({"areas": ["cpu"], "peer": "x;y"}, "host name"),
+    ):
+        with pytest.raises(HelperError) as exc:
+            tester.start(req)
+        assert why in exc.value.message
+    job = tester.start(
+        {
+            "areas": ["network", "cpu"],
+            "hold_s": 300,
+            "burnin_s": 1800,
+            "peer": "stourport",
+        }
+    )
+    assert job["areas"] == ["cpu", "network"]  # canonical order
+    assert job["expected_s"] == 2 * 315 + 1815
+    cmd = fake.ran[-1]
+    assert "--property=OOMScoreAdjust=1000" in cmd
+    assert cmd[-2:] == ["--peer", "stourport"] and "cpu,network" in cmd
+    fake.active.add("pimon-os.service")
+    with pytest.raises(HelperError) as exc:
+        tester.start({"areas": ["cpu"]})
+    assert exc.value.code == "conflict"
+
+
+def test_helper_ops(tmp_path: Path) -> None:
+    off = Helper(
+        HelperConfig.model_validate({"stress": {"enabled": False}}),
+        runner=FakeSystemd(),
+    )
+    assert off.handle({"op": "stress_status"})["result"] == {"configured": False}
+    assert off.handle({"op": "stress_stop"})["code"] == "forbidden"
+    on = Helper(
+        HelperConfig.model_validate({"stress": {"state_dir": str(tmp_path)}}),
+        runner=FakeSystemd(),
+    )
+    st = on.handle({"op": "stress_status"})["result"]
+    assert st["configured"] and st["rated"]["cores"] == os.cpu_count()
+    assert st["rated"]["temp_limit_c"] == 85.0
+    assert on.handle({"op": "stress_stop"})["code"] == "conflict"
+
+
+# ---- a real (shortened) job run against stand-in tools
+
+_FIO_WRITE = {"io_bytes": 1, "bw": 20480, "iops": 20, "clat_ns": {"mean": 1e6}}
+SHIMS = {
+    "stress-ng": '#!/bin/sh\necho "stress-ng $*"\nsleep 2\nexit 0\n',
+    "fio": "#!/bin/sh\nsleep 1\necho '"
+    + json.dumps({"jobs": [{"read": {"io_bytes": 0}, "write": _FIO_WRITE}]})
+    + "'\n",
+    "iperf3": "#!/bin/sh\necho '"
+    + json.dumps({"end": {"sum_received": {"bits_per_second": 940e6}}})
+    + "'\n",
+    "vcgencmd": "#!/bin/sh\necho throttled=0x0\n",
+}
+
+
+@pytest.fixture
+def shims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in SHIMS.items():
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setattr(stress, "RAMP_S", 1)
+    return bin_dir
+
+
+def test_run_job_end_to_end_with_stand_in_tools(
+    tester: StressTester, shims: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    net = {"iface": "eth0", "wireless": False, "mtu": 1500, "link_mbps": 1000,
+           "achievable_mbps": 941.5}  # fmt: skip
+    real_rated = stress.rated
+    monkeypatch.setattr(stress, "rated", lambda: {**real_rated(), "net": net})
+    rc = tester.run_job(["cpu", "storage", "network"], 2, 0, "stourport")
+    st = tester.status()
+    job = st["job"]
+    assert job["phase"] == "done" and job["finished"]
+    assert set(job["results"]) == {"cpu", "storage", "network"}
+    assert job["results"]["network"]["status"] == "pass"  # 940 = 99.8% of 941.5
+    assert job["results"]["network"]["metrics"]["worst_pct"] == 99.84
+    assert job["results"]["storage"]["metrics"]["seq-write"]["mb_s"] == 20.0
+    assert job["summary"]["samples"] >= 2
+    assert "== cpu" in st["log"] and "result:" in st["log"]
+    assert rc == (0 if job["status"] == "passed" else 1)
+    assert not (tester.cfg.work_dir / "pimon-stress").exists()  # cleaned up
+
+
+def test_run_job_stops_on_over_temperature(
+    tester: StressTester, shims: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tester.cfg.temp_limit_c = 50.0
+    real = stress.Sampler.sample
+
+    def hot(self: stress.Sampler) -> dict:
+        return {**real(self), "temp_c": 85.5}
+
+    monkeypatch.setattr(stress.Sampler, "sample", hot)
+    (shims / "stress-ng").write_text("#!/bin/sh\nsleep 30\n")
+    tester.run_job(["cpu"], 20, 0, None)
+    job = tester.status()["job"]
+    assert job["status"] == "stopped"
+    assert "temperature reached 85.5 C" in job["error"]
+    assert job["summary"]["peak_temp_c"] == 85.5

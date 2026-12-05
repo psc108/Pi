@@ -249,6 +249,40 @@ OS updates are on by default once `--enable-control` is set up. To turn them
 off, or to stop the dashboard rebooting a node, set this in `helper.yaml`:
 `os_updates: {enabled: false}` or `os_updates: {allow_reboot: false}`.
 
+### Stress test from the dashboard
+
+The **Stress test** card pushes the node to within 1% of its rated maximum in
+each area. It holds that for a set time, then reports pass or fail per area.
+The targets come from the node's own hardware: core count and maximum
+clock, RAM, the root disk, and the default network interface and its link
+speed.
+
+| Area | Load | Passes if, averaged over the hold |
+|---|---|---|
+| CPU | `stress-ng` on every core | each core ≥ 99% busy **and** the clock ≥ 99% of its maximum (throttling fails it) |
+| Memory | `stress-ng --vm`, written and verified | ≥ 99% of RAM in use, no verification errors |
+| Storage | `fio`: sequential and random read/write on the root disk | device busy ≥ 99% of the time (MB/s and IOPS reported) |
+| Network | `iperf3` to a peer, upload then download | ≥ 99% of the achievable TCP rate: link speed less protocol overhead, 941.5 Mbit/s on gigabit. Wi-Fi is measured only. |
+| Burn-in | all of the above at once | each area as above; CPU on clock only, since the cores are shared |
+
+Throughout the run the page shows live CPU per core, clock, temperature,
+memory, disk busy and throttling. The report adds peak temperature, the
+lowest clock under load, and any under-voltage or throttling. The run stops
+itself at 85°C (the Pi's rated maximum, `stress.temp_limit_c`) or on
+under-voltage, and the **Stop test** button stops it at any time.
+`stress-ng`, `fio` and `iperf3` are installed from apt on the first run.
+
+Things to know before running it on a busy Pi:
+
+- Services on the node (DNS, proxy, database) are slow for the whole run.
+- At 99% memory, the kernel kills the stress workers first if anything else
+  grows (`OOMScoreAdjust=1000`). Real services can still be squeezed.
+- The storage test writes several GB to the SD card, which causes some wear.
+- The network test needs `iperf3 -s` on the peer, with TCP 5201 allowed in
+  the peer's firewall, e.g. `sudo ufw allow from 192.168.1.0/24 to any port
+  5201 proto tcp`.
+- Nothing else can start while a test runs: no deploys, OS jobs or reboots.
+
 ### Development
 
 ```bash
@@ -276,6 +310,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/deploy`, `POST …/deploy/check`, `POST …/deploy/start` | Basic + `X-Pimon-Request: 1` on `POST` |
 | agent | `GET /api/v1/os`, `POST /api/v1/os/actions/{refresh,upgrade,restart,reboot}` (`restart` takes `{"units": [...]}`) | admin token |
 | hub | `GET /api/nodes/{name}/os`, `POST …/os/actions/{refresh,upgrade,restart,reboot}` | Basic + `X-Pimon-Request: 1` on `POST` |
+| agent | `GET /api/v1/stress`, `POST /api/v1/stress/start` (`{"areas", "hold_s", "burnin_s", "peer"}`), `POST /api/v1/stress/stop` | admin token |
+| hub | `GET /api/nodes/{name}/stress`, `POST …/stress/start`, `POST …/stress/stop` | Basic + `X-Pimon-Request: 1` on `POST` |
 
 ## Configuration reference
 
@@ -337,6 +373,11 @@ dashboard hides them.
 | `os_updates.mode` | `full-upgrade` | `full-upgrade` (Raspberry Pi OS advice) or `upgrade` (never adds/removes packages) |
 | `os_updates.allow_reboot` | `true` | Let the dashboard reboot the node |
 | `os_updates.state_dir` | `/var/lib/pimon-helper/os` | Job state, upgrade preview and log |
+| `stress.enabled` | `true` | Show the Stress test card |
+| `stress.temp_limit_c` | `85.0` | Stop the run at this SoC temperature |
+| `stress.hold_s` / `stress.burnin_s` | `300` / `1800` | Default hold per area and burn-in length (dashboard can change) |
+| `stress.peer` / `stress.port` | none / `5201` | Default iperf3 server for the network test |
+| `stress.work_dir` | `/var/tmp` | Scratch file for the storage test (must be on the disk under test) |
 
 ## Security notes
 

@@ -34,6 +34,13 @@ Action = Annotated[str, Path(pattern=r"^[a-z_]{1,32}$")]
 OsAction = Annotated[str, Path(pattern=r"^(refresh|upgrade|restart|reboot)$")]
 
 
+class StressBody(BaseModel):
+    areas: list[str] = Field(min_length=1, max_length=4)
+    hold_s: int | None = None
+    burnin_s: int | None = None
+    peer: str | None = Field(default=None, max_length=253)
+
+
 class OsActionBody(BaseModel):
     units: list[str] | None = Field(default=None, max_length=100)
 
@@ -321,6 +328,34 @@ def create_router(cfg: HubConfig, poller: Poller, store: Store) -> APIRouter:
             "POST",
             "/deploy/start",
             body.model_dump(),
+        )
+
+    @router.get("/nodes/{name}/stress")
+    async def stress_status(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/stress")
+
+    @router.post("/nodes/{name}/stress/start", dependencies=mutating)
+    async def stress_start(request: Request, name: str, body: StressBody) -> Any:
+        state = control.node(name)
+        label = "start " + ",".join(body.areas)
+        if body.burnin_s:
+            label += f" + burn-in {round(body.burnin_s / 60, 1):g}m"
+        return await audited(
+            request,
+            name,
+            "stress",
+            label,
+            state,
+            "POST",
+            "/stress/start",
+            body.model_dump(exclude_none=True),
+        )
+
+    @router.post("/nodes/{name}/stress/stop", dependencies=mutating)
+    async def stress_stop(request: Request, name: str) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "stress", "stop", state, "POST", "/stress/stop", None
         )
 
     @router.get("/nodes/{name}/os")

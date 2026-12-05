@@ -141,6 +141,31 @@ class OsUpdateConfig(BaseModel):
         return v
 
 
+class StressConfig(BaseModel):
+    """Hardware stress test from the dashboard."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    # Stop the run when the SoC reaches this; 85 C is the Pi's rated maximum.
+    temp_limit_c: float = Field(default=85.0, ge=50.0, le=90.0)
+    hold_s: int = Field(default=300, ge=60, le=3600)  # per area, once at target
+    burnin_s: int = Field(default=1800, ge=0, le=14400)  # 0 = no burn-in
+    # iperf3 server for the network test (`iperf3 -s` on another machine).
+    peer: str | None = None
+    port: int = Field(default=5201, ge=1, le=65535)
+    state_dir: Path = Path("/var/lib/pimon-helper/stress")
+    # Scratch space for the storage test: must be on the disk being tested.
+    work_dir: Path = Path("/var/tmp")
+
+    @field_validator("state_dir", "work_dir")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+
 class HelperConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -152,6 +177,7 @@ class HelperConfig(BaseModel):
     services: dict[str, ServiceConfig] = Field(default_factory=dict)
     deploy: DeployConfig | None = None
     os_updates: OsUpdateConfig = Field(default_factory=OsUpdateConfig)
+    stress: StressConfig = Field(default_factory=StressConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:
