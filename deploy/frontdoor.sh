@@ -799,5 +799,5 @@ Done. Three things to finish, once:
 
 Add people to ${AUTHELIA_ETC}/users.yml (groups: admins, operators, viewers).
 The password login still works from this Pi only:
-  ssh -L 8080:127.0.0.1:8080 <this Pi>, then http://127.0.0.1:8080
+  ssh -L 18080:127.0.0.1:8080 <this Pi>, then http://127.0.0.1:18080
 EOF

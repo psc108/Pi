@@ -348,7 +348,7 @@ which needs no passphrase.
 
 **When Authelia is down,** the hub's password login (`auth` in hub.yaml)
 still works, from the Pi itself only:
-`ssh -L 8080:127.0.0.1:8080 <front-door Pi>`, then `http://127.0.0.1:8080`.
+`ssh -L 18080:127.0.0.1:8080 <front-door Pi>`, then `http://127.0.0.1:18080`.
 
 **Adding Pis through the front door.** A join code made at
 `https://pimon.pi.home.arpa` gives an `https://` command with
@@ -646,7 +646,7 @@ dashboard hides them.
   The hub enforces the role on every request; the dashboard only hides what a
   role can't use. The audit log records the signed-in user. With
   `proxy_auth` set, the `auth` password login is accepted only from the hub
-  host itself (`ssh -L 8080:127.0.0.1:8080 <hub>`). It signs in as admin and
+  host itself (`ssh -L 18080:127.0.0.1:8080 <hub>`). It signs in as admin and
   is the way in when Authelia is down. `/api/join` needs a bypass rule in
   Authelia: a new Pi can't sign in, so the join code is its credential.
 
