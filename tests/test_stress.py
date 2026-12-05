@@ -215,6 +215,11 @@ def shims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         (bin_dir / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     monkeypatch.setattr(stress, "RAMP_S", 1)
+    # Don't let this machine's own temperature trip the 85 C stop mid-test.
+    real = stress.Sampler.sample
+    monkeypatch.setattr(
+        stress.Sampler, "sample", lambda self: {**real(self), "temp_c": 50.0}
+    )
     return bin_dir
 
 
@@ -229,7 +234,7 @@ def test_run_job_end_to_end_with_stand_in_tools(
     st = tester.status()
     job = st["job"]
     assert job["phase"] == "done" and job["finished"]
-    assert set(job["results"]) == {"cpu", "storage", "network"}
+    assert set(job["results"]) == {"cpu", "storage", "network"}, (job, st["log"])
     assert job["results"]["network"]["status"] == "pass"  # 940 = 99.8% of 941.5
     assert job["results"]["network"]["metrics"]["worst_pct"] == 99.84
     assert job["results"]["storage"]["metrics"]["seq-write"]["mb_s"] == 20.0
@@ -243,7 +248,7 @@ def test_run_job_stops_on_over_temperature(
     tester: StressTester, shims: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tester.cfg.temp_limit_c = 50.0
-    real = stress.Sampler.sample
+    real = stress.Sampler.sample  # already pinned to 50 C by `shims`
 
     def hot(self: stress.Sampler) -> dict:
         return {**real(self), "temp_c": 85.5}
@@ -303,7 +308,9 @@ def test_memory_is_topped_up_when_the_kernel_frees_some(
     log = tester.status()["log"]
     assert "% in use, adding" in log
     assert log.count("$ stress-ng --vm 1 ") >= 1
-    assert tester.status()["job"]["results"]["memory"]["metrics"]["stress_ng_rc"] == 0
+    job = tester.status()["job"]
+    assert "memory" in job["results"], (job, log)
+    assert job["results"]["memory"]["metrics"]["stress_ng_rc"] == 0
 
 
 def test_memory_freed_after_the_hold_does_not_count(
