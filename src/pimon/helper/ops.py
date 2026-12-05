@@ -489,7 +489,7 @@ class Helper:
     def _op_os_start(self, request: dict[str, Any]) -> dict[str, Any]:
         updater = self._os()
         with self._lock():
-            return updater.start(request.get("action"))
+            return updater.start(request.get("action"), request.get("units"))
 
     def _op_os_reboot(self, _: dict[str, Any]) -> dict[str, Any]:
         updater = self._os()

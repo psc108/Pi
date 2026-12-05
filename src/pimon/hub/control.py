@@ -31,7 +31,13 @@ NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
 ServiceName = Annotated[str, Path(pattern=NAME_PATTERN)]
 FileId = Annotated[str, Path(pattern=NAME_PATTERN)]
 Action = Annotated[str, Path(pattern=r"^[a-z_]{1,32}$")]
-OsAction = Annotated[str, Path(pattern=r"^(refresh|upgrade|reboot)$")]
+OsAction = Annotated[str, Path(pattern=r"^(refresh|upgrade|restart|reboot)$")]
+
+
+class OsActionBody(BaseModel):
+    units: list[str] | None = Field(default=None, max_length=100)
+
+
 ApplyMode = Literal["none", "reload", "restart"]
 
 
@@ -322,10 +328,25 @@ def create_router(cfg: HubConfig, poller: Poller, store: Store) -> APIRouter:
         return await control.call(control.node(name), "GET", "/os")
 
     @router.post("/nodes/{name}/os/actions/{action}", dependencies=mutating)
-    async def os_action(request: Request, name: str, action: OsAction) -> Any:
+    async def os_action(
+        request: Request, name: str, action: OsAction, body: OsActionBody | None = None
+    ) -> Any:
         state = control.node(name)
+        label = action
+        payload = None
+        if action == "restart":
+            units = (body.units if body else None) or []
+            label = "restart " + ", ".join(u.removesuffix(".service") for u in units)
+            payload = {"units": units}
         return await audited(
-            request, name, "os", action, state, "POST", f"/os/actions/{action}", None
+            request,
+            name,
+            "os",
+            label[:200],
+            state,
+            "POST",
+            f"/os/actions/{action}",
+            payload,
         )
 
     @router.get("/audit")

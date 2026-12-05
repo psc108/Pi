@@ -31,7 +31,11 @@ class ActionRequest(BaseModel):
     zone: str | None = Field(default=None, max_length=253)
 
 
-OsAction = Annotated[str, Path(pattern=r"^(refresh|upgrade|reboot)$")]
+OsAction = Annotated[str, Path(pattern=r"^(refresh|upgrade|restart|reboot)$")]
+
+
+class OsActionRequest(BaseModel):
+    units: list[str] | None = Field(default=None, max_length=100)
 
 
 class DeployRequest(BaseModel):
@@ -176,10 +180,13 @@ def create_app(
         return call({"op": "os_status"})
 
     @app.post("/api/v1/os/actions/{action}", dependencies=admin)
-    def os_action(action: OsAction) -> Any:
+    def os_action(action: OsAction, body: OsActionRequest | None = None) -> Any:
         log.info("os: %s requested", action)
         if action == "reboot":
             return call({"op": "os_reboot"})
-        return call({"op": "os_start", "action": action})
+        request: dict[str, Any] = {"op": "os_start", "action": action}
+        if action == "restart":
+            request["units"] = body.units if body else None
+        return call(request)
 
     return app

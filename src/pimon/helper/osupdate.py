@@ -8,6 +8,8 @@ packages) and takes minutes, and the helper's own unit is sandboxed read-only.
   the dashboard shows.
 * `upgrade`: repair any interrupted dpkg run, upgrade non-interactively
   (keeping locally modified config files), then save a fresh plan.
+* `restart`: restart services still running code (libraries or binaries) that
+  an upgrade replaced on disk, as found by `find_stale`.
 * `reboot`: scheduled a few seconds out so the response gets back first.
 """
 
@@ -37,7 +39,25 @@ log = logging.getLogger("pimon.helper.osupdate")
 Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
 UNIT = "pimon-os.service"
 REBOOT_UNIT = "pimon-reboot"
-ACTIONS = ("refresh", "upgrade")
+ACTIONS = ("refresh", "upgrade", "restart")
+PROC = Path("/proc")
+# Replaced files under these count; deleted shm/memfd/tmp mappings don't.
+_CODE_DIRS = ("/usr/", "/lib/", "/lib64/", "/bin/", "/sbin/", "/opt/")
+_DELETED = " (deleted)"
+_UNIT_RE = re.compile(r"^[A-Za-z0-9@._:\\-]+\.(service|scope)$")
+# Restarting these live does more harm than the stale code: they need a
+# reboot (or a fresh login) instead.
+_NO_RESTART = (
+    (re.compile(r"^dbus(-broker)?\.service$"), "the D-Bus bus; reboot instead"),
+    (re.compile(r"^user@\d+\.service$"), "a user's session manager; log out and in"),
+    (re.compile(r"getty@"), "a login console; reboot instead"),
+    (
+        re.compile(r"^pimon-(helper@.*|deploy|os)\.service$"),
+        "a pimon job; it ends by itself",
+    ),
+)
+# Restarted last, so the job's log shows everything else first.
+_LAST = ("pimon-agent.service", "pimon-hub.service")
 REBOOT_REQUIRED = Path("/run/reboot-required")
 REBOOT_PKGS = Path("/run/reboot-required.pkgs")
 OS_RELEASE = Path("/etc/os-release")
@@ -108,6 +128,106 @@ def parse_apt_simulation(text: str) -> dict[str, Any]:
         "count": len(upgrade) + len(install) + len(remove),
         "kernel_or_firmware": sorted(n for n in names if _KERNELISH.match(n)),
     }
+
+
+def _unit_of(pid_dir: Path) -> str:
+    """System unit a process belongs to, from its cgroup path.
+
+    Only units under system.slice (and PID 1's init.scope) are system units;
+    anything under user.slice is a login session or a per-user service that
+    a system-wide `systemctl restart` must not touch: those come back as
+    "user:<leaf>".
+    """
+    try:
+        text = (pid_dir / "cgroup").read_text()
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            path = line[3:].rstrip("/")
+            leaf = path.rsplit("/", 1)[-1]
+            if path == "/init.scope" or path.startswith("/system.slice/"):
+                return leaf
+            return f"user:{leaf}" if leaf else ""
+    return ""
+
+
+def _restart_note(unit: str) -> str | None:
+    """Why a unit is not offered for restart, or None if it is."""
+    if unit == "init.scope":
+        return None  # systemd itself: `systemctl daemon-reexec`
+    if unit.startswith("user:") or not unit.endswith(".service"):
+        return "a login session or user process; log out and in, or reboot"
+    for pattern, why in _NO_RESTART:
+        if pattern.search(unit):
+            return why
+    return None
+
+
+def find_stale(proc: Path | None = None) -> list[dict[str, Any]]:
+    """Processes still running code that has since been replaced on disk.
+
+    After an upgrade, a running process keeps the old library mapped; the
+    kernel marks the mapping "(deleted)". Grouped by systemd unit.
+    """
+    proc = proc or PROC
+    units: dict[str, dict[str, Any]] = {}
+    try:
+        pid_dirs = [d for d in proc.iterdir() if d.name.isdigit()]
+    except OSError:
+        return []
+    for pid_dir in pid_dirs:
+        try:
+            maps = (pid_dir / "maps").read_text(errors="replace")
+        except OSError:
+            continue  # gone, or a kernel thread
+        files = set()
+        for line in maps.splitlines():
+            if not line.endswith(_DELETED):
+                continue
+            fields = line.split(None, 5)
+            # Executable mappings only: libraries and binaries, not data files
+            # such as a replaced locale archive or gschemas.compiled.
+            if len(fields) == 6 and "x" in fields[1]:
+                path = fields[5][: -len(_DELETED)]
+                if path.startswith(_CODE_DIRS):
+                    files.add(path)
+        if not files:
+            continue
+        unit = _unit_of(pid_dir) or "unknown"
+        try:
+            comm = (pid_dir / "comm").read_text().strip()
+        except OSError:
+            comm = "?"
+        entry = units.setdefault(
+            unit, {"unit": unit, "pids": [], "commands": [], "files": set()}
+        )
+        entry["pids"].append(int(pid_dir.name))
+        if comm not in entry["commands"]:
+            entry["commands"].append(comm)
+        entry["files"].update(files)
+    out = []
+    for unit, entry in units.items():
+        note = _restart_note(unit)
+        out.append(
+            {
+                "unit": unit,
+                "pids": sorted(entry["pids"])[:50],
+                "commands": entry["commands"][:20],
+                "files": sorted(Path(f).name for f in entry["files"])[:20],
+                "restartable": note is None,
+                "note": note,
+            }
+        )
+    out.sort(key=lambda e: (not e["restartable"], e["unit"]))
+    return out
+
+
+def _restart_order(units: list[str]) -> list[str]:
+    first = [u for u in units if u == "init.scope"]
+    last = [u for u in _LAST if u in units]
+    middle = sorted(u for u in units if u not in first and u not in last)
+    return first + middle + last
 
 
 def _os_name() -> str:
@@ -212,20 +332,46 @@ class OsUpdater:
             "reboot": self._reboot_required(),
             "running": self.running(),
             "rebooting": self._active(f"{REBOOT_UNIT}.timer"),
+            "stale": find_stale(),
             "job": _read_json(self.state_file),
             "plan": _read_json(self.plan_file),
             "log": self._log_tail(),
         }
 
-    def start(self, action: Any) -> dict[str, Any]:
+    def _check_units(self, units: Any) -> list[str]:
+        """Only units currently found running stale code may be restarted."""
+        if (
+            not isinstance(units, list)
+            or not units
+            or len(units) > 100
+            or not all(isinstance(u, str) and _UNIT_RE.match(u) for u in units)
+        ):
+            raise HelperError("invalid", "units must be a list of systemd unit names")
+        stale = {e["unit"]: e for e in find_stale()}
+        for unit in units:
+            entry = stale.get(unit)
+            if entry is None:
+                raise HelperError(
+                    "invalid", f"{unit} is not running outdated code (any more)"
+                )
+            if not entry["restartable"]:
+                raise HelperError(
+                    "invalid", f"{unit} is not restarted here: {entry['note']}"
+                )
+        return _restart_order(list(dict.fromkeys(units)))
+
+    def start(self, action: Any, units: Any = None) -> dict[str, Any]:
         if action not in ACTIONS:
             raise HelperError("invalid", f"action must be one of {', '.join(ACTIONS)}")
+        if action == "restart":
+            units = self._check_units(units)
         if self.running():
             raise HelperError("conflict", "an OS update job is already running")
         if self._active(DEPLOY_UNIT):
             raise HelperError("conflict", "a pimon deploy is running; try again after")
         job = {
             "action": action,
+            **({"units": units} if action == "restart" else {}),
             "status": "starting",
             "step": "launching",
             "started": _now(),
@@ -246,6 +392,7 @@ class OsUpdater:
             str(self.config_path),
             "--action",
             action,
+            *(["--units", ",".join(units)] if action == "restart" else []),
         ]
         proc = self._run(cmd, 30.0)
         if proc.returncode != 0:
@@ -294,6 +441,53 @@ class OsUpdater:
 
     # ------------------------------------------------------------ the job
 
+    def _run_restart(self, job: dict[str, Any], units: list[str]) -> int:
+        """Restart each unit in turn; keep going past failures, report them."""
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        failed: list[str] = []
+        with self.log_file.open("w") as logfh:
+
+            def say(msg: str) -> None:
+                logfh.write(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}\n")
+                logfh.flush()
+
+            for unit in units:
+                job["step"] = f"restart {unit}"
+                _write_json(self.state_file, job)
+                say(f"== {job['step']}")
+                cmd = (
+                    ["systemctl", "daemon-reexec"]
+                    if unit == "init.scope"
+                    else ["systemctl", "restart", unit]
+                )
+                try:
+                    rc = self._exec(cmd, logfh, 300)
+                except subprocess.TimeoutExpired:
+                    rc = -1
+                if rc != 0:
+                    failed.append(unit)
+                    say(f"{unit}: restart failed (exit {rc})")
+                    self._exec(
+                        ["systemctl", "status", "--no-pager", "--lines=10", unit],
+                        logfh,
+                        30,
+                    )
+            left = [e["unit"] for e in find_stale() if e["restartable"]]
+            if left:
+                say("still running outdated code: " + ", ".join(left))
+            if failed:
+                job.update(
+                    status="failed",
+                    error="restart failed: " + ", ".join(failed),
+                    finished=_now(),
+                )
+                say(f"FAILED: {job['error']}")
+            else:
+                job.update(status="success", step="done", finished=_now())
+                say(f"restarted {len(units)} unit(s)")
+            _write_json(self.state_file, job)
+        return 1 if failed else 0
+
     def _exec(self, cmd: list[str], logfh: IO[str], timeout: float) -> int:
         proc = subprocess.run(
             cmd,
@@ -331,10 +525,12 @@ class OsUpdater:
         _write_json(self.plan_file, plan)
         return plan
 
-    def run_job(self, action: str) -> int:
+    def run_job(self, action: str, units: list[str] | None = None) -> int:
         """Runs inside pimon-os.service as root. Returns an exit code."""
         job = _read_json(self.state_file) or {"action": action, "started": _now()}
         job.update(action=action, status="running", error=None)
+        if action == "restart":
+            return self._run_restart(job, _restart_order(units or []))
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.log_file.open("w") as logfh:
 
@@ -394,6 +590,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pimon-os", description="pimon OS update job")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--action", required=True, choices=ACTIONS)
+    parser.add_argument("--units", default="", help="comma-separated, for restart")
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
@@ -403,7 +600,9 @@ def main(argv: list[str] | None = None) -> int:
         log.error("os_updates is disabled in %s", args.config)
         return 2
     with contextlib.suppress(KeyboardInterrupt):
-        return OsUpdater(cfg.os_updates, run_command, args.config).run_job(args.action)
+        units = [u for u in args.units.split(",") if _UNIT_RE.match(u)]
+        updater = OsUpdater(cfg.os_updates, run_command, args.config)
+        return updater.run_job(args.action, units)
     return 1
 
 

@@ -447,3 +447,25 @@ def test_os_proxy_csrf_and_audit(tmp_path: Path) -> None:
         )
         audit = client.get("/api/audit?node=pi1&service=os", headers=h).json()
         assert [(e["action"], e["ok"]) for e in audit["entries"]] == [("upgrade", True)]
+
+
+def test_os_restart_forwards_units_and_audits(tmp_path: Path) -> None:
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path in ("/api/v1/metrics", "/api/v1/info"):
+            return httpx.Response(200, json={**SNAPSHOT, "timestamp": time.time()})
+        bodies.append(request.content)
+        return httpx.Response(200, json={"status": "starting"})
+
+    app = create_app(_control_config(tmp_path), transport=httpx.MockTransport(handler))
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/nodes/pi1/os/actions/restart",
+            headers={**_basic(), "X-Pimon-Request": "1"},
+            json={"units": ["unbound.service", "squid.service"]},
+        )
+        assert r.status_code == 200
+        assert b'"unbound.service"' in bodies[-1]
+        audit = client.get("/api/audit?node=pi1&service=os", headers=_basic()).json()
+        assert audit["entries"][0]["action"] == "restart unbound, squid"

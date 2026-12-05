@@ -197,3 +197,123 @@ def test_helper_os_ops_enabled_by_default(tmp_path: Path) -> None:
     st = helper.handle({"op": "os_status"})["result"]
     assert st["configured"] and st["mode"] == "full-upgrade" and not st["running"]
     assert helper.handle({"op": "os_start", "action": "rm"})["code"] == "invalid"
+
+
+def _proc(root: Path, pid: int, comm: str, cgroup: str, maps: list[str]) -> None:
+    d = root / str(pid)
+    d.mkdir(parents=True)
+    (d / "comm").write_text(comm + "\n")
+    (d / "cgroup").write_text(f"0::{cgroup}\n")
+    (d / "maps").write_text("\n".join(maps) + "\n")
+
+
+OLD_SSL = (
+    "7f1-7f2 r-xp 00000000 b3:02 1234 /usr/lib/aarch64-linux-gnu/libssl.so.3 (deleted)"
+)
+NEW_SSL = "7f1-7f2 r-xp 00000000 b3:02 1299 /usr/lib/aarch64-linux-gnu/libssl.so.3"
+SHM = "7f3-7f4 rw-s 00000000 00:1a 99 /dev/shm/sem.x (deleted)"
+DATA = "7f5-7f6 r--p 00000000 b3:02 77 /usr/share/glib-2.0/schemas/gschemas.compiled (deleted)"
+
+
+@pytest.fixture
+def proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / "proc"
+    _proc(root, 1, "systemd", "/init.scope", [NEW_SSL])
+    _proc(root, 954, "unbound", "/system.slice/unbound.service", [OLD_SSL])
+    _proc(root, 3106, "squid", "/system.slice/squid.service", [OLD_SSL])
+    _proc(root, 3110, "squid", "/system.slice/squid.service", [OLD_SSL])
+    _proc(root, 881, "mariadbd", "/system.slice/mariadb.service", [NEW_SSL, SHM, DATA])
+    _proc(
+        root,
+        4000,
+        "dconf-service",
+        "/user.slice/user-1000.slice/user@1000.service/app.slice/dconf.service",
+        [OLD_SSL],
+    )
+    _proc(root, 500, "dbus-daemon", "/system.slice/dbus.service", [OLD_SSL])
+    _proc(
+        root,
+        1382,
+        "sudo",
+        "/user.slice/user-1000.slice/session-3.scope",
+        [OLD_SSL],
+    )
+    _proc(root, 2000, "python3", "/system.slice/pimon-agent.service", [OLD_SSL])
+    (root / "self").mkdir()
+    monkeypatch.setattr(osupdate, "PROC", root)
+    return root
+
+
+def test_find_stale_groups_by_unit(proc: Path) -> None:
+    stale = {e["unit"]: e for e in osupdate.find_stale()}
+    # mariadb only has a deleted shm segment, systemd the new library: not stale
+    assert set(stale) == {
+        "unbound.service",
+        "squid.service",
+        "dbus.service",
+        "user:session-3.scope",
+        "user:dconf.service",
+        "pimon-agent.service",
+    }
+    assert stale["squid.service"]["pids"] == [3106, 3110]
+    assert stale["squid.service"]["commands"] == ["squid"]
+    assert stale["unbound.service"]["files"] == ["libssl.so.3"]
+    assert stale["unbound.service"]["restartable"]
+    assert not stale["dbus.service"]["restartable"]
+    assert "reboot" in stale["dbus.service"]["note"]
+    assert not stale["user:session-3.scope"]["restartable"]
+    assert not stale["user:dconf.service"]["restartable"]
+    # restartable first
+    assert [e["restartable"] for e in osupdate.find_stale()] == [
+        True,
+        True,
+        True,
+        False,
+        False,
+        False,
+    ]
+
+
+def test_restart_only_stale_restartable_units(updater: OsUpdater, proc: Path) -> None:
+    fake: FakeSystemd = updater._run_cmd  # type: ignore[assignment]
+    for bad, why in (
+        ([], "list"),
+        (["ssh.service"], "not running outdated"),
+        (["dbus.service"], "not restarted here"),
+        (["unbound.service; reboot"], "list"),
+    ):
+        with pytest.raises(HelperError) as exc:
+            updater.start("restart", bad)
+        assert why in exc.value.message
+    job = updater.start(
+        "restart", ["pimon-agent.service", "unbound.service", "squid.service"]
+    )
+    assert job["units"] == ["squid.service", "unbound.service", "pimon-agent.service"]
+    assert fake.launched[-1][-2:] == [
+        "--units",
+        "squid.service,unbound.service,pimon-agent.service",
+    ]
+
+
+def test_restart_job_restarts_in_order_and_reports_failures(
+    updater: OsUpdater, proc: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[list[str]] = []
+
+    def exec_(cmd: list[str], logfh: Any, timeout: float) -> int:
+        ran.append(cmd)
+        return 1 if cmd[-1] == "squid.service" and cmd[1] == "restart" else 0
+
+    monkeypatch.setattr(updater, "_exec", exec_)
+    rc = updater.run_job("restart", ["pimon-agent.service", "squid.service"])
+    assert rc == 1
+    restarts = [c for c in ran if c[1] == "restart"]
+    assert restarts == [
+        ["systemctl", "restart", "squid.service"],
+        ["systemctl", "restart", "pimon-agent.service"],
+    ]
+    st = updater.status()
+    assert st["job"]["status"] == "failed" and "squid.service" in st["job"]["error"]
+    assert "still running outdated code" in st["log"]
+    assert updater.run_job("restart", ["init.scope"]) == 0
+    assert ["systemctl", "daemon-reexec"] in ran

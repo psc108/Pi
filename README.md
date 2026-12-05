@@ -226,6 +226,18 @@ whether a reboot is needed. Its page has three buttons:
   highlighted when `/run/reboot-required` exists. The page waits for the node
   to come back and confirms the new boot.
 
+After an upgrade, services that were already running keep the *old* copies
+of upgraded libraries (e.g. OpenSSL) until they restart, security fixes
+included. The page lists them under **Running outdated code**: the helper
+finds processes whose memory still maps deleted libraries or binaries, and
+groups them by systemd service. Tick the ones to restart and confirm. Each
+service is restarted in turn, and what it interrupts is spelled out first
+(unbound: DNS pauses; NetworkManager: the network drops for a few seconds).
+Some are listed but never restarted from here: D-Bus (reboot instead) and
+login sessions or per-user services (log out and in). Only services the scan
+currently reports can be restarted, so this is not a general "restart any
+unit" button.
+
 Like deploys, check and upgrade run as their own systemd unit
 (`pimon-os.service`), with a live log on the page. An upgrade can restart
 services, pimon included; the page reconnects by itself. A reboot takes the
@@ -262,8 +274,8 @@ dashboard hides them.
 | hub | `/api/nodes/{name}/services/…` (same shape, plus `…/{svc}/unbound-records`), `GET /api/audit` | Basic; `PUT`/`POST` also need `X-Pimon-Request: 1` |
 | agent | `GET /api/v1/deploy`, `POST /api/v1/deploy/check`, `POST /api/v1/deploy/start` (`{"target_sha"}`) | admin token |
 | hub | `GET /api/nodes/{name}/deploy`, `POST …/deploy/check`, `POST …/deploy/start` | Basic + `X-Pimon-Request: 1` on `POST` |
-| agent | `GET /api/v1/os`, `POST /api/v1/os/actions/{refresh,upgrade,reboot}` | admin token |
-| hub | `GET /api/nodes/{name}/os`, `POST …/os/actions/{refresh,upgrade,reboot}` | Basic + `X-Pimon-Request: 1` on `POST` |
+| agent | `GET /api/v1/os`, `POST /api/v1/os/actions/{refresh,upgrade,restart,reboot}` (`restart` takes `{"units": [...]}`) | admin token |
+| hub | `GET /api/nodes/{name}/os`, `POST …/os/actions/{refresh,upgrade,restart,reboot}` | Basic + `X-Pimon-Request: 1` on `POST` |
 
 ## Configuration reference
 

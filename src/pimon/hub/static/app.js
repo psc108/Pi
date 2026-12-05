@@ -1407,7 +1407,20 @@ async function renderUpdatesPage(node) {
 
 const osu = { node: null, status: null, busy: false, rebootAt: null, lastJob: null };
 function plural(n, word) { return `${n} ${word}${n === 1 ? "" : "s"}`; }
-const OS_ACTION_LABEL = { refresh: "Check", upgrade: "Upgrade" };
+const OS_ACTION_LABEL = { refresh: "Check", upgrade: "Upgrade", restart: "Restart" };
+const restartable = (st) => (st.stale || []).filter((e) => e.restartable);
+const unitName = (u) => (u === "init.scope" ? "systemd (PID 1)" : u.replace(/^user:/, "").replace(/\.service$/, ""));
+// What a restart of each service interrupts, for the confirmation text.
+const RESTART_IMPACT = [
+  [/^unbound$/, "DNS answers pause for a second or two"],
+  [/^(NetworkManager|wpa_supplicant|dhcpcd|systemd-networkd)$/, "the network drops for a few seconds; this page reconnects"],
+  [/^pimon-(agent|hub)$/, "this page reconnects"],
+  [/^(ssh|sshd)$/, "open SSH sessions stay connected"],
+  [/^(mariadb|mysql|postgresql.*)$/, "open database connections are dropped"],
+  [/^squid$/, "open proxy connections are dropped"],
+  [/^systemd \(PID 1\)$/, "re-executes systemd in place; services keep running"],
+];
+const restartImpact = (u) => RESTART_IMPACT.find(([re]) => re.test(unitName(u)))?.[1] || "";
 
 function osState(st) {
   if (st.rebooting || osu.rebootAt) return ["warning", "Rebooting…"];
@@ -1416,6 +1429,8 @@ function osState(st) {
   if (job && (job.status === "starting" || job.status === "running")) return ["critical", "Interrupted"];
   if (job?.status === "failed") return ["critical", `${OS_ACTION_LABEL[job.action] || "Job"} failed`];
   if (st.reboot?.required) return ["critical", "Reboot required"];
+  const n = restartable(st).length;
+  if (n) return ["warning", `${plural(n, "service")} need${n === 1 ? "s" : ""} restart`];
   if (st.plan) return st.plan.count ? ["warning", plural(st.plan.count, "update")] : ["good", "Up to date"];
   return ["offline", "Not checked"];
 }
@@ -1446,6 +1461,7 @@ function ensureOsLayout(node) {
       <div class="os-confirm"></div>
       <div class="os-info"></div>
       <div class="svc-result os-result" role="status" aria-live="polite"></div>
+      <div class="os-stale"></div>
       <div class="os-plan"></div>
       <div class="os-job"></div>
     </section>
@@ -1487,20 +1503,22 @@ function setOsResult(kind, msg, extra) {
   el.innerHTML = `<div class="${cls}">${label ? badge(kind, label) + " " : ""}<span class="msg">${esc(msg)}</span>${out ? `<details open><summary>Output</summary><pre class="mono out">${esc(out)}</pre></details>` : ""}</div>`;
 }
 
-async function osAction(node, action) {
+async function osAction(node, action, units) {
   osu.busy = true;
   $("#os-root")?.querySelectorAll(".svc-actions button").forEach((b) => { b.disabled = true; });
-  const pending = { refresh: "Starting apt update…", upgrade: "Starting the upgrade…", reboot: "Scheduling a reboot…" }[action];
+  const pending = { refresh: "Starting apt update…", upgrade: "Starting the upgrade…", restart: "Starting the restarts…", reboot: "Scheduling a reboot…" }[action];
   setOsResult("pending", pending);
   try {
-    await apiSend("POST", `/api/nodes/${enc(node)}/os/actions/${action}`);
+    await apiSend("POST", `/api/nodes/${enc(node)}/os/actions/${action}`, units ? { units } : undefined);
     if (action === "reboot") {
       osu.rebootAt = Date.now() / 1000;
       setOsResult("pending", `${node} reboots in about 5 seconds. Its services, and this dashboard if the hub runs there, are offline for a minute or two; this page waits and reconnects.`);
     } else {
-      setOsResult("pending", action === "upgrade"
-        ? "Upgrading. This can take several minutes; services (pimon included) may restart along the way."
-        : "Refreshing the package lists…");
+      setOsResult("pending", {
+        upgrade: "Upgrading. This can take several minutes; services (pimon included) may restart along the way.",
+        restart: `Restarting ${units.map(unitName).join(", ")}…`,
+        refresh: "Refreshing the package lists…",
+      }[action]);
     }
   } catch (err) {
     setOsResult("critical", err.message, err.detail);
@@ -1519,15 +1537,22 @@ function osJobFinished(st) {
   if (!job || st.running || !job.finished || osu.lastJob === key) return;
   osu.lastJob = key;
   if (job.status !== "success") {
-    setOsResult("critical", `${OS_ACTION_LABEL[job.action] || "Job"} failed at “${job.step}”: ${job.error || "see the log below"}.`);
+    setOsResult("critical", job.action === "restart"
+      ? `${(job.error || "restart failed").replace(/^restart failed: /, "Could not restart ")}. The log below has its status; the other services were restarted.`
+      : `${OS_ACTION_LABEL[job.action] || "Job"} failed at “${job.step}”: ${job.error || "see the log below"}.`);
     return;
   }
   const n = st.plan?.count ?? 0;
+  const stale = restartable(st).length;
+  if (job.action === "restart") {
+    setOsResult(stale ? "warning" : "good", `Restarted ${(job.units || []).map(unitName).join(", ")}.${stale ? ` ${plural(stale, "service")} still running outdated code.` : ""}`);
+    return;
+  }
   if (job.action === "refresh") {
     setOsResult(n ? "warning" : "good", n ? `${plural(n, "package change")} available. Review below, then upgrade.` : "Package lists refreshed. Everything is up to date.");
   } else {
     setOsResult(st.reboot?.required ? "warning" : "good",
-      `Upgrade finished.${n ? ` ${plural(n, "change")} still pending (kept back or new since).` : ""}${st.reboot?.required ? " A reboot is needed to finish." : ""}`);
+      `Upgrade finished.${n ? ` ${plural(n, "change")} still pending (kept back or new since).` : ""}${st.reboot?.required ? " A reboot is needed to finish." : stale ? ` ${plural(stale, "service")} still run the old libraries: restart them below.` : ""}`);
   }
 }
 
@@ -1593,6 +1618,8 @@ async function renderOsPage(node) {
   rbBtn.classList.toggle("primary", !!st.reboot?.required);
   if (busy) root.querySelector(".os-confirm").innerHTML = "";
 
+  renderStale(root, node, st, busy);
+
   let html = "";
   if (plan) {
     const rows = [
@@ -1620,12 +1647,66 @@ async function renderOsPage(node) {
   const jobBadge = st.running ? badge("warning", "Running")
     : job.status === "success" ? badge("good", "Succeeded")
       : job.status === "failed" ? badge("critical", "Failed") : badge("critical", "Interrupted");
-  renderJob(jobEl, `<h3>${st.running ? "Current job" : "Last job"}: ${esc(job.action === "upgrade" ? "upgrade" : "check for updates")}</h3>` + kv([
+  renderJob(jobEl, `<h3>${st.running ? "Current job" : "Last job"}: ${esc(({ upgrade: "upgrade", restart: "restart services", refresh: "check for updates" }[job.action] || job.action))}</h3>` + kv([
     ["Result", `${jobBadge} <span class="muted">${esc(job.step || "")}</span>`],
     ["Started", esc(fmtTime(job.started))],
     job.finished && ["Finished", `${esc(fmtTime(job.finished))} <span class="muted">(${fmtDuration(job.finished - job.started)})</span>`],
     job.error && ["Error", esc(job.error)],
   ]), st.log, `pimon-os-${node}.log`);
+}
+
+// Services still running libraries/binaries an upgrade replaced. Rebuilt only
+// when the set changes, so ticked boxes survive the 5 s refresh.
+function renderStale(root, node, st, busy) {
+  const el = root.querySelector(".os-stale");
+  const stale = st.stale || [];
+  const key = JSON.stringify(stale.map((e) => [e.unit, e.pids]));
+  if (el.dataset.key !== key) {
+    el.dataset.key = key;
+    const can = stale.filter((e) => e.restartable);
+    const cannot = stale.filter((e) => !e.restartable);
+    if (!stale.length) {
+      el.innerHTML = "";
+    } else {
+      const rows = can.map((e) => [
+        `<input type="checkbox" class="stale-pick" value="${esc(e.unit)}" checked aria-label="Restart ${esc(unitName(e.unit))}">`,
+        `<b>${esc(unitName(e.unit))}</b>`,
+        `<span class="mono">${esc(e.commands.join(", "))}</span> <span class="muted">(${e.pids.length === 1 ? `PID ${e.pids[0]}` : `${e.pids.length} processes`})</span>`,
+        `<span class="mono">${esc(e.files.slice(0, 3).join(", "))}${e.files.length > 3 ? ` +${e.files.length - 3}` : ""}</span>`,
+        `<span class="muted">${esc(restartImpact(e.unit))}</span>`,
+      ]);
+      el.innerHTML = `<h3>Running outdated code <span class="muted">· ${can.length ? `${plural(can.length, "service")} to restart` : "nothing restartable here"}</span></h3>
+        <div class="muted stale-intro">These were running when an upgrade replaced their libraries, so they still use the old versions (and miss any security fixes) until restarted.</div>` +
+        (can.length ? table(["", "Service", "Processes", "Old files", "Restarting"], rows) +
+          `<div class="stale-actions"><button type="button" class="btn primary stale-restart">Restart selected…</button>
+           <label class="muted"><input type="checkbox" class="stale-all" checked> all</label></div>` : "") +
+        (cannot.length ? `<div class="muted stale-cannot">Not restarted from here: ${cannot.map((e) =>
+          `<span class="mono">${esc(unitName(e.unit))}</span> (${esc(e.commands.join(", "))}: ${esc(e.note)})`).join("; ")}.</div>` : "");
+      const picks = () => [...el.querySelectorAll(".stale-pick")];
+      el.querySelector(".stale-all")?.addEventListener("change", (ev) => {
+        picks().forEach((c) => { c.checked = ev.target.checked; });
+        el.querySelector(".stale-restart").disabled = osu.busy || !ev.target.checked;
+      });
+      picks().forEach((c) => c.addEventListener("change", () => {
+        const on = picks().filter((x) => x.checked).length;
+        el.querySelector(".stale-all").checked = on === picks().length;
+        el.querySelector(".stale-restart").disabled = osu.busy || !on;
+      }));
+      el.querySelector(".stale-restart")?.addEventListener("click", () => {
+        const units = picks().filter((c) => c.checked).map((c) => c.value);
+        if (!units.length) return;
+        const impacts = units.map((u) => [unitName(u), restartImpact(u)]).filter(([, i]) => i);
+        askConfirm(root.querySelector(".os-confirm"), {
+          title: `Restart ${plural(units.length, "service")} on ${node}?`,
+          body: `Restarts ${units.map((u) => `<span class="mono">${esc(unitName(u))}</span>`).join(", ")} one at a time so they load the new libraries.` +
+            (impacts.length ? ` ${impacts.map(([n, i]) => `${esc(n)}: ${esc(i)}`).join("; ")}.` : ""),
+          action: `Restart ${plural(units.length, "service")}`,
+        }, () => osAction(node, "restart", units));
+      });
+    }
+  }
+  const btn = el.querySelector(".stale-restart");
+  if (btn) btn.disabled = busy || !el.querySelector(".stale-pick:checked");
 }
 
 // -------- job log (deploy / OS updates)

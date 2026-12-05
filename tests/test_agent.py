@@ -322,3 +322,26 @@ def test_os_endpoints_relay() -> None:
         assert helper.requests[-1] == {"op": "os_reboot"}
         bad = client.post("/api/v1/os/actions/shutdown", headers=admin)
         assert bad.status_code == 422
+
+
+def test_os_restart_passes_units() -> None:
+    helper = RecordingHelper()
+    app = create_app(
+        FakeSampler(),  # type: ignore[arg-type]
+        TOKEN,
+        manage_sampler=False,
+        admin_token=ADMIN,
+        helper=helper,
+    )
+    admin = {"Authorization": f"Bearer {ADMIN}"}
+    with TestClient(app) as client:
+        client.post(
+            "/api/v1/os/actions/restart",
+            headers=admin,
+            json={"units": ["unbound.service"]},
+        )
+        assert helper.requests[-1] == {
+            "op": "os_start",
+            "action": "restart",
+            "units": ["unbound.service"],
+        }
