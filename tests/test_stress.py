@@ -285,3 +285,21 @@ def test_unreachable_peer_is_logged_and_skipped(
     assert res["burn-in"]["metrics"]["network"] == {}
     assert "network skipped: cannot reach iperf3 on stourport:5201" in st["log"]
     assert "unable to connect" in st["log"]
+
+
+def test_memory_is_topped_up_when_the_kernel_frees_some(
+    tester: StressTester, shims: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the first fill the kernel swaps others out to zram and drops cache,
+    so MemAvailable rises again: the test must keep adding workers."""
+    gib = 1 << 30
+    reads = iter([3 * gib] + [gib // 2] * 1000)  # fill, then 0.5 GiB freed again
+    monkeypatch.setattr(
+        stress, "_meminfo", lambda: {"MemTotal": 4 * gib, "MemAvailable": next(reads)}
+    )
+    (shims / "stress-ng").write_text('#!/bin/sh\necho "stress-ng $*"\nsleep 9\n')
+    tester.run_job(["memory"], 8, 0, None)
+    log = tester.status()["log"]
+    assert "% in use, adding" in log
+    assert log.count("$ stress-ng --vm 1 ") >= 1
+    assert tester.status()["job"]["results"]["memory"]["metrics"]["stress_ng_rc"] == 0
