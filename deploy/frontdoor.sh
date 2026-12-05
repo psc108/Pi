@@ -538,6 +538,49 @@ upstream_headers() {
 EOF
 }
 
+# Another enabled site already claims default_server: two would fail nginx -t.
+other_default_server() {
+    local f
+    for f in "${R}/etc/nginx/sites-enabled/"* "${R}/etc/nginx/conf.d/"*.conf; do
+        [[ -e "${f}" ]] || continue
+        [[ "$(basename "${f}")" == pimon-frontdoor.conf ]] && continue
+        grep -qE 'listen[^;]*default_server' "${f}" && return 0
+    done
+    return 1
+}
+
+# Any other name, or the bare IP: send people to the dashboard's name. Authelia
+# works only on its own name (by IP its portal says "There was an issue
+# retrieving the current user state"), so only the root CA is served here.
+render_default() {
+    local tls="${TLS_DIR}"
+    cat <<EOF
+
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    location = /ca.crt {
+        alias ${WEB_CA};
+        default_type application/x-x509-ca-cert;
+    }
+    location / {
+        return 301 https://${APP_HOST}/;
+    }
+}
+
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+    ssl_certificate     ${tls}/fullchain.pem;
+    ssl_certificate_key ${tls}/key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    return 301 https://${APP_HOST}/;
+}
+EOF
+}
+
 render_site() {
     local tls="${TLS_DIR}"
     cat <<EOF
@@ -653,13 +696,19 @@ check_ports() {
 
 setup_nginx() {
     log "nginx: writing ${NGINX_SITE}"
-    render_site | write_file 644 root:root "${NGINX_SITE}"
     mkdir -p "${R}/etc/nginx/sites-enabled"
-    ln -sfn "${NGINX_SITE}" "${R}/etc/nginx/sites-enabled/pimon-frontdoor.conf"
-    # Drop Debian's stock welcome site (only the untouched symlink to it).
+    # Drop Debian's stock welcome site (only the untouched symlink to it), so
+    # it doesn't count as another default server.
     if [[ "$(readlink "${R}/etc/nginx/sites-enabled/default" 2>/dev/null)" == /etc/nginx/sites-available/default ]]; then
         rm -f "${R}/etc/nginx/sites-enabled/default"
     fi
+    if other_default_server; then
+        log "nginx: another site is the default server; access by IP goes there, not to pimon"
+        render_site | write_file 644 root:root "${NGINX_SITE}"
+    else
+        { render_site; render_default; } | write_file 644 root:root "${NGINX_SITE}"
+    fi
+    ln -sfn "${NGINX_SITE}" "${R}/etc/nginx/sites-enabled/pimon-frontdoor.conf"
     staged && return
     nginx -t 2>&1 | sed 's/^/  /' >&2
     nginx -t >/dev/null 2>&1 || die "nginx rejected the configuration; it was not reloaded"

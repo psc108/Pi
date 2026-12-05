@@ -93,3 +93,24 @@ def test_rerun_keeps_everything(staged: Path) -> None:
 def test_names_must_be_under_the_domain(tmp_path: Path) -> None:
     r = _run(tmp_path, "--app-host", "pimon.example.com")
     assert r.returncode == 1 and "must be a lower-case name under" in r.stderr
+
+
+def test_access_by_ip_is_sent_to_the_dashboard_name(staged: Path) -> None:
+    """By IP, Authelia's portal fails ("issue retrieving the current user
+    state"): a default server redirects anything unnamed to the app host."""
+    site = (staged / "etc/nginx/sites-available/pimon-frontdoor.conf").read_text()
+    default = site.split("listen 443 ssl default_server;", 1)[1]
+    assert "return 301 https://pimon.pi.home.arpa/;" in default
+    assert site.count("default_server;") == 4
+
+
+def test_no_second_default_server(tmp_path: Path) -> None:
+    enabled = tmp_path / "etc/nginx/sites-enabled"
+    enabled.mkdir(parents=True)
+    (enabled / "mysite").write_text("server { listen 80 default_server; }\n")
+    (tmp_path / "etc/pimon").mkdir(parents=True)
+    r = _run(tmp_path, stdin=f"{PASS}\n{PASS}\n")
+    assert r.returncode == 0, r.stderr
+    site = (tmp_path / "etc/nginx/sites-available/pimon-frontdoor.conf").read_text()
+    assert "default_server" not in site
+    assert "another site is the default server" in r.stderr
