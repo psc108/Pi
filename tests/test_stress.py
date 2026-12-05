@@ -307,7 +307,11 @@ def test_memory_is_topped_up_when_the_kernel_frees_some(
     tester.run_job(["memory"], 20, 0, None)
     log = tester.status()["log"]
     assert "% in use, adding" in log
-    assert log.count("$ stress-ng --vm 1 ") >= 1
+    # Damped: at most 256 MiB at a time, and one top-up per 10 s to let it land
+    # (the 20 s hold leaves room for two, not one every 3 s check).
+    adds = [ln for ln in log.splitlines() if "$ stress-ng --vm 1 " in ln]
+    assert 1 <= len(adds) <= 2, log
+    assert all("--vm-bytes 268435456 " in a and "--quiet" in a for a in adds)
     job = tester.status()["job"]
     assert "memory" in job["results"], (job, log)
     assert job["results"]["memory"]["metrics"]["stress_ng_rc"] == 0
@@ -363,3 +367,30 @@ def test_max_link_mbps_parses_ethtool(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda *a, **k: subprocess.CompletedProcess(a[0], 0, out, ""),
     )
     assert stress._max_link_mbps("eth0") == 1000
+
+
+def test_memory_backs_off_when_the_kernel_kills_workers(
+    tester: StressTester, shims: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In the burn-in on pi-dns1 the kernel killed top-up workers (memory fell
+    to 64%) and refilling straight back caused more kills: count them, aim
+    lower, and wait before adding again."""
+    gib = 1 << 30
+    monkeypatch.setattr(
+        stress,
+        "_meminfo",
+        lambda: {"MemTotal": 4 * gib, "MemAvailable": gib // 2},
+    )
+    # Top-up workers (--quiet) die after a second, as if OOM-killed.
+    (shims / "stress-ng").write_text(
+        '#!/bin/sh\ncase "$*" in *--quiet*) sleep 1; exit 137;; esac\nsleep 25\n'
+    )
+    tester.run_job(["memory"], 24, 0, None)
+    st = tester.status()
+    res = st["job"]["results"]["memory"]
+    assert "the kernel killed a stress worker" in st["log"]
+    assert "now aiming at 99.1%" in st["log"]
+    assert res["metrics"]["workers_killed"] >= 1
+    assert "killed" in res["achieved"] and res["metrics"]["stress_ng_rc"] == 0
+    adds = [ln for ln in st["log"].splitlines() if "$ stress-ng --vm 1 " in ln]
+    assert len(adds) <= 2  # 10 s quiet after each kill, not a refill storm

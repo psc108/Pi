@@ -62,6 +62,8 @@ TARGET = 0.99
 # reclaiming (zram swap, cache) under pressure, so aiming at exactly 99%
 # leaves the average just under it.
 MEM_SETPOINT = 0.993
+TOPUP_MAX = 256 << 20  # largest single top-up
+TOPUP_SETTLE_S = 10  # let a top-up claim its memory before judging again
 RAMP_S = 15  # load settles before the hold window is measured
 MIN_HOLD_S, MAX_HOLD_S = 60, 3600
 MAX_BURNIN_S = 4 * 3600
@@ -345,17 +347,28 @@ def cpu_result(samples: list[dict[str, Any]], max_mhz: int | None) -> dict[str, 
     }
 
 
-def memory_result(samples: list[dict[str, Any]], rc: int | None) -> dict[str, Any]:
+def memory_result(
+    samples: list[dict[str, Any]], rc: int | None, killed: int = 0
+) -> dict[str, Any]:
     used = _mean([s["mem_used_pct"] for s in samples])
     peak = max((s["mem_used_pct"] or 0 for s in samples), default=None)
-    errors = rc not in (0, None)
+    low = min((s["mem_used_pct"] for s in samples if s["mem_used_pct"]), default=None)
+    # A killed main worker exits -9; that is the kernel, not a memory error.
+    errors = rc not in (0, None, -9)
     ok = used is not None and used >= 100 * TARGET and not errors
     return {
         "status": "pass" if ok else "fail",
         "target": f">= {100 * TARGET:g}% of RAM in use, written and verified",
-        "achieved": f"{used}% in use (peak {peak}%)"
+        "achieved": f"{used}% in use (low {low}%, peak {peak}%)"
+        + (f"; the kernel killed {killed} worker(s), out of memory" if killed else "")
         + ("; stress-ng reported errors (see log)" if errors else ""),
-        "metrics": {"mean_used_pct": used, "peak_used_pct": peak, "stress_ng_rc": rc},
+        "metrics": {
+            "mean_used_pct": used,
+            "low_used_pct": low,
+            "peak_used_pct": peak,
+            "workers_killed": killed,
+            "stress_ng_rc": rc,
+        },
     }
 
 
@@ -698,7 +711,9 @@ class StressTester:
                 next_tick = time.monotonic() + 3
                 while time.monotonic() < end:
                     if every and time.monotonic() >= next_tick:
-                        next_tick += 3
+                        # From now, not the last tick: a slow tick must not
+                        # be followed by a burst of catch-up ones.
+                        next_tick = time.monotonic() + 3
                         every(end - time.monotonic())
                     if self._stopping.is_set():
                         raise _Stop("stopped from the dashboard")
@@ -729,33 +744,61 @@ class StressTester:
                 want = avail - int(total * (1 - MEM_SETPOINT))
                 return max(workers * (64 << 20), want)
 
-            def vm_cmd(workers: int, nbytes: int, t: int) -> list[str]:
+            def vm_cmd(
+                workers: int, nbytes: int, t: int, quiet: bool = False
+            ) -> list[str]:
                 return ["stress-ng", "--vm", str(workers), "--vm-bytes", str(nbytes),
                         "--vm-keep", "--vm-locked", "--verify", "--timeout", f"{t}s",
-                        "--metrics-brief"]  # fmt: skip
+                        *(["--quiet"] if quiet else ["--metrics-brief"])]  # fmt: skip
 
-            def memory_topper(t: int) -> tuple[Callable[[float], None], list]:
+            def memory_topper(
+                t: int, main: subprocess.Popen
+            ) -> tuple[Callable[[float], None], list, dict[str, int]]:
                 """Hold RAM at the target: the kernel answers the first fill by
                 swapping other processes out to zram and dropping cache, which
-                frees memory again, so keep adding to it for the whole hold."""
+                frees memory again, so keep adding to it for the whole hold.
+
+                Damped, because under burn-in load a new worker takes seconds
+                to claim its memory: after each top-up, wait for it to land
+                before judging again, and add at most TOPUP_MAX at a time. If
+                the kernel kills workers (out of memory), aim a little lower
+                each time instead of refilling into the same wall."""
                 extra: list[subprocess.Popen] = []
+                st = {"killed": 0, "aim_permille": round(MEM_SETPOINT * 1000)}
+                quiet_until = [time.monotonic() + 6]  # let the first fill land
+                gone: set[int] = set()
 
                 def top_up(left: float) -> None:
+                    now = time.monotonic()
+                    for q in [main, *extra]:
+                        # Exited well before the end: killed by the kernel.
+                        if q.pid not in gone and q.poll() is not None and left > 10:
+                            gone.add(q.pid)
+                            st["killed"] += 1
+                            st["aim_permille"] = max(
+                                round(TARGET * 1000) + 1, st["aim_permille"] - 2
+                            )
+                            say(
+                                f"memory: the kernel killed a stress worker (out of "
+                                f"memory); now aiming at {st['aim_permille'] / 10}%"
+                            )
+                            quiet_until[0] = now + 10
+                    if now < quiet_until[0] or left < 8 or len(extra) >= 40:
+                        return
                     mem = _meminfo()
                     total, avail = mem["MemTotal"], mem["MemAvailable"]
-                    short = avail - int(total * (1 - MEM_SETPOINT))
-                    # Let the first fill finish before judging it, and add
-                    # nothing in the last seconds, when workers start exiting.
-                    settling = t - left < 6
-                    if settling or short < 4 << 20 or left < 8 or len(extra) >= 40:
+                    short = avail - int(total * (1 - st["aim_permille"] / 1000))
+                    if short < 4 << 20:
                         return
+                    add = min(short, TOPUP_MAX)
                     say(
                         f"memory: {100 * (total - avail) / total:.2f}% in use, "
-                        f"adding {short >> 20} MiB"
+                        f"adding {add >> 20} MiB"
                     )
-                    extra.append(spawn(vm_cmd(1, short, int(left))))
+                    extra.append(spawn(vm_cmd(1, add, int(left), quiet=True)))
+                    quiet_until[0] = now + TOPUP_SETTLE_S
 
-                return top_up, extra
+                return top_up, extra, st
 
             def vm_rc(main: subprocess.Popen, extra: list) -> int | None:
                 """stress-ng's exit code; a top-up worker counts only for a
@@ -853,13 +896,13 @@ class StressTester:
                         )
                     elif area == "memory":
                         p = stress_vm(t, r["cores"])
-                        top_up, extra = memory_topper(t)
+                        top_up, extra, st = memory_topper(t, p)
                         wait(t, p, every=top_up)
                         wind_down()
                         rc = vm_rc(p, extra)
                         kill_all()
                         job["results"]["memory"] = memory_result(
-                            sampler.window("memory"), rc
+                            sampler.window("memory"), rc, st["killed"]
                         )
                     elif area == "storage":
                         size, quarter, fio_out = fio_size(), max(10, t // 4), {}
@@ -917,14 +960,14 @@ class StressTester:
                             net_err = reachable()
                             if not net_err:
                                 net_p = iperf(t, "both")
-                        top_up, extra = memory_topper(t)
+                        top_up, extra, st = memory_topper(t, burn[1])
                         wait(t, *burn, every=top_up)
                         wind_down()
                         rc = vm_rc(burn[1], extra)
                         win = sampler.window("burn-in")
                         res = {
                             "cpu": cpu_result(win, r["max_freq_mhz"]),
-                            "memory": memory_result(win, rc),
+                            "memory": memory_result(win, rc, st["killed"]),
                         }
                         if fio_p:
                             out, _ = fio_p.communicate(timeout=180)
