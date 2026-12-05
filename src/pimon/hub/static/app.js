@@ -1389,21 +1389,17 @@ async function renderUpdatesPage(node) {
   const jobBadge = st.running ? badge("warning", "Running")
     : job.status === "success" ? badge("good", "Succeeded")
       : job.status === "failed" ? badge("critical", "Failed") : badge("critical", "Interrupted");
-  const prevLog = jobEl.querySelector(".upd-log");
-  const stick = !prevLog || prevLog.scrollTop + prevLog.clientHeight >= prevLog.scrollHeight - 20;
-  const keepScroll = prevLog?.scrollTop;
-  jobEl.innerHTML = `<h3>${st.running ? "Current deploy" : "Last deploy"}</h3>` + kv([
+  renderJob(jobEl, `<h3>${st.running ? "Current deploy" : "Last deploy"}</h3>` + kv([
     ["Result", `${jobBadge} <span class="muted">${esc(job.step || "")}</span>`],
     ["Commit", `<span class="mono">${esc(shortSha(job.from))} → ${esc(shortSha(job.target))}</span>`],
     ["Started", esc(fmtTime(job.started))],
     job.finished && ["Finished", `${esc(fmtTime(job.finished))} <span class="muted">(${fmtDuration(job.finished - job.started)})</span>`],
     job.error && ["Error", esc(job.error)],
-  ]) + (st.log ? `<pre class="mono out upd-log">${esc(st.log)}</pre>` : "");
-  const logEl = jobEl.querySelector(".upd-log");
-  if (logEl) logEl.scrollTop = stick ? logEl.scrollHeight : keepScroll;
-  if (job.status === "success" && job.finished > PAGE_LOADED && (st.install || []).some((a) => a.includes("hub")) && !jobEl.querySelector(".reload")) {
-    jobEl.insertAdjacentHTML("beforeend", `<button type="button" class="btn primary reload">Reload dashboard</button>`);
-    jobEl.querySelector(".reload").addEventListener("click", () => location.reload());
+  ]), st.log, `pimon-deploy-${node}.log`);
+  const extra = jobEl.querySelector(".job-extra");
+  if (job.status === "success" && job.finished > PAGE_LOADED && (st.install || []).some((a) => a.includes("hub")) && !extra.querySelector(".reload")) {
+    extra.innerHTML = `<button type="button" class="btn primary reload">Reload dashboard</button>`;
+    extra.querySelector(".reload").addEventListener("click", () => location.reload());
   }
 }
 
@@ -1624,17 +1620,85 @@ async function renderOsPage(node) {
   const jobBadge = st.running ? badge("warning", "Running")
     : job.status === "success" ? badge("good", "Succeeded")
       : job.status === "failed" ? badge("critical", "Failed") : badge("critical", "Interrupted");
-  const prevLog = jobEl.querySelector(".os-log");
-  const stick = !prevLog || prevLog.scrollTop + prevLog.clientHeight >= prevLog.scrollHeight - 20;
-  const keepScroll = prevLog?.scrollTop;
-  jobEl.innerHTML = `<h3>${st.running ? "Current job" : "Last job"}: ${esc(job.action === "upgrade" ? "upgrade" : "check for updates")}</h3>` + kv([
+  renderJob(jobEl, `<h3>${st.running ? "Current job" : "Last job"}: ${esc(job.action === "upgrade" ? "upgrade" : "check for updates")}</h3>` + kv([
     ["Result", `${jobBadge} <span class="muted">${esc(job.step || "")}</span>`],
     ["Started", esc(fmtTime(job.started))],
     job.finished && ["Finished", `${esc(fmtTime(job.finished))} <span class="muted">(${fmtDuration(job.finished - job.started)})</span>`],
     job.error && ["Error", esc(job.error)],
-  ]) + (st.log ? `<pre class="mono out os-log">${esc(st.log)}</pre>` : "");
-  const logEl = jobEl.querySelector(".os-log");
-  if (logEl) logEl.scrollTop = stick ? logEl.scrollHeight : keepScroll;
+  ]), st.log, `pimon-os-${node}.log`);
+}
+
+// -------- job log (deploy / OS updates)
+
+// Built once, then only the parts that change are touched, so a selection in
+// the log survives the 2 s refresh.
+function renderJob(jobEl, headHtml, log, filename) {
+  if (!jobEl.querySelector(".job-head")) {
+    jobEl.innerHTML = `<div class="job-head"></div>
+      <div class="job-log" hidden>
+        <div class="job-log-bar"><span class="muted">Output</span><span class="spacer"></span>
+          <span class="muted copy-note" aria-live="polite"></span>
+          <button type="button" class="btn small copy-log">Copy log</button>
+          <button type="button" class="btn small save-log">Download</button></div>
+        <pre class="mono out log-text" tabindex="0"></pre>
+      </div><div class="job-extra"></div>`;
+    const pre = jobEl.querySelector(".log-text");
+    const note = jobEl.querySelector(".copy-note");
+    jobEl.querySelector(".copy-log").addEventListener("click", async () => {
+      const ok = await copyText(pre.textContent);
+      note.textContent = ok ? "Copied" : "Copy blocked: select the text and press Ctrl+C";
+      if (!ok) selectAll(pre);
+      setTimeout(() => { note.textContent = ""; }, 3000);
+    });
+    jobEl.querySelector(".save-log").addEventListener("click", () => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([pre.textContent], { type: "text/plain" }));
+      a.download = jobEl.dataset.filename || "pimon.log";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
+  }
+  jobEl.dataset.filename = filename;
+  const head = jobEl.querySelector(".job-head");
+  if (head.innerHTML !== headHtml) head.innerHTML = headHtml;
+  const wrap = jobEl.querySelector(".job-log");
+  const pre = jobEl.querySelector(".log-text");
+  wrap.hidden = !log;
+  if (log && pre.textContent !== log) {
+    const sel = window.getSelection();
+    // Don't yank the text out from under an active selection; catch up next tick.
+    if (sel && !sel.isCollapsed && pre.contains(sel.anchorNode)) return;
+    const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+    pre.textContent = log;
+    if (stick) pre.scrollTop = pre.scrollHeight;
+  }
+}
+
+function selectAll(el) {
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+// navigator.clipboard only exists on HTTPS or localhost; the hub is usually
+// plain HTTP on the LAN, so fall back to the older copy command.
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through */ }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { ok = false; }
+  ta.remove();
+  return ok;
 }
 
 route();
