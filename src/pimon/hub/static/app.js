@@ -814,6 +814,18 @@ function confirmClick(btn, run) {
   btn.classList.add("danger");
   btn._disarm = setTimeout(() => disarm(btn), 4000);
 }
+// For heavyweight actions: a bar that states what will happen and waits for an
+// explicit answer, instead of a button that re-arms itself after a timeout.
+function askConfirm(slot, { title, body, action, danger = false }, run) {
+  slot.innerHTML = `<div class="confirm-bar ${danger ? "danger" : ""}" role="alertdialog">
+    <div class="confirm-text"><b>${esc(title)}</b><div class="muted">${body}</div></div>
+    <div class="confirm-btns"><button type="button" class="btn ${danger ? "danger" : "primary"} go">${esc(action)}</button>
+    <button type="button" class="btn cancel">Cancel</button></div></div>`;
+  slot.querySelector(".go").addEventListener("click", () => { slot.innerHTML = ""; run(); });
+  slot.querySelector(".cancel").addEventListener("click", () => { slot.innerHTML = ""; });
+  slot.querySelector(".go").focus();
+}
+
 function disarm(btn) {
   btn.dataset.armed = "";
   if (btn.dataset.label) btn.textContent = btn.dataset.label;
@@ -1230,6 +1242,7 @@ function ensureUpdatesLayout(node) {
           <button type="button" class="btn primary upd-deploy" disabled>Deploy</button>
         </div>
       </div>
+      <div class="upd-confirm"></div>
       <div class="upd-info"></div>
       <div class="svc-result upd-result" role="status" aria-live="polite"></div>
       <div class="upd-pending"></div>
@@ -1242,9 +1255,16 @@ function ensureUpdatesLayout(node) {
   upd.deploying = false;
   const root = $("#upd-root");
   root.querySelector(".upd-check").addEventListener("click", () => checkUpdates(node));
-  root.querySelector(".upd-deploy").addEventListener("click", (ev) => {
-    const chk = upd.status && relevantCheck(upd.status);
-    if (canDeploy(upd.status, chk)) confirmClick(ev.currentTarget, () => startDeploy(node, chk.remote.sha));
+  root.querySelector(".upd-deploy").addEventListener("click", () => {
+    const st = upd.status;
+    const chk = st && relevantCheck(st);
+    if (!canDeploy(st, chk)) return;
+    const sha = chk.remote.sha;
+    askConfirm(root.querySelector(".upd-confirm"), {
+      title: `Deploy ${shortSha(sha)} to ${node}?`,
+      body: `Moves ${esc(st.repo)} forward ${plural(chk.behind, "commit")} and re-runs ${(st.install || []).map((a) => `<span class="mono">install.sh ${esc(a.join(" "))}</span>`).join(" and ")} as root. pimon-agent${(st.install || []).some((a) => a.includes("hub")) ? " and pimon-hub restart" : " restarts"}; this page reconnects by itself.`,
+      action: `Deploy ${shortSha(sha)}`,
+    }, () => startDeploy(node, sha));
   });
 }
 
@@ -1345,11 +1365,10 @@ async function renderUpdatesPage(node) {
   ]);
 
   const deployBtn = root.querySelector(".upd-deploy");
-  if (!deployBtn.dataset.armed) {
-    const ok = canDeploy(st, chk);
-    deployBtn.disabled = !ok;
-    deployBtn.textContent = ok ? `Deploy ${shortSha(chk.remote.sha)}` : "Deploy";
-  }
+  const ok = canDeploy(st, chk);
+  deployBtn.disabled = !ok;
+  deployBtn.textContent = ok ? `Deploy ${shortSha(chk.remote.sha)}…` : "Deploy";
+  if (!ok) root.querySelector(".upd-confirm").innerHTML = "";
   root.querySelector(".upd-check").disabled = st.running;
 
   let pending = "";
@@ -1391,7 +1410,7 @@ async function renderUpdatesPage(node) {
 // -------- OS updates (apt + reboot)
 
 const osu = { node: null, status: null, busy: false, rebootAt: null, lastJob: null };
-const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+function plural(n, word) { return `${n} ${word}${n === 1 ? "" : "s"}`; }
 const OS_ACTION_LABEL = { refresh: "Check", upgrade: "Upgrade" };
 
 function osState(st) {
@@ -1428,6 +1447,7 @@ function ensureOsLayout(node) {
           <button type="button" class="btn os-reboot" hidden>Reboot</button>
         </div>
       </div>
+      <div class="os-confirm"></div>
       <div class="os-info"></div>
       <div class="svc-result os-result" role="status" aria-live="polite"></div>
       <div class="os-plan"></div>
@@ -1437,8 +1457,29 @@ function ensureOsLayout(node) {
   Object.assign(osu, { node, status: null, busy: false, rebootAt: null, lastJob: null });
   const root = $("#os-root");
   root.querySelector(".os-refresh").addEventListener("click", () => osAction(node, "refresh"));
-  root.querySelector(".os-upgrade").addEventListener("click", (ev) => confirmClick(ev.currentTarget, () => osAction(node, "upgrade")));
-  root.querySelector(".os-reboot").addEventListener("click", (ev) => confirmClick(ev.currentTarget, () => osAction(node, "reboot")));
+  const slot = root.querySelector(".os-confirm");
+  root.querySelector(".os-upgrade").addEventListener("click", () => {
+    const st = osu.status;
+    const plan = st?.plan;
+    if (!plan?.count) return;
+    const notes = [
+      plan.remove.length && `<b>${plural(plan.remove.length, "package")} will be removed.</b>`,
+      plan.kernel_or_firmware?.length && "Includes kernel/firmware packages: plan to reboot afterwards.",
+    ].filter(Boolean).join(" ");
+    askConfirm(slot, {
+      title: `Upgrade ${plural(plan.count, "package")} on ${node}?`,
+      body: `Runs <span class="mono">apt-get ${esc(st.mode)}</span> as root. Services using upgraded packages (pimon included) may restart. ${notes}`,
+      action: `Upgrade ${plural(plan.count, "package")}`,
+    }, () => osAction(node, "upgrade"));
+  });
+  root.querySelector(".os-reboot").addEventListener("click", () => {
+    askConfirm(slot, {
+      title: `Reboot ${node} now?`,
+      body: "Everything on it goes offline for a minute or two: DNS, and this dashboard if the hub runs there. The page waits and reconnects.",
+      action: `Reboot ${node}`,
+      danger: true,
+    }, () => osAction(node, "reboot"));
+  });
 }
 
 function setOsResult(kind, msg, extra) {
@@ -1546,17 +1587,15 @@ async function renderOsPage(node) {
 
   const busy = osu.busy || st.running || st.rebooting || !!osu.rebootAt;
   const upBtn = root.querySelector(".os-upgrade");
-  if (!upBtn.dataset.armed) {
-    upBtn.disabled = busy || !plan?.count;
-    upBtn.textContent = plan?.count ? `Upgrade ${plural(plan.count, "package")}` : "Upgrade";
-  }
+  upBtn.disabled = busy || !plan?.count;
+  upBtn.textContent = plan?.count ? `Upgrade ${plural(plan.count, "package")}…` : "Upgrade";
   root.querySelector(".os-refresh").disabled = busy;
   const rbBtn = root.querySelector(".os-reboot");
   rbBtn.hidden = !st.allow_reboot;
-  if (!rbBtn.dataset.armed) {
-    rbBtn.disabled = busy;
-    rbBtn.classList.toggle("primary", !!st.reboot?.required);
-  }
+  rbBtn.disabled = busy;
+  rbBtn.textContent = "Reboot…";
+  rbBtn.classList.toggle("primary", !!st.reboot?.required);
+  if (busy) root.querySelector(".os-confirm").innerHTML = "";
 
   let html = "";
   if (plan) {

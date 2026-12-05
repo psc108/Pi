@@ -220,3 +220,12 @@ input[type="text"], input[type="number"], select {
 .badge-new, .badge-rm { font-size: 11px; padding: 0 6px; border-radius: 8px; margin-left: 4px; }
 .badge-new { background: color-mix(in srgb, var(--good, #1a7f37) 15%, transparent); }
 .badge-rm { background: color-mix(in srgb, var(--critical, #cf222e) 15%, transparent); }
+
+/* Confirmation bar for deploy / upgrade / reboot */
+.confirm-bar { display: flex; gap: 16px; align-items: center; padding: 12px 14px; margin: 4px 0 12px;
+  border: 1px solid var(--series-1); border-radius: 8px; background: color-mix(in srgb, var(--series-1) 8%, transparent); }
+.confirm-bar.danger { border-color: var(--critical); background: color-mix(in srgb, var(--critical) 8%, transparent); }
+.confirm-text { flex: 1; }
+.confirm-text .muted { margin-top: 4px; }
+.confirm-btns { display: flex; gap: 8px; flex-shrink: 0; }
+.confirm-bar .btn.danger.go { background: var(--critical); color: #fff; }
