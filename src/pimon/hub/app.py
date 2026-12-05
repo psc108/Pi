@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
 
 from pimon import __version__
-from pimon.hub.auth import BasicAuthMiddleware
+from pimon.hub.auth import AuthMiddleware
 from pimon.hub.cluster import Registry, create_cluster_router
 from pimon.hub.config import HubConfig
 from pimon.hub.control import create_router
@@ -104,12 +104,7 @@ def create_app(
     app.state.poller = poller
     app.state.store = store
     app.state.registry = registry
-    if cfg.auth:
-        app.add_middleware(
-            BasicAuthMiddleware,
-            username=cfg.auth.username,
-            password_hash=cfg.auth.password_hash,
-        )
+    app.add_middleware(AuthMiddleware, cfg=cfg)
 
     def _node(name: str) -> NodeState:
         state = poller.nodes.get(name)
@@ -120,6 +115,16 @@ def create_app(
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
         return {"status": "ok", "version": __version__}
+
+    @app.get("/api/me")
+    def me(request: Request) -> dict[str, Any]:
+        """Who the dashboard is signed in as, so it can hide what they can't do."""
+        return {
+            "user": request.scope.get("pimon.user"),
+            "role": request.scope.get("pimon.role"),
+            "via": request.scope.get("pimon.via"),
+            "login_configured": cfg.login_configured,
+        }
 
     @app.get("/api/nodes")
     def list_nodes() -> dict[str, Any]:

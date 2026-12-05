@@ -311,9 +311,10 @@ def create_cluster_router(
     def manage(request: Request) -> str | None:
         """Every cluster change needs dashboard login and the CSRF header."""
         require_csrf_header(request)
-        if cfg.auth is None:
+        if not cfg.login_configured:
             raise HTTPException(
-                403, "set 'auth' in hub.yaml to manage groups and add Pis"
+                403,
+                "set 'auth' or 'proxy_auth' in hub.yaml to manage groups and add Pis",
             )
         return request.scope.get("pimon.user")
 
@@ -321,11 +322,12 @@ def create_cluster_router(
         store.audit_write(user, node, "cluster", action, ok, msg)
 
     @router.get("/cluster")
-    def overview() -> dict[str, Any]:
+    def overview(request: Request) -> dict[str, Any]:
         members = registry.memberships()
         joined = {n.name for n in registry.joined()}
         return {
-            "manageable": cfg.auth is not None,
+            # Only admins change groups or add Pis (the hub enforces it).
+            "manageable": request.scope.get("pimon.role") == "admin",
             "groups": registry.groups(),
             "nodes": [
                 {
@@ -409,10 +411,11 @@ def create_cluster_router(
     async def join(body: JoinBody, request: Request) -> dict[str, Any]:
         """Called by install.sh on a new Pi. Open: the join code is the
         credential. Not usable unless the hub has dashboard login."""
-        client = request.client.host if request.client else "unknown"
+        # Behind the front door this is the real client, not the proxy.
+        client = request.scope.get("pimon.client") or "unknown"
         limiter.check(client)
         try:
-            if cfg.auth is None:
+            if not cfg.login_configured:
                 raise HTTPException(403, "this hub has no dashboard login: no joins")
             code_id, group = registry.check_code(body.code)
             if not NODE_RE.match(body.name):

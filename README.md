@@ -375,7 +375,11 @@ dashboard hides them.
 | `info_refresh_s` | `600` | How often static info is re-fetched |
 | `request_timeout_s` | `4` | Per-request timeout to agents |
 | `retention_days` | `7` | History retention (pruned hourly) |
-| `auth.username` / `auth.password_hash` | unset | Dashboard Basic auth; hash from `pimon-hub hash-password` |
+| `auth.username` / `auth.password_hash` | unset | Dashboard password login (admin); hash from `pimon-hub hash-password`. Local-only once `proxy_auth` is set |
+| `proxy_auth.secret_file` | n/a | Shared secret the front door sends as `X-Pimon-Proxy-Secret` (≥ 32 chars, 640 root:pimon) |
+| `proxy_auth.trusted_proxies` | `[127.0.0.1, ::1]` | Addresses/CIDRs the front door connects from |
+| `proxy_auth.user_header` / `groups_header` | `Remote-User` / `Remote-Groups` | Identity headers set by Authelia |
+| `proxy_auth.group_roles` | `admins`→admin, `operators`→operator, `viewers`→viewer | Authelia group → pimon role; anyone else signed in is a viewer |
 | `tls_certfile` / `tls_keyfile` | unset | Serve the dashboard over HTTPS |
 | `nodes[].name` | n/a | Unique node name (`[A-Za-z0-9_.-]`) |
 | `nodes[].url` | n/a | Agent base URL |
@@ -415,6 +419,25 @@ dashboard hides them.
 | `stress.work_dir` | `/var/tmp` | Scratch file for the storage test (must be on the disk under test) |
 
 ## Security notes
+
+- **Sign-in and roles.** Behind a front door (NGINX + Authelia), set
+  `proxy_auth`. The hub then takes the user and groups from Authelia's
+  headers, but only on requests that come from a trusted proxy address *and*
+  carry the shared secret. A LAN client can send a `Remote-User` header, but
+  it can't know the secret. Roles:
+
+  | Role | Can |
+  |---|---|
+  | viewer | see everything; change nothing |
+  | operator | also run service actions: start/stop/reload, config files, unbound records |
+  | admin | also deploy pimon, upgrade the OS, reboot, run stress tests, manage groups and add Pis |
+
+  The hub enforces the role on every request; the dashboard only hides what a
+  role can't use. The audit log records the signed-in user. With
+  `proxy_auth` set, the `auth` password login is accepted only from the hub
+  host itself (`ssh -L 8080:127.0.0.1:8080 <hub>`). It signs in as admin and
+  is the way in when Authelia is down. `/api/join` needs a bypass rule in
+  Authelia: a new Pi can't sign in, so the join code is its credential.
 
 - Agents require a bearer token on every metrics call, and tokens live in
   root-owned 640 files. Firewall TCP 9101 on each Pi to the hub's address only

@@ -13,6 +13,16 @@ log_level: info
 #   username: admin
 #   password_hash: "scrypt$16384$8$..."
 
+# Sign-in through a front door (NGINX + Authelia) on this host. The hub trusts
+# Remote-User / Remote-Groups only from trusted_proxies AND with the shared
+# secret NGINX adds as X-Pimon-Proxy-Secret. With this set, the 'auth'
+# password login above works only from this host (ssh -L 8080:127.0.0.1:8080),
+# the way in when the front door is down. Bind the hub to 127.0.0.1 then.
+# proxy_auth:
+#   secret_file: /etc/pimon/proxy.secret     # 640 root:pimon, >= 32 chars
+#   trusted_proxies: [127.0.0.1, "::1"]
+#   group_roles: {admins: admin, operators: operator, viewers: viewer}
+
 # tls_certfile: /etc/pimon/tls/hub.crt
 # tls_keyfile:  /etc/pimon/tls/hub.key
 

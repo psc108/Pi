@@ -43,6 +43,49 @@ class AuthConfig(BaseModel):
     password_hash: str
 
 
+ROLES = ("viewer", "operator", "admin")
+
+
+class ProxyAuthConfig(BaseModel):
+    """Sign-in by a front door (NGINX + Authelia). The hub believes the user
+    and group headers only on requests from a trusted proxy address that also
+    carry the shared secret: anyone can send a Remote-User header, but only
+    the front door knows the secret."""
+
+    secret_file: Path
+    trusted_proxies: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
+    user_header: str = "Remote-User"
+    groups_header: str = "Remote-Groups"
+    name_header: str = "Remote-Name"
+    # Authelia group -> pimon role. A signed-in user in none of them is a viewer.
+    group_roles: dict[str, str] = Field(
+        default_factory=lambda: {
+            "admins": "admin",
+            "operators": "operator",
+            "viewers": "viewer",
+        }
+    )
+
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _addrs(cls, v: list[str]) -> list[str]:
+        import ipaddress
+
+        for addr in v:
+            ipaddress.ip_network(addr, strict=False)
+        if not v:
+            raise ValueError("trusted_proxies must list the front door's address")
+        return v
+
+    @field_validator("group_roles")
+    @classmethod
+    def _roles(cls, v: dict[str, str]) -> dict[str, str]:
+        bad = sorted({r for r in v.values() if r not in ROLES})
+        if bad:
+            raise ValueError(f"unknown role(s) {bad}; use {', '.join(ROLES)}")
+        return {k.strip().lower(): r for k, r in v.items()}
+
+
 class HubConfig(BaseModel):
     listen_host: str = "0.0.0.0"
     listen_port: int = Field(default=8080, ge=1, le=65535)
@@ -51,7 +94,11 @@ class HubConfig(BaseModel):
     info_refresh_s: float = Field(default=600.0, ge=30.0)
     request_timeout_s: float = Field(default=4.0, gt=0)
     retention_days: float = Field(default=7.0, gt=0)
+    # Password login. With proxy_auth set too, it is accepted only from the
+    # hub host itself (e.g. through an SSH tunnel): the way in when the front
+    # door is down.
     auth: AuthConfig | None = None
+    proxy_auth: ProxyAuthConfig | None = None
     tls_certfile: Path | None = None
     tls_keyfile: Path | None = None
     log_level: str = "info"
@@ -67,9 +114,13 @@ class HubConfig(BaseModel):
             raise ValueError("tls_certfile and tls_keyfile must be set together")
         return self
 
+    @property
+    def login_configured(self) -> bool:
+        return self.auth is not None or self.proxy_auth is not None
+
     def control_enabled(self, node: NodeConfig) -> bool:
         """Service control needs both an admin token and dashboard login."""
-        return node.admin_token_file is not None and self.auth is not None
+        return node.admin_token_file is not None and self.login_configured
 
     @classmethod
     def load(cls, path: Path) -> HubConfig:

@@ -273,3 +273,14 @@ input[type="text"], input[type="number"], select {
 .cl-code-actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .cl-codes { margin-top: 14px; }
 .fleet-group { display: flex; align-items: center; gap: 6px; margin: 20px 0 10px; }
+
+/* Roles: hide what the signed-in role can't do (the hub refuses it anyway). */
+.whoami { font-size: 12px; padding: 2px 9px; border: 1px solid var(--border); border-radius: 10px; }
+.whoami:empty { display: none; }
+body.role-viewer #svc-root .svc-actions, body.role-viewer #svc-root .save,
+body.role-viewer #svc-root [data-act], body.role-viewer #svc-root .zone-input,
+body.role-operator #upd-root .svc-actions, body.role-viewer #upd-root .svc-actions,
+body.role-operator #os-root .svc-actions, body.role-viewer #os-root .svc-actions,
+body.role-operator #os-root .stale-actions, body.role-viewer #os-root .stale-actions,
+body.role-operator #stz-root .svc-actions, body.role-viewer #stz-root .svc-actions,
+body.role-operator #stz-root .stz-form, body.role-viewer #stz-root .stz-form { display: none; }

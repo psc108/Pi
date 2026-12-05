@@ -61,6 +61,20 @@ function usageStatus(p) {
   return p < 75 ? "good" : p < 90 ? "warning" : p < 97 ? "serious" : "critical";
 }
 
+// Who the dashboard is signed in as. The hub enforces roles on every request;
+// this only hides what the role can't do anyway.
+let me = { user: null, role: null, via: null };
+const isAdmin = () => me.role === "admin";
+
+async function loadMe() {
+  try { me = await api("/api/me"); } catch { /* older hub: no roles */ }
+  document.body.classList.remove("role-viewer", "role-operator", "role-admin", "role-none");
+  document.body.classList.add(`role-${me.role || "none"}`);
+  const via = me.via === "local" ? " (local login)" : "";
+  $("#whoami").textContent = me.user ? `${me.user} · ${me.role}${via}` : "";
+  $("#whoami").title = me.via === "proxy" ? "Signed in through the front door" : "";
+}
+
 async function api(path) {
   const resp = await fetch(path, { headers: { Accept: "application/json" } });
   if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText} for ${path}`);
@@ -1170,9 +1184,10 @@ async function renderServiceCards(node) {
     ]);
     if (current?.kind !== "node" || current.name !== node) return;
     const cards = list.services.map((s) => serviceCard(node, s));
-    if (os?.configured) cards.push(osCard(node, os));
-    if (stressSt?.configured) cards.push(stressCard(node, stressSt));
-    if (deploy?.configured) cards.push(updatesCard(node, deploy));
+    // Deploys, OS upgrades and stress tests are for admins only.
+    if (isAdmin() && os?.configured) cards.push(osCard(node, os));
+    if (isAdmin() && stressSt?.configured) cards.push(stressCard(node, stressSt));
+    if (isAdmin() && deploy?.configured) cards.push(updatesCard(node, deploy));
     root.innerHTML = cards.length ? `<h3>Management</h3><div class="svc-cards">${cards.join("")}</div>` : "";
   } catch (err) {
     if (current?.kind === "node" && current.name === node) {
@@ -2160,7 +2175,9 @@ function renderClusterLists(d) {
   const chip = (n) => `<a class="cl-chip ${n.online ? "" : "off"}" href="#/node/${enc(n.name)}">${esc(n.name)}</a>`;
   const ro = !d.manageable;
   root.querySelector(".cl-note").innerHTML = ro
-    ? `<div class="warn-box">${badge("warning", "Read-only")} Set <span class="mono">auth</span> in hub.yaml to manage groups and add Pis.</div>` : "";
+    ? `<div class="warn-box">${badge("warning", "Read-only")} ${me.role
+      ? `Managing groups and adding Pis needs the admin role; you are signed in as ${esc(me.role)}.`
+      : `Set <span class="mono">auth</span> or <span class="mono">proxy_auth</span> in hub.yaml to manage groups and add Pis.`}</div>` : "";
   root.querySelectorAll(".cl-add-group, .cl-code-form").forEach((f) => f.classList.toggle("dim", ro));
   root.querySelectorAll(".cl-add-group *, .cl-code-form *").forEach((i) => { i.disabled = ro; });
 
@@ -2288,4 +2305,4 @@ async function copyText(text) {
   return ok;
 }
 
-route();
+loadMe().finally(route);

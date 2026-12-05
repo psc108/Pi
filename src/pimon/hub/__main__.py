@@ -55,7 +55,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"OK: {len(cfg.nodes)} node(s) configured")
         return 0
 
-    if cfg.auth is None:
+    if cfg.proxy_auth is not None:
+        log.info(
+            "sign-in through the front door; password login %s",
+            "only from this host" if cfg.auth else "off",
+        )
+    if not cfg.login_configured:
         log.warning("dashboard authentication is DISABLED (no 'auth' in config)")
         gated = [n.name for n in cfg.nodes if n.admin_token_file is not None]
         if gated:
