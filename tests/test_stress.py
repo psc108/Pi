@@ -254,3 +254,34 @@ def test_run_job_stops_on_over_temperature(
     assert job["status"] == "stopped"
     assert "temperature reached 85.5 C" in job["error"]
     assert job["summary"]["peak_temp_c"] == 85.5
+
+
+def test_memory_passes_the_total_to_stress_ng(
+    tester: StressTester, shims: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stress-ng divides --vm-bytes between the workers, so the whole 99% target
+    must go in one figure (a per-worker figure left the Pi at ~60%)."""
+    gib = 1 << 30
+    monkeypatch.setattr(
+        stress, "_meminfo", lambda: {"MemTotal": 4 * gib, "MemAvailable": 3 * gib}
+    )
+    tester.run_job(["memory"], 2, 0, None)
+    log = tester.status()["log"]
+    want = 3 * gib - int(4 * gib * 0.01) + int(4 * gib * 0.003)
+    assert f"--vm-bytes {want} " in log
+    assert f"{want >> 20} MiB in total" in log
+
+
+def test_unreachable_peer_is_logged_and_skipped(
+    tester: StressTester, shims: Path
+) -> None:
+    (shims / "iperf3").write_text(
+        '#!/bin/sh\necho \'{"error": "unable to connect to server"}\'\nexit 1\n'
+    )
+    tester.run_job(["network"], 2, 2, "stourport")
+    st = tester.status()
+    res = st["job"]["results"]
+    assert res["network"]["status"] == "skipped"
+    assert res["burn-in"]["metrics"]["network"] == {}
+    assert "network skipped: cannot reach iperf3 on stourport:5201" in st["log"]
+    assert "unable to connect" in st["log"]

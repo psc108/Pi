@@ -408,7 +408,7 @@ def burnin_result(res: dict[str, dict[str, Any]]) -> dict[str, Any]:
     the CPU passes if the clock holds at its maximum; the others as usual."""
     clock = res["cpu"]["metrics"]["freq_pct"]
     others_ok = all(
-        v["status"] in ("pass", "info") for k, v in res.items() if k != "cpu"
+        v["status"] in ("pass", "info", "skipped") for k, v in res.items() if k != "cpu"
     )
     ok = others_ok and (clock is None or clock >= 100 * TARGET)
     return {
@@ -676,13 +676,13 @@ class StressTester:
                             os.killpg(p.pid, signal.SIGKILL)
                 procs.clear()
 
-            def vm_bytes_per_worker(workers: int) -> int:
+            def vm_bytes_total(workers: int) -> int:
                 mem = _meminfo()
                 total, avail = mem["MemTotal"], mem["MemAvailable"]
                 # Leave 1% of RAM (less a margin for page tables and stress-ng
                 # itself) so the total in use lands just above 99%.
                 want = avail - int(total * (1 - TARGET)) + int(total * 0.003)
-                return max(64 << 20, want // workers)
+                return max(workers * (64 << 20), want)
 
             def stress_cpu(t: int) -> subprocess.Popen:
                 return spawn(
@@ -691,10 +691,14 @@ class StressTester:
                 )  # fmt: skip
 
             def stress_vm(t: int, workers: int) -> subprocess.Popen:
-                per = vm_bytes_per_worker(workers)
-                say(f"memory: {workers} worker(s) x {per >> 20} MiB")
+                # stress-ng splits --vm-bytes between the workers: pass the total.
+                want = vm_bytes_total(workers)
+                say(
+                    f"memory: {want >> 20} MiB in total over {workers} worker(s) "
+                    f"to reach {100 * TARGET:g}% of RAM in use"
+                )
                 return spawn(
-                    ["stress-ng", "--vm", str(workers), "--vm-bytes", str(per),
+                    ["stress-ng", "--vm", str(workers), "--vm-bytes", str(want),
                      "--vm-keep", "--vm-locked", "--verify", "--timeout", f"{t}s",
                      "--metrics-brief"]
                 )  # fmt: skip
@@ -723,19 +727,23 @@ class StressTester:
                 try:
                     p = subprocess.run(
                         ["iperf3", "-c", str(peer), "-p", str(self.cfg.port),
-                         "-t", "1", "-J"],
+                         "-t", "1", "--connect-timeout", "5000", "-J"],
                         capture_output=True, text=True, timeout=30, check=False,
                     )  # fmt: skip
                 except subprocess.TimeoutExpired:
-                    return f"no answer from iperf3 on {peer}:{self.cfg.port}"
-                _, err = parse_iperf(p.stdout)
-                if err or p.returncode:
-                    return (
-                        f"cannot reach iperf3 on {peer}:{self.cfg.port} "
-                        f"({err or 'exit ' + str(p.returncode)}); run `iperf3 -s` "
-                        "there and allow TCP 5201 in its firewall"
-                    )
-                return None
+                    err = "no answer"
+                else:
+                    _, err = parse_iperf(p.stdout)
+                    if not err and p.returncode:
+                        err = f"exit {p.returncode}"
+                if not err:
+                    return None
+                msg = (
+                    f"cannot reach iperf3 on {peer}:{self.cfg.port} ({err}); run "
+                    f"`iperf3 -s` there and allow TCP {self.cfg.port} in its firewall"
+                )
+                say(f"network skipped: {msg}")
+                return msg
 
             try:
                 sampler.start()
@@ -825,9 +833,11 @@ class StressTester:
                         fio_p = None
                         if "storage" in areas:
                             fio_p = fio("burn-rw", "randrw", "64k", t, fio_size())
-                        net_p = None
-                        if "network" in areas and not reachable():
-                            net_p = iperf(t, "both")
+                        net_p, net_err = None, None
+                        if "network" in areas:
+                            net_err = reachable()
+                            if not net_err:
+                                net_p = iperf(t, "both")
                         wait(t + 10, *burn)
                         rc = (
                             burn[1].wait(timeout=60)
@@ -842,6 +852,8 @@ class StressTester:
                         if fio_p:
                             out, _ = fio_p.communicate(timeout=180)
                             res["storage"] = storage_result(win, parse_fio(out or ""))
+                        if net_err:
+                            res["network"] = network_result({}, r["net"], net_err)
                         if net_p:
                             out, _ = net_p.communicate(timeout=180)
                             mbps, err = parse_iperf(out or "")
