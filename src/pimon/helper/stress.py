@@ -65,6 +65,8 @@ MEM_SETPOINT = 0.993
 TOPUP_MAX = 256 << 20  # largest single top-up
 TOPUP_SETTLE_S = 10  # let a top-up claim its memory before judging again
 RAMP_S = 15  # load settles before the hold window is measured
+BURNIN_RAMP_S = 30  # filling RAM alongside every other load takes longer
+NICE = ["nice", "-n", "19"]  # burn-in: CPU and memory loads yield to the rest
 MIN_HOLD_S, MAX_HOLD_S = 60, 3600
 MAX_BURNIN_S = 4 * 3600
 LOG_TAIL_BYTES = 24_000
@@ -457,6 +459,20 @@ def parse_iperf(text: str) -> tuple[float | None, str | None]:
     return (round(bps / 1e6, 1) if bps else None), None
 
 
+def parse_iperf_bidir(text: str) -> tuple[dict[str, float | None], str | None]:
+    """An --bidir run: upload is what the server received, download what this
+    end received (iperf3 reports the reverse half as *_bidir_reverse)."""
+    try:
+        end = json.loads(text).get("end", {})
+    except (ValueError, AttributeError):
+        return {}, "iperf3 gave no result"
+    up, err = parse_iperf(text)
+    if err:
+        return {}, err
+    rev = (end.get("sum_received_bidir_reverse") or {}).get("bits_per_second")
+    return {"upload": up, "download": round(rev / 1e6, 1) if rev else None}, None
+
+
 def burnin_result(res: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """During a burn-in the cores are shared with the memory, storage and
     network loads, so they can't each be 99% busy with CPU work as well:
@@ -578,7 +594,9 @@ class StressTester:
         ):
             if self._active(unit):
                 raise HelperError("conflict", f"{what} is running")
-        total = len(areas) * (hold_s + RAMP_S) + (burnin_s + RAMP_S if burnin_s else 0)
+        total = len(areas) * (hold_s + RAMP_S) + (
+            burnin_s + BURNIN_RAMP_S if burnin_s else 0
+        )
         job = {
             "areas": areas,
             "hold_s": hold_s,
@@ -755,10 +773,16 @@ class StressTester:
                 want = avail - int(total * (1 - MEM_SETPOINT))
                 return max(workers * (64 << 20), want)
 
+            # In the burn-in the CPU and memory loads run at nice 19: the
+            # cores stay 100% busy, but iperf3 and fio get a core the moment
+            # they need one (at nice 0 the network managed 434 of 941 Mbit/s).
+            niced: list[str] = []
+
             def vm_cmd(
                 workers: int, nbytes: int, t: int, quiet: bool = False
             ) -> list[str]:
-                return ["stress-ng", "--vm", str(workers), "--vm-bytes", str(nbytes),
+                return [*niced, "stress-ng", "--vm", str(workers),
+                        "--vm-bytes", str(nbytes),
                         "--vm-keep", "--vm-locked", "--verify", "--timeout", f"{t}s",
                         # A killed top-up stays dead (--oomable) instead of
                         # being restarted into the same shortage.
@@ -851,7 +875,7 @@ class StressTester:
 
             def stress_cpu(t: int) -> subprocess.Popen:
                 return spawn(
-                    ["stress-ng", "--cpu", "0", "--cpu-method", "all",
+                    [*niced, "stress-ng", "--cpu", "0", "--cpu-method", "all",
                      "--timeout", f"{t}s", "--metrics-brief"]
                 )  # fmt: skip
 
@@ -993,7 +1017,11 @@ class StressTester:
                             speeds, r["net"], error
                         )
                     else:  # burn-in: everything at once
-                        burn = [stress_cpu(t), stress_vm(t, 2)]
+                        t += BURNIN_RAMP_S - RAMP_S
+                        niced[:] = NICE
+                        # Four workers, not two: when the kernel does kill
+                        # one, a quarter of the fill goes, not half.
+                        burn = [stress_cpu(t), stress_vm(t, 4)]
                         fio_p = None
                         if "storage" in areas:
                             fio_p = fio("burn-rw", "randrw", "64k", t, fio_size())
@@ -1006,7 +1034,8 @@ class StressTester:
                         wait(t, *burn, every=top_up)
                         wind_down()
                         rc = vm_rc(burn[1], extra)
-                        win = sampler.window("burn-in")
+                        niced.clear()
+                        win = sampler.window("burn-in", skip_s=BURNIN_RAMP_S)
                         res = {
                             "cpu": cpu_result(win, r["max_freq_mhz"]),
                             "memory": memory_result(win, rc, st["killed"]),
@@ -1018,10 +1047,8 @@ class StressTester:
                             res["network"] = network_result({}, r["net"], net_err)
                         if net_p:
                             out, _ = net_p.communicate(timeout=180)
-                            mbps, err = parse_iperf(out or "")
-                            res["network"] = network_result(
-                                {"both ways": mbps}, r["net"], err
-                            )
+                            both, err = parse_iperf_bidir(out or "")
+                            res["network"] = network_result(both, r["net"], err)
                         kill_all()
                         job["results"]["burn-in"] = burnin_result(res)
                     save()

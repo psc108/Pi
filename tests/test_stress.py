@@ -165,7 +165,7 @@ def test_start_validation_and_launch(tester: StressTester) -> None:
         }
     )
     assert job["areas"] == ["cpu", "network"]  # canonical order
-    assert job["expected_s"] == 2 * 315 + 1815
+    assert job["expected_s"] == 2 * 315 + 1830  # burn-in warms up for 30 s, not 15
     cmd = fake.ran[-1]
     assert "--property=OOMScoreAdjust=1000" in cmd
     assert cmd[-2:] == ["--peer", "stourport"] and "cpu,network" in cmd
@@ -438,3 +438,34 @@ def test_restarted_workers_are_seen_through_the_oom_counter(
     start = datetime.strptime(log.splitlines()[0][1:9], "%H:%M:%S")
     secs = [(datetime.strptime(x, "%H:%M:%S") - start).seconds for x in times]
     assert not [x for x in secs if 10 <= x < 23], (secs, log)
+
+
+def test_burn_in_yields_cpu_to_the_network_and_rates_both_directions(
+    tester: StressTester, shims: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pi-dns1's burn-in: with four CPU hogs at nice 0 iperf3 managed 434 of
+    941 Mbit/s, and only the upload half of --bidir was read."""
+    net = {"iface": "eth0", "wireless": False, "mtu": 1500, "link_mbps": 1000,
+           "achievable_mbps": 941.5}  # fmt: skip
+    real_rated = stress.rated
+    monkeypatch.setattr(stress, "rated", lambda: {**real_rated(), "net": net})
+    monkeypatch.setattr(stress, "BURNIN_RAMP_S", 1)
+    bidir = {
+        "end": {
+            "sum_received": {"bits_per_second": 939e6},
+            "sum_received_bidir_reverse": {"bits_per_second": 600e6},
+        }
+    }
+    (shims / "iperf3").write_text(f"#!/bin/sh\necho '{json.dumps(bidir)}'\n")
+    tester.run_job(["network"], 2, 2, "stourport")
+    st = tester.status()
+    log = st["log"].splitlines()
+    burn = log[next(i for i, ln in enumerate(log) if ln.endswith("== burn-in")) :]
+    assert any("$ nice -n 19 stress-ng --cpu 0" in ln for ln in burn), burn
+    assert any("$ nice -n 19 stress-ng --vm 4 " in ln for ln in burn), burn
+    # Outside the burn-in nothing is niced.
+    assert not any("$ nice" in ln for ln in log[: len(log) - len(burn)])
+    burn_res = st["job"]["results"]["burn-in"]
+    netres = burn_res["metrics"]["network"]
+    assert (netres["upload"], netres["download"]) == (939.0, 600.0)
+    assert netres["worst_pct"] == 63.73 and burn_res["status"] == "fail"
