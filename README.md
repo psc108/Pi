@@ -328,6 +328,22 @@ which needs no passphrase.
    `pi.home.arpa` (type `static`) and A records for `pimon.pi.home.arpa` and
    `auth.pi.home.arpa` pointing at the front-door Pi. When the hub moves,
    only these records change.
+
+   **Pi-hole in front of unbound?** Pi-hole answers every `*.home.arpa`
+   name itself (`local=/home.arpa/` in its dnsmasq config) and returns
+   "not found" without asking unbound. Send the cluster's zone on to
+   unbound (`5335` is unbound's `port:`), then restart Pi-hole:
+
+   ```bash
+   sudo pihole-FTL --config misc.dnsmasq_lines '["server=/pi.home.arpa/127.0.0.1#5335"]'
+   sudo systemctl restart pihole-FTL
+   ```
+
+   That setting is a list and the command replaces it: if
+   `sudo pihole-FTL --config misc.dnsmasq_lines` already shows lines,
+   keep them in the new list. Pi-hole's own web pages use ports 80 and
+   443 too: move them first with
+   `sudo pihole-FTL --config webserver.port '8081o,8443os,[::]:8081o,[::]:8443os'`.
 2. **Trust the root CA** on each device you browse from. Download
    `http://pimon.pi.home.arpa/ca.crt`, check its SHA-256 fingerprint against
    the one the script printed, then import it as a trusted root (Windows:
