@@ -1518,11 +1518,12 @@ async function osAction(node, action, units) {
       osu.rebootAt = Date.now() / 1000;
       setOsResult("pending", `${node} reboots in about 5 seconds. Its services, and this dashboard if the hub runs there, are offline for a minute or two; this page waits and reconnects.`);
     } else {
-      setOsResult("pending", {
-        upgrade: "Upgrading. This can take several minutes; services (pimon included) may restart along the way.",
-        restart: `Restarting ${units.map(unitName).join(", ")}…`,
-        refresh: "Refreshing the package lists…",
-      }[action]);
+      const running = {
+        upgrade: () => "Upgrading. This can take several minutes; services (pimon included) may restart along the way.",
+        restart: () => `Restarting ${(units || []).map(unitName).join(", ")}…`,
+        refresh: () => "Refreshing the package lists…",
+      }[action];
+      setOsResult("pending", running ? running() : "Working…");
     }
   } catch (err) {
     setOsResult("critical", err.message, err.detail);
