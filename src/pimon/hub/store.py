@@ -93,6 +93,19 @@ class Store:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(_SCHEMA)
 
+    def execute(self, sql: str, args: tuple[Any, ...] = ()) -> int | None:
+        """Run one statement in its own transaction; returns lastrowid."""
+        with self._lock, self._conn:
+            return self._conn.execute(sql, args).lastrowid
+
+    def query(self, sql: str, args: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+        with self._lock:
+            return self._conn.execute(sql, args).fetchall()
+
+    def executescript(self, script: str) -> None:
+        with self._lock:
+            self._conn.executescript(script)
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

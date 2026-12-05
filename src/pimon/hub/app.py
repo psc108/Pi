@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -13,11 +14,13 @@ from starlette.responses import Response
 
 from pimon import __version__
 from pimon.hub.auth import BasicAuthMiddleware
+from pimon.hub.cluster import Registry, create_cluster_router
 from pimon.hub.config import HubConfig
 from pimon.hub.control import create_router
 from pimon.hub.poller import NodeState, Poller
 from pimon.hub.store import Store
 
+log = logging.getLogger("pimon.hub")
 STATIC_DIR = Path(__file__).parent / "static"
 
 
@@ -37,7 +40,9 @@ class RevalidatingStaticFiles(StaticFiles):
 MAX_HISTORY_MINUTES = 60 * 24 * 31
 
 
-def _summary(state: NodeState, control: bool = False) -> dict[str, Any]:
+def _summary(
+    state: NodeState, control: bool = False, group: str | None = None
+) -> dict[str, Any]:
     m = state.metrics or {}
     info = state.info or {}
     power = m.get("power") or {}
@@ -64,6 +69,7 @@ def _summary(state: NodeState, control: bool = False) -> dict[str, Any]:
         "failed_units": len(system.get("failed_units") or []),
         "reboot_required": system.get("reboot_required"),
         "control": control,
+        "group": group,
     }
 
 
@@ -71,7 +77,15 @@ def create_app(
     cfg: HubConfig, transport: httpx.AsyncBaseTransport | None = None
 ) -> FastAPI:
     store = Store(cfg.database)
-    poller = Poller(cfg, store, transport=transport)
+    registry = Registry(store, cfg.database.parent / "nodes")
+    static = {n.name for n in cfg.nodes}
+    joined = []
+    for node in registry.joined():
+        if node.name in static:
+            log.warning("joined node %s is also in hub.yaml; using hub.yaml", node.name)
+        else:
+            joined.append(node)
+    poller = Poller(cfg, store, transport=transport, extra_nodes=joined)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -89,6 +103,7 @@ def create_app(
     )
     app.state.poller = poller
     app.state.store = store
+    app.state.registry = registry
     if cfg.auth:
         app.add_middleware(
             BasicAuthMiddleware,
@@ -108,12 +123,14 @@ def create_app(
 
     @app.get("/api/nodes")
     def list_nodes() -> dict[str, Any]:
+        members = registry.memberships()
         return {
             "poll_interval_s": cfg.poll_interval_s,
             "server_time": time.time(),
+            "groups": registry.groups(),
             "nodes": [
-                _summary(s, cfg.control_enabled(s.config))
-                for s in poller.nodes.values()
+                _summary(s, cfg.control_enabled(s.config), members.get(name))
+                for name, s in list(poller.nodes.items())
             ],
         }
 
@@ -121,7 +138,9 @@ def create_app(
     def node_detail(name: str) -> dict[str, Any]:
         state = _node(name)
         return {
-            "summary": _summary(state, cfg.control_enabled(state.config)),
+            "summary": _summary(
+                state, cfg.control_enabled(state.config), registry.group_of(name)
+            ),
             "info": state.info,
             "metrics": state.metrics,
         }
@@ -144,5 +163,6 @@ def create_app(
         }
 
     app.include_router(create_router(cfg, poller, store))
+    app.include_router(create_cluster_router(cfg, poller, store, registry))
     app.mount("/", RevalidatingStaticFiles(directory=STATIC_DIR, html=True), name="ui")
     return app

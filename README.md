@@ -249,6 +249,39 @@ OS updates are on by default once `--enable-control` is set up. To turn them
 off, or to stop the dashboard rebooting a node, set this in `helper.yaml`:
 `os_updates: {enabled: false}` or `os_updates: {allow_reboot: false}`.
 
+### Groups and adding Pis
+
+**Cluster** (top right) is where Pis are grouped and new ones are added.
+
+- **Groups** are ordered. Cluster-wide updates will go one group at a time, in
+  that order. Put Pis that do the same job, e.g. two DNS servers, in different
+  groups, so one keeps running while the other updates. Groups need dashboard
+  `auth` in hub.yaml.
+- **Adding Pis**: choose a group, how many Pis the code may add, and how long
+  it is valid, then **Create join code**. On each new Pi (Raspberry Pi OS,
+  network up, this repository cloned) run the command it shows:
+
+  ```bash
+  sudo ./deploy/install.sh --join http://192.168.1.182:8080 --code pmj-…
+  ```
+
+  This installs the agent with service control. If ufw is active, it opens
+  port 9101 to the hub's address only. It then sends the code and the
+  agent's two tokens to the hub. The hub accepts the Pi only after it can
+  reach the agent back, at the address the request came from, with those
+  tokens. The Pi appears in its group straight away, without a hub restart.
+  Use `--name` to pick a node name other than the hostname.
+- **Join codes** are shown once. The hub stores only a hash, with an expiry
+  and a use count. Revoke unused ones on the Cluster page. Wrong codes are
+  rate-limited: 10 failures per address per 10 minutes. `/api/join` is the
+  one hub endpoint without dashboard login; the code is the credential. On
+  plain HTTP the tokens cross the LAN unencrypted, as the hub's polling
+  already does; use TLS on hub and agents if the LAN isn't trusted.
+- Joined Pis are kept in the hub database, with their tokens in
+  `/var/lib/pimon/nodes/` (0600). Pis in hub.yaml keep working as before and
+  can be grouped too. **Remove** on the Cluster page forgets a joined Pi; it
+  leaves pimon installed on the Pi itself.
+
 ### Stress test from the dashboard
 
 The **Stress test** card pushes the node to within 1% of its rated maximum in
@@ -312,6 +345,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/os`, `POST …/os/actions/{refresh,upgrade,restart,reboot}` | Basic + `X-Pimon-Request: 1` on `POST` |
 | agent | `GET /api/v1/stress`, `POST /api/v1/stress/start` (`{"areas", "hold_s", "burnin_s", "peer"}`), `POST /api/v1/stress/stop` | admin token |
 | hub | `GET /api/nodes/{name}/stress`, `POST …/stress/start`, `POST …/stress/stop` | Basic + `X-Pimon-Request: 1` on `POST` |
+| hub | `GET /api/cluster`; `POST/PUT /api/cluster/groups`, `DELETE …/groups/{group}`; `PUT /api/cluster/nodes/{name}/group`, `DELETE /api/cluster/nodes/{name}`; `POST /api/cluster/join-codes`, `DELETE …/join-codes/{id}` | Basic + `X-Pimon-Request: 1` on changes |
+| hub | `POST /api/join` (`{"code", "name", "port", "token", "admin_token"}`) | join code only (used by `install.sh --join`) |
 
 ## Configuration reference
 

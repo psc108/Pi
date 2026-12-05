@@ -39,13 +39,14 @@ class Poller:
         cfg: HubConfig,
         store: Store,
         transport: httpx.AsyncBaseTransport | None = None,
+        extra_nodes: list[NodeConfig] | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
         self.nodes: dict[str, NodeState] = {
-            n.name: NodeState(config=n) for n in cfg.nodes
+            n.name: NodeState(config=n) for n in [*cfg.nodes, *(extra_nodes or [])]
         }
-        self._transport = transport
+        self.transport = transport
         self._clients: dict[str, httpx.AsyncClient] = {}
         self._task: asyncio.Task[None] | None = None
         self._last_prune = 0.0
@@ -60,10 +61,20 @@ class Poller:
                 base_url=node.url,
                 timeout=self.cfg.request_timeout_s,
                 verify=verify,
-                transport=self._transport,
+                transport=self.transport,
             )
             self._clients[node.name] = client
         return client
+
+    def add_node(self, node: NodeConfig) -> None:
+        """Start polling a node that joined while the hub runs."""
+        self.nodes[node.name] = NodeState(config=node)
+
+    async def remove_node(self, name: str) -> None:
+        self.nodes.pop(name, None)
+        client = self._clients.pop(name, None)
+        if client is not None:
+            await client.aclose()
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name="pimon-poller")
@@ -85,7 +96,8 @@ class Poller:
             await asyncio.sleep(max(0.5, self.cfg.poll_interval_s - elapsed))
 
     async def poll_all(self) -> None:
-        await asyncio.gather(*(self.poll_node(state) for state in self.nodes.values()))
+        states = list(self.nodes.values())  # nodes may join or leave meanwhile
+        await asyncio.gather(*(self.poll_node(state) for state in states))
 
     async def poll_node(self, state: NodeState) -> None:
         node = state.config

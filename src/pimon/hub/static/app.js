@@ -107,11 +107,13 @@ function route() {
   const um = hash.match(/^#\/node\/([^/]+)\/updates$/);
   const om = hash.match(/^#\/node\/([^/]+)\/os$/);
   const xm = hash.match(/^#\/node\/([^/]+)\/stress$/);
+  const cm = hash === "#/cluster";
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
     : um ? { kind: "updates", name: decodeURIComponent(um[1]) }
       : om ? { kind: "os", name: decodeURIComponent(om[1]) }
         : xm ? { kind: "stress", name: decodeURIComponent(xm[1]) }
+          : cm ? { kind: "cluster" }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
   svcCards.node = null;
   chartState.clear();
@@ -132,6 +134,7 @@ async function tick() {
     else if (current.kind === "updates") await renderUpdatesPage(current.name);
     else if (current.kind === "os") await renderOsPage(current.name);
     else if (current.kind === "stress") await renderStressPage(current.name);
+    else if (current.kind === "cluster") await renderClusterPage();
     else await renderNode(current.name);
     $("#last-refresh").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (err) {
@@ -180,11 +183,11 @@ async function renderFleet() {
   </div>`;
 
   if (!nodes.length) {
-    view.innerHTML = tiles + `<div class="panel empty">No nodes configured. Add agents to the <span class="mono">nodes:</span> list in hub.yaml and restart the hub.</div>`;
+    view.innerHTML = tiles + `<div class="panel empty">No nodes yet. Add Pis from <a href="#/cluster">Cluster</a> with a join code, or list them under <span class="mono">nodes:</span> in hub.yaml and restart the hub.</div>`;
     return;
   }
 
-  const cards = nodes.map((n) => `
+  const card = (n) => `
     <a class="card" href="#/node/${encodeURIComponent(n.name)}">
       <div class="card-head"><span class="name">${esc(n.name)}</span><span class="muted">${esc(n.hostname || "")}</span></div>
       <div class="sub" title="${esc(n.model || "")}">${esc(n.model || n.url)}${n.os ? " · " + esc(n.os) : ""}</div>
@@ -196,8 +199,22 @@ async function renderFleet() {
         <div class="muted" style="font-size:12px">Up ${fmtDuration(n.uptime_s)}${n.online ? "" : ` · last seen ${fmtAgo(n.last_seen)}`}</div>`
         : `<div class="muted">${esc(n.last_error || "Waiting for first poll…")}</div>`}
       <div class="badges">${nodeBadges(n)}</div>
-    </a>`).join("");
-  view.innerHTML = tiles + `<div class="grid">${cards}</div>`;
+    </a>`;
+  const groups = data.groups || [];
+  if (!groups.length) {
+    view.innerHTML = tiles + `<div class="grid">${nodes.map(card).join("")}</div>`;
+    return;
+  }
+  // Grouped, in update order; Pis without a group last.
+  const sections = [...groups, null].map((g, i) => {
+    const members = nodes.filter((n) => (n.group ?? null) === g);
+    if (!members.length && g === null) return "";
+    const up = members.filter((n) => n.online).length;
+    return `<h3 class="fleet-group">${g === null ? "Not in a group" : `<span class="cl-pos">${i + 1}</span>${esc(g)}`}
+      <span class="muted">· ${up}/${members.length} online</span></h3>
+      ${members.length ? `<div class="grid">${members.map(card).join("")}</div>` : `<div class="muted">No Pis in this group yet. <a href="#/cluster">Assign some</a>.</div>`}`;
+  });
+  view.innerHTML = tiles + sections.join("");
 }
 
 // ---------------------------------------------------------------- charts
@@ -2006,6 +2023,196 @@ async function renderStressPage(node) {
   const jobEl = root.querySelector(".stz-job");
   if (!job) { jobEl.innerHTML = ""; return; }
   renderJob(jobEl, `<h3>Log</h3>`, st.log, `pimon-stress-${node}.log`);
+}
+
+// -------- cluster: groups, adding Pis
+
+const cl = { key: "", data: null, lastCode: null };
+
+function ensureClusterLayout() {
+  if ($("#cl-root")) return;
+  view.innerHTML = `<div id="cl-root">
+    <section class="panel wide">
+      <div class="svc-head"><h2>Groups</h2><span class="muted">cluster-wide updates go one group at a time, top to bottom</span></div>
+      <div class="cl-note"></div>
+      <div class="cl-confirm"></div>
+      <div class="svc-result cl-result" role="status" aria-live="polite"></div>
+      <div class="cl-groups"></div>
+      <form class="cl-add-group" onsubmit="return false">
+        <input type="text" class="cl-group-name" placeholder="New group, e.g. group 1" maxlength="32" autocomplete="off">
+        <button type="submit" class="btn">Add group</button>
+      </form>
+    </section>
+    <section class="panel wide">
+      <div class="svc-head"><h2>Pis</h2><span class="muted">put Pis that do the same job (e.g. two DNS servers) in different groups, so one keeps running while the other updates</span></div>
+      <div class="cl-nodes"></div>
+    </section>
+    <section class="panel wide">
+      <div class="svc-head"><h2>Add Pis</h2></div>
+      <form class="cl-code-form" onsubmit="return false">
+        <label>Group <select class="cl-code-group"></select></label>
+        <label>Pis it can add <input type="number" class="cl-code-uses" min="1" max="50" value="1"></label>
+        <label>Valid for <select class="cl-code-ttl">
+          <option value="1">1 hour</option><option value="24" selected>24 hours</option>
+          <option value="72">3 days</option><option value="168">7 days</option></select></label>
+        <button type="submit" class="btn primary">Create join code</button>
+      </form>
+      <div class="cl-code-out"></div>
+      <div class="cl-codes"></div>
+    </section>
+  </div>`;
+  Object.assign(cl, { key: "", data: null, lastCode: null });
+  const root = $("#cl-root");
+  root.querySelector(".cl-add-group").addEventListener("submit", () => {
+    const input = root.querySelector(".cl-group-name");
+    const name = input.value.trim();
+    if (!name) return;
+    clusterCall("POST", "/api/cluster/groups", { name }, `Added group “${name}”.`).then((ok) => { if (ok) input.value = ""; });
+  });
+  root.querySelector(".cl-code-form").addEventListener("submit", createJoinCode);
+  root.addEventListener("click", onClusterClick);
+  root.addEventListener("change", (ev) => {
+    const sel = ev.target.closest("select[data-node]");
+    if (!sel) return;
+    const node = sel.dataset.node;
+    const group = sel.value || null;
+    clusterCall("PUT", `/api/cluster/nodes/${enc(node)}/group`, { group },
+      group ? `${node} is now in “${group}”.` : `${node} is no longer in a group.`);
+  });
+}
+
+function setClResult(kind, msg) {
+  const el = $("#cl-root .cl-result");
+  if (!el) return;
+  const cls = { good: "ok-box", pending: "info-box", critical: "error-box" }[kind];
+  el.innerHTML = msg ? `<div class="${cls}">${kind === "critical" ? badge("critical", "Failed") + " " : ""}<span class="msg">${esc(msg)}</span></div>` : "";
+}
+
+async function clusterCall(method, path, body, okMsg) {
+  try {
+    const out = await apiSend(method, path, body);
+    setClResult("good", okMsg);
+    cl.key = "";
+    clearTimeout(pollTimer);
+    tick();
+    return out || true;
+  } catch (err) {
+    setClResult("critical", err.message);
+    return null;
+  }
+}
+
+function onClusterClick(ev) {
+  const btn = ev.target.closest("button[data-act]");
+  if (!btn) return;
+  const root = $("#cl-root");
+  const { act, name } = btn.dataset;
+  const groups = cl.data.groups;
+  if (act === "up" || act === "down") {
+    const i = groups.indexOf(name);
+    const j = act === "up" ? i - 1 : i + 1;
+    if (j < 0 || j >= groups.length) return;
+    const names = [...groups];
+    [names[i], names[j]] = [names[j], names[i]];
+    clusterCall("PUT", "/api/cluster/groups", { names }, `Update order: ${names.join(" → ")}.`);
+  } else if (act === "del-group") {
+    const members = cl.data.nodes.filter((n) => n.group === name).map((n) => n.name);
+    askConfirm(root.querySelector(".cl-confirm"), {
+      title: `Delete group “${name}”?`,
+      body: members.length ? `${esc(members.join(", "))} will be left without a group (nothing on the Pis changes).` : "It has no Pis in it.",
+      action: "Delete group",
+      danger: true,
+    }, () => clusterCall("DELETE", `/api/cluster/groups/${enc(name)}`, undefined, `Deleted group “${name}”.`));
+  } else if (act === "remove") {
+    askConfirm(root.querySelector(".cl-confirm"), {
+      title: `Remove ${name} from the hub?`,
+      body: "The hub stops monitoring it and deletes its tokens. pimon stays installed on the Pi; to add it back, run install.sh with a new join code.",
+      action: "Remove",
+      danger: true,
+    }, () => clusterCall("DELETE", `/api/cluster/nodes/${enc(name)}`, undefined, `Removed ${name}.`));
+  } else if (act === "revoke") {
+    clusterCall("DELETE", `/api/cluster/join-codes/${name}`, undefined, `Join code #${name} revoked.`);
+  } else if (act === "copy-cmd") {
+    copyText(cl.lastCode.command).then((ok) => { btn.textContent = ok ? "Copied" : "Select and copy"; });
+  }
+}
+
+async function createJoinCode() {
+  const root = $("#cl-root");
+  const group = root.querySelector(".cl-code-group").value || null;
+  const uses = Math.max(1, Math.min(50, parseInt(root.querySelector(".cl-code-uses").value, 10) || 1));
+  const ttl = Number(root.querySelector(".cl-code-ttl").value);
+  const out = await clusterCall("POST", "/api/cluster/join-codes", { group, uses, ttl_hours: ttl },
+    `Join code created${group ? ` for “${group}”` : ""}.`);
+  if (!out) return;
+  cl.lastCode = out;
+  root.querySelector(".cl-code-out").innerHTML = `<div class="ok-box cl-code-box">
+    <div><b>On each new Pi</b> <span class="muted">(Raspberry Pi OS, network up, this repository cloned):</span></div>
+    <pre class="mono out cl-cmd">${esc(out.command)}</pre>
+    <div class="cl-code-actions"><button type="button" class="btn" data-act="copy-cmd">Copy command</button>
+    <span class="muted">Adds ${plural(uses, "Pi")}${group ? ` to “${esc(group)}”` : ""}; expires ${esc(fmtTime(out.expires))}. The code is shown only now: the hub keeps just a hash of it.</span></div>
+  </div>`;
+}
+
+function renderClusterLists(d) {
+  const root = $("#cl-root");
+  const byGroup = (g) => d.nodes.filter((n) => n.group === g);
+  const chip = (n) => `<a class="cl-chip ${n.online ? "" : "off"}" href="#/node/${enc(n.name)}">${esc(n.name)}</a>`;
+  const ro = !d.manageable;
+  root.querySelector(".cl-note").innerHTML = ro
+    ? `<div class="warn-box">${badge("warning", "Read-only")} Set <span class="mono">auth</span> in hub.yaml to manage groups and add Pis.</div>` : "";
+  root.querySelectorAll(".cl-add-group, .cl-code-form").forEach((f) => f.classList.toggle("dim", ro));
+  root.querySelectorAll(".cl-add-group *, .cl-code-form *").forEach((i) => { i.disabled = ro; });
+
+  const rows = d.groups.map((g, i) => `<div class="cl-group">
+      <span class="cl-pos">${i + 1}</span><b>${esc(g)}</b>
+      <span class="cl-members">${byGroup(g).map(chip).join("") || `<span class="muted">no Pis yet</span>`}</span>
+      <span class="spacer"></span>
+      ${ro ? "" : `<button type="button" class="btn small" data-act="up" data-name="${esc(g)}" ${i === 0 ? "disabled" : ""} aria-label="Move ${esc(g)} up">↑</button>
+      <button type="button" class="btn small" data-act="down" data-name="${esc(g)}" ${i === d.groups.length - 1 ? "disabled" : ""} aria-label="Move ${esc(g)} down">↓</button>
+      <button type="button" class="btn small danger" data-act="del-group" data-name="${esc(g)}">Delete</button>`}
+    </div>`);
+  const loose = byGroup(null);
+  if (loose.length) {
+    rows.push(`<div class="cl-group loose"><span class="cl-pos">–</span><b>Not in a group</b>
+      <span class="cl-members">${loose.map(chip).join("")}</span>
+      <span class="spacer"></span><span class="muted">${d.groups.length ? "updated after every group" : ""}</span></div>`);
+  }
+  root.querySelector(".cl-groups").innerHTML = rows.join("") || `<div class="muted">No groups yet. Add one below, then put Pis in it.</div>`;
+
+  const options = (sel) => [`<option value="">(none)</option>`, ...d.groups.map((g) => `<option value="${esc(g)}" ${g === sel ? "selected" : ""}>${esc(g)}</option>`)].join("");
+  root.querySelector(".cl-nodes").innerHTML = table(["Pi", "Group", "Added from", "Status", ""], d.nodes.map((n) => [
+    `<a href="#/node/${enc(n.name)}"><b>${esc(n.name)}</b></a> <span class="muted mono">${esc(n.url.replace(/^https?:\/\//, ""))}</span>`,
+    ro ? esc(n.group || "–") : `<select data-node="${esc(n.name)}" aria-label="Group for ${esc(n.name)}">${options(n.group)}</select>`,
+    n.source === "joined" ? "join code" : `<span class="mono">hub.yaml</span>`,
+    `${n.online ? badge("good", "Online") : badge("critical", "Offline")}${n.control ? "" : ` <span class="muted">read-only</span>`}`,
+    n.source === "joined" && !ro ? `<button type="button" class="btn small danger" data-act="remove" data-name="${esc(n.name)}">Remove</button>` : "",
+  ]));
+
+  const codeSel = root.querySelector(".cl-code-group");
+  const keep = codeSel.value;
+  codeSel.innerHTML = options(d.groups.includes(keep) ? keep : d.groups[0] ?? "");
+  root.querySelector(".cl-codes").innerHTML = d.codes.length
+    ? `<h3>Active join codes</h3>` + table(["#", "Group", "Pis left", "Expires", "Created by", ""], d.codes.map((c) => [
+      `#${c.id}`, esc(c.group || "(none)"), `${c.uses_left} <span class="muted">(${c.used} used)</span>`,
+      esc(fmtTime(c.expires)), esc(c.created_by || ""),
+      ro ? "" : `<button type="button" class="btn small" data-act="revoke" data-name="${c.id}">Revoke</button>`,
+    ]))
+    : "";
+}
+
+async function renderClusterPage() {
+  setCrumbs(`<a href="#/">Fleet</a> / cluster`);
+  ensureClusterLayout();
+  const d = await api("/api/cluster");
+  if (!$("#cl-root")) return;
+  cl.data = d;
+  pollInterval = 5000;
+  const key = JSON.stringify([d.manageable, d.groups, d.nodes, d.codes]);
+  // Don't rebuild under an open dropdown.
+  if (key === cl.key || $("#cl-root").contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
+  cl.key = key;
+  renderClusterLists(d);
 }
 
 // -------- job log (deploy / OS updates)

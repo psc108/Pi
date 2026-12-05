@@ -13,7 +13,8 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
 
 _N, _R, _P = 2**14, 8, 1
-_OPEN_PATHS = {"/healthz"}
+# /api/join: a new Pi has no login, only a join code (checked there).
+_OPEN_PATHS = {"/healthz", "/api/join"}
 
 
 def hash_password(password: str) -> str:

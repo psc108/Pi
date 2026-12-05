@@ -256,3 +256,20 @@ input[type="text"], input[type="number"], select {
 .stz-results .warn-box { margin-bottom: 8px; }
 .stat-tile.tile-warn { border-color: var(--warning); }
 .warn-text { color: var(--serious); }
+
+/* Cluster: groups and adding Pis */
+.cl-group { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.cl-group.loose b { font-weight: 500; }
+.cl-pos { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; height: 22px; border-radius: 11px; background: var(--surface-2, rgba(127,127,127,.15)); font-size: 12px; font-weight: 600; margin-right: 6px; }
+.cl-members { display: flex; gap: 6px; flex-wrap: wrap; }
+.cl-chip { padding: 1px 9px; border-radius: 10px; border: 1px solid var(--border); font-size: 12px; text-decoration: none; color: inherit; }
+.cl-chip.off { opacity: .55; text-decoration: line-through; }
+.cl-add-group, .cl-code-form { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+.cl-add-group input { width: 16em; }
+.cl-code-form input[type=number] { width: 4.5em; }
+.cl-add-group.dim, .cl-code-form.dim { opacity: .55; }
+.cl-code-box { margin-top: 12px; }
+.cl-cmd { white-space: pre-wrap; word-break: break-all; user-select: all; margin: 8px 0; }
+.cl-code-actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.cl-codes { margin-top: 14px; }
+.fleet-group { display: flex; align-items: center; gap: 6px; margin: 20px 0 10px; }

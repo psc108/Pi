@@ -15,6 +15,9 @@ WHEELHOUSE=""
 ALLOW_FROM=""
 FIREWALL=1
 ENABLE_CONTROL=0
+JOIN_URL=""
+JOIN_CODE=""
+JOIN_NAME=""
 # Files this run created: the first-install setup hints are shown only for these.
 CREATED=()
 
@@ -22,6 +25,7 @@ usage() {
     cat <<EOF
 Usage: sudo $(basename "$0") --role agent|hub [--allow-from ADDR] [--no-firewall]
                               [--enable-control] [--wheelhouse DIR] [--dry-run]
+       sudo $(basename "$0") --join HUB-URL --code CODE [--name NAME] [...]
 
   --role agent       install the metrics agent (run on every Pi)
   --role hub         install the central dashboard (one host)
@@ -34,6 +38,11 @@ Usage: sudo $(basename "$0") --role agent|hub [--allow-from ADDR] [--no-firewall
   --enable-control   agent only: install the root helper (pimon-helper.socket)
                      and an admin token so the hub can manage the services in
                      /etc/pimon/helper.yaml (e.g. unbound)
+  --join HUB-URL     add this Pi to a hub, e.g. --join http://192.168.1.182:8080
+  --code CODE        the join code from the dashboard (Cluster > Add Pis);
+                     implies --role agent --enable-control and opens the
+                     agent port to the hub only
+  --name NAME        node name on the hub (default: this host's name)
   --wheelhouse DIR   offline install: take all Python packages from DIR
                      (built with deploy/build-wheelhouse.sh), never from PyPI
   --dry-run          print the actions without changing anything
@@ -62,11 +71,17 @@ parse_args() {
             --allow-from) ALLOW_FROM="${2:-}"; shift 2 ;;
             --no-firewall) FIREWALL=0; shift ;;
             --enable-control) ENABLE_CONTROL=1; shift ;;
+            --join) JOIN_URL="${2:-}"; shift 2 ;;
+            --code) JOIN_CODE="${2:-}"; shift 2 ;;
+            --name) JOIN_NAME="${2:-}"; shift 2 ;;
             --dry-run) DRY_RUN=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) log "unknown argument: $1"; usage; exit 64 ;;
         esac
     done
+    if [[ -n "${JOIN_URL}${JOIN_CODE}" ]]; then
+        join_defaults
+    fi
     if [[ "${ROLE}" != "agent" && "${ROLE}" != "hub" ]]; then
         log "--role must be 'agent' or 'hub'"
         usage
@@ -377,7 +392,131 @@ main() {
     install_control
     install_service
     log "pimon-${ROLE} installed."
-    setup_hints
+    if [[ -n "${JOIN_URL}" ]]; then
+        join_hub
+    else
+        setup_hints
+    fi
+}
+
+# --join/--code: validate, and default the rest (agent with service control,
+# agent port open to the hub's address only).
+join_defaults() {
+    if [[ -z "${JOIN_URL}" || -z "${JOIN_CODE}" ]]; then
+        log "--join and --code go together"
+        exit 64
+    fi
+    if [[ ! "${JOIN_URL}" =~ ^https?://[^/[:space:]]+/?$ ]]; then
+        log "--join ${JOIN_URL}: expected the hub's address, e.g. http://192.168.1.182:8080"
+        exit 64
+    fi
+    JOIN_URL="${JOIN_URL%/}"
+    if [[ ! "${JOIN_CODE}" =~ ^pmj-[A-Za-z0-9_-]{8,60}$ ]]; then
+        log "--code: not a join code (they start with pmj-); copy it from the dashboard"
+        exit 64
+    fi
+    JOIN_NAME="${JOIN_NAME:-$(hostname)}"
+    if [[ ! "${JOIN_NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]]; then
+        log "--name ${JOIN_NAME}: 1-63 chars of letters, digits, '.', '_' or '-'"
+        exit 64
+    fi
+    if [[ -n "${ROLE}" && "${ROLE}" != "agent" ]]; then
+        log "--join installs the agent; drop --role ${ROLE}"
+        exit 64
+    fi
+    ROLE="agent"
+    ENABLE_CONTROL=1
+    if [[ -z "${ALLOW_FROM}" ]]; then
+        local hub_host hub_ip
+        hub_host="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname or "")' "${JOIN_URL}")"
+        if ! is_local_host "${hub_host}"; then
+            hub_ip="$(python3 -c 'import socket, sys; print(socket.getaddrinfo(sys.argv[1], None)[0][4][0])' "${hub_host}" 2>/dev/null || true)"
+            if [[ -z "${hub_ip}" ]]; then
+                log "--join: cannot resolve ${hub_host}"
+                exit 68
+            fi
+            ALLOW_FROM="${hub_ip}"
+        fi
+    fi
+}
+
+# Register this Pi with the hub: send the join code and this agent's tokens.
+# The hub accepts only after reaching the agent back with them.
+join_hub() {
+    local port scheme host=""
+    port="$(configured_port 9101)"
+    scheme="http"
+    if grep -qE '^tls_certfile:' "${CONF_DIR}/agent.yaml" 2>/dev/null; then
+        scheme="https"
+        host="$(hostname -f 2>/dev/null || hostname)"
+    fi
+    log "joining ${JOIN_URL} as '${JOIN_NAME}' (agent ${scheme}, port ${port})"
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        log "(dry run: not contacting the hub)"
+        return
+    fi
+    # Tokens are read from their files by python, never put on a command line.
+    JOIN_URL="${JOIN_URL}" JOIN_CODE="${JOIN_CODE}" JOIN_NAME="${JOIN_NAME}" \
+        AGENT_PORT="${port}" AGENT_SCHEME="${scheme}" AGENT_HOST="${host}" \
+        CONF_DIR="${CONF_DIR}" python3 - <<'PYJOIN'
+import json, os, socket, sys, time, urllib.error, urllib.request
+from pathlib import Path
+
+env = os.environ
+conf = Path(env["CONF_DIR"])
+port = int(env["AGENT_PORT"])
+
+def say(msg):
+    print(f"[pimon-install] {msg}", file=sys.stderr)
+
+# The hub connects back straight away: wait for the agent to listen.
+for _ in range(60):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        break
+    except OSError:
+        time.sleep(0.5)
+else:
+    say(f"the agent is not listening on port {port}; see: journalctl -u pimon-agent")
+    sys.exit(1)
+
+body = {
+    "code": env["JOIN_CODE"],
+    "name": env["JOIN_NAME"],
+    "port": port,
+    "scheme": env["AGENT_SCHEME"],
+    "token": (conf / "agent.token").read_text().strip(),
+}
+admin = conf / "agent-admin.token"
+if admin.exists():
+    body["admin_token"] = admin.read_text().strip()
+if env.get("AGENT_HOST"):
+    body["host"] = env["AGENT_HOST"]
+req = urllib.request.Request(
+    env["JOIN_URL"] + "/api/join",
+    data=json.dumps(body).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        out = json.load(resp)
+except urllib.error.HTTPError as exc:
+    try:
+        detail = json.load(exc).get("detail")
+    except ValueError:
+        detail = None
+    say(f"the hub refused the join (HTTP {exc.code}): {detail or exc.reason}")
+    sys.exit(1)
+except (urllib.error.URLError, OSError) as exc:
+    say(f"cannot reach the hub at {env['JOIN_URL']}: {exc}")
+    sys.exit(1)
+verb = "re-joined" if out.get("rejoined") else "joined"
+group = f" in group '{out['group']}'" if out.get("group") else " (no group yet)"
+say(f"{verb} the hub as '{out['name']}'{group}; it polls {out['url']}")
+if not out.get("control"):
+    say("note: the hub cannot manage services here (no admin token sent)")
+PYJOIN
 }
 
 # What is left to do by hand. A first install gets the full checklist; a re-run
