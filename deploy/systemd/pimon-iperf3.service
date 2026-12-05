@@ -7,11 +7,14 @@ Description=iperf3 server for pimon network stress tests
 Documentation=https://iperf.fr/
 After=network-online.target
 Wants=network-online.target
+# The distro's own iperf3.service (Debian/Ubuntu ask at install) uses the
+# same port: if it's enabled, use it instead of this unit.
+Conflicts=iperf3.service
 
 [Service]
 ExecStart=/usr/bin/iperf3 --server --port 5201
-Restart=always
-RestartSec=5
+Restart=on-failure
+RestartSec=10
 # Runs unprivileged and needs no files: lock it down.
 DynamicUser=yes
 NoNewPrivileges=yes

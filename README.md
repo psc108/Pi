@@ -380,21 +380,33 @@ Point pimon at it with `stress.peer` in a node's helper.yaml (the dashboard
 remembers the last peer you typed), and `stress_peer` in the hub's hub.yaml
 for new Pis' assessments.
 
-**Install and run it as a service** (Debian, Ubuntu or Raspberry Pi OS),
-from a clone of this repository on the peer:
+**Install it**, then check whether the package already runs it as a service.
+Debian and Ubuntu's iperf3 package can install its own `iperf3.service` (it
+asks at install whether to start iperf3 as a daemon); stourport has it.
 
 ```bash
 sudo apt-get install -y --no-install-recommends iperf3
-# If apt asks whether to start iperf3 as a daemon, answer No: the unit below does it.
-sudo install -m 0644 deploy/systemd/pimon-iperf3.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now pimon-iperf3
+systemctl is-enabled iperf3     # "enabled": the distro's service is in use
 ```
 
-`pimon-iperf3` listens on TCP 5201, starts at boot, restarts itself if it
-exits, and runs as an unprivileged throwaway user. If an `iperf3 -s` started
-by hand is still running, stop it first (`pkill -x iperf3`), or the service
-can't bind the port.
+- **`enabled`**: use it as it is. It listens on TCP 5201, starts at boot
+  and restarts itself. The service name in the commands below is `iperf3`.
+- **Anything else** (`disabled`, `not-found`): install the unit in this
+  repository, from a clone on the peer:
+
+  ```bash
+  sudo install -m 0644 deploy/systemd/pimon-iperf3.service /etc/systemd/system/
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now pimon-iperf3
+  ```
+
+  `pimon-iperf3` listens on TCP 5201, starts at boot, restarts if it fails,
+  and runs as an unprivileged throwaway user. It conflicts with the distro's
+  `iperf3.service`, so the two never fight over the port.
+
+Only one server can hold the port: if an `iperf3 -s` started by hand is still
+running, stop it first (`pkill -x iperf3`). Killing the distro's service
+that way doesn't stop it: systemd restarts it within 15 s.
 
 **Open the port** to the LAN only:
 
@@ -404,23 +416,24 @@ sudo ufw allow from 192.168.1.0/24 to any port 5201 proto tcp
 
 On a host whose firewall is managed some other way, add the same rule there.
 
-**Day to day:**
+**Day to day** (`<svc>` is `iperf3` or `pimon-iperf3`, whichever you use):
 
 | Task | Command |
 |---|---|
-| Is it running? | `systemctl status pimon-iperf3` |
-| Restart it (e.g. a test aborted and it reports "busy") | `sudo systemctl restart pimon-iperf3` |
-| Stop it / start it | `sudo systemctl stop pimon-iperf3` / `sudo systemctl start pimon-iperf3` |
-| Don't start at boot | `sudo systemctl disable --now pimon-iperf3` |
-| Its log | `journalctl -u pimon-iperf3 -n 50` |
+| Is it running? | `systemctl status <svc>` |
+| Restart it (e.g. a test aborted and it reports "busy") | `sudo systemctl restart <svc>` |
+| Stop it / start it | `sudo systemctl stop <svc>` / `sudo systemctl start <svc>` |
+| Don't start at boot | `sudo systemctl disable --now <svc>` |
+| Its log | `journalctl -u <svc> -n 50` |
 | Check it from a Pi (30 s, both ways) | `iperf3 -c <peer> -P 4 -t 30 --bidir` |
-| Run one by hand instead, in the foreground | `iperf3 -s` (Ctrl-C to stop) |
+| Which one holds the port | `sudo ss -ltnp 'sport = :5201'` |
+| Run one by hand instead, in the foreground | `iperf3 -s` (Ctrl-C to stop; the service must be stopped) |
 
 One server runs one test at a time: a second Pi testing at the same moment
 gets "the server is busy". Its network test is skipped if the peer is busy
 when the test starts, and fails if it becomes busy part-way through.
-Assess new Pis one at a time, or give each its own port with a second copy of
-the unit (`--port 5202`, and that port in `stress.port`).
+Assess new Pis one at a time, or run a second server on another port (a copy
+of `pimon-iperf3.service` with `--port 5202`, and that port in `stress.port`).
 
 ### Development
 
