@@ -69,6 +69,8 @@ def test_nginx_and_hub_config(staged: Path) -> None:
     secret = (staged / "etc/pimon/proxy.secret").read_text().strip()
     assert secret in (staged / "etc/nginx/pimon-proxy-secret.conf").read_text()
     assert secret not in site
+    assert "alias /usr/local/share/pimon/pi.home.arpa-root-ca.crt;" in site
+    assert (staged / "usr/local/share/pimon/pi.home.arpa-root-ca.crt").exists()
     hub = (staged / "etc/pimon/hub.yaml").read_text()
     assert "proxy_auth:\n  secret_file: /etc/pimon/proxy.secret" in hub
     assert "ca_file: /etc/pimon/pi.home.arpa-root-ca.crt" in hub

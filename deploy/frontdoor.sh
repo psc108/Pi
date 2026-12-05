@@ -101,6 +101,8 @@ PIMON_ETC="/etc/pimon"
 CA_DIR="${PIMON_ETC}/ca"
 TLS_DIR="${PIMON_ETC}/tls/${APP_HOST}"
 ROOT_PUB="${PIMON_ETC}/${DOMAIN}-root-ca.crt"
+# NGINX's workers (www-data) can't enter /etc/pimon: serve a public copy.
+WEB_CA="/usr/local/share/pimon/${DOMAIN}-root-ca.crt"
 PROXY_SECRET="${PIMON_ETC}/proxy.secret"
 HUB_YAML="${PIMON_ETC}/hub.yaml"
 AUTHELIA_BIN="/usr/local/bin/authelia"
@@ -224,6 +226,8 @@ EOF
 
 publish_root() {
     install -D -m 644 "${R}${CA_DIR}/root.crt" "${R}${ROOT_PUB}"
+    install -d -m 755 "${R}$(dirname "${WEB_CA}")"
+    install -m 644 "${R}${CA_DIR}/root.crt" "${R}${WEB_CA}"
     staged && return
     # This host trusts its own CA too (curl, Python, the agents' checks later).
     install -D -m 644 "${R}${CA_DIR}/root.crt" \
@@ -545,7 +549,7 @@ server {
     server_name ${APP_HOST} ${AUTH_HOST};
     # The root CA, for devices to trust (check its fingerprint before you do).
     location = /ca.crt {
-        alias ${ROOT_PUB};
+        alias ${WEB_CA};
         default_type application/x-x509-ca-cert;
     }
     location / {
