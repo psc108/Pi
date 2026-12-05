@@ -18,6 +18,7 @@ from typing import Any
 
 from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, ServiceConfig
 from pimon.helper.deploy import Deployer
+from pimon.helper.osupdate import OsUpdater
 from pimon.helper.protocol import HelperError
 
 log = logging.getLogger(__name__)
@@ -129,6 +130,7 @@ class Helper:
         sleep: Callable[[float], None] = time.sleep,
         config_path: Path = DEFAULT_CONFIG_PATH,
         deployer: Deployer | None = None,
+        os_updater: OsUpdater | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -136,6 +138,9 @@ class Helper:
         if deployer is None and cfg.deploy is not None:
             deployer = Deployer(cfg.deploy, runner, config_path)
         self.deployer = deployer
+        if os_updater is None and cfg.os_updates.enabled:
+            os_updater = OsUpdater(cfg.os_updates, runner, config_path)
+        self.os_updater = os_updater
 
     # ------------------------------------------------------------ dispatch
 
@@ -153,6 +158,9 @@ class Helper:
                 "deploy_status": self._op_deploy_status,
                 "deploy_check": self._op_deploy_check,
                 "deploy_start": self._op_deploy_start,
+                "os_status": self._op_os_status,
+                "os_start": self._op_os_start,
+                "os_reboot": self._op_os_reboot,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -465,6 +473,28 @@ class Helper:
         deployer = self._deploy()
         with self._lock():
             return deployer.start(request.get("target"))
+
+    # ------------------------------------------------------------ OS updates
+
+    def _os(self) -> OsUpdater:
+        if self.os_updater is None:
+            raise HelperError("forbidden", "OS updates are disabled in helper.yaml")
+        return self.os_updater
+
+    def _op_os_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self.os_updater is None:
+            return {"configured": False}
+        return self.os_updater.status()
+
+    def _op_os_start(self, request: dict[str, Any]) -> dict[str, Any]:
+        updater = self._os()
+        with self._lock():
+            return updater.start(request.get("action"))
+
+    def _op_os_reboot(self, _: dict[str, Any]) -> dict[str, Any]:
+        updater = self._os()
+        with self._lock():
+            return updater.reboot()
 
     # ------------------------------------------------------------ write path
 

@@ -120,6 +120,27 @@ class DeployConfig(BaseModel):
         return v
 
 
+class OsUpdateConfig(BaseModel):
+    """Operating-system package updates (apt) from the dashboard."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    # Raspberry Pi OS recommends full-upgrade; "upgrade" never removes or adds
+    # packages, so kernel/firmware transitions can be held back with it.
+    mode: Literal["full-upgrade", "upgrade"] = "full-upgrade"
+    # Let the dashboard reboot the node (e.g. after a kernel update).
+    allow_reboot: bool = True
+    state_dir: Path = Path("/var/lib/pimon-helper/os")
+
+    @field_validator("state_dir")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+
 class HelperConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -130,6 +151,7 @@ class HelperConfig(BaseModel):
     max_file_bytes: int = Field(default=256 * 1024, ge=1024, le=1024 * 1024)
     services: dict[str, ServiceConfig] = Field(default_factory=dict)
     deploy: DeployConfig | None = None
+    os_updates: OsUpdateConfig = Field(default_factory=OsUpdateConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

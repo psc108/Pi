@@ -415,3 +415,35 @@ def test_deploy_proxy_csrf_and_audit(tmp_path: Path) -> None:
         assert [(e["action"], e["ok"]) for e in audit["entries"]] == [
             (f"deploy {sha[:12]}", True)
         ]
+
+
+def test_os_proxy_csrf_and_audit(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path in ("/api/v1/metrics", "/api/v1/info"):
+            return httpx.Response(200, json={**SNAPSHOT, "timestamp": time.time()})
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"status": "starting"})
+
+    app = create_app(_control_config(tmp_path), transport=httpx.MockTransport(handler))
+    h = _basic()
+    with TestClient(app) as client:
+        client.get("/api/nodes/pi1/os", headers=h)
+        assert seen[-1] == "/api/v1/os"
+        assert (
+            client.post("/api/nodes/pi1/os/actions/upgrade", headers=h).status_code
+            == 403
+        )
+        r = client.post(
+            "/api/nodes/pi1/os/actions/upgrade", headers={**h, "X-Pimon-Request": "1"}
+        )
+        assert r.status_code == 200 and seen[-1] == "/api/v1/os/actions/upgrade"
+        assert (
+            client.post(
+                "/api/nodes/pi1/os/actions/halt", headers={**h, "X-Pimon-Request": "1"}
+            ).status_code
+            == 422
+        )
+        audit = client.get("/api/audit?node=pi1&service=os", headers=h).json()
+        assert [(e["action"], e["ok"]) for e in audit["entries"]] == [("upgrade", True)]

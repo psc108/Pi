@@ -31,6 +31,9 @@ class ActionRequest(BaseModel):
     zone: str | None = Field(default=None, max_length=253)
 
 
+OsAction = Annotated[str, Path(pattern=r"^(refresh|upgrade|reboot)$")]
+
+
 class DeployRequest(BaseModel):
     target_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
@@ -167,5 +170,16 @@ def create_app(
     def deploy_start(body: DeployRequest) -> Any:
         log.info("deploy: start %s requested", body.target_sha[:12])
         return call({"op": "deploy_start", "target": body.target_sha})
+
+    @app.get("/api/v1/os", dependencies=admin)
+    def os_status() -> Any:
+        return call({"op": "os_status"})
+
+    @app.post("/api/v1/os/actions/{action}", dependencies=admin)
+    def os_action(action: OsAction) -> Any:
+        log.info("os: %s requested", action)
+        if action == "reboot":
+            return call({"op": "os_reboot"})
+        return call({"op": "os_start", "action": action})
 
     return app

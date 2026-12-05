@@ -36,3 +36,9 @@ services:
 #   remote: origin
 #   branch: main
 #   # install: [["--role", "agent", "--enable-control"], ["--role", "hub"]]  # default: inferred
+
+# OS updates ("OS updates" card): apt update/upgrade and reboot. On by default.
+# os_updates:
+#   enabled: true
+#   mode: full-upgrade      # or "upgrade" (never adds or removes packages)
+#   allow_reboot: true

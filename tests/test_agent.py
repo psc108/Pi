@@ -300,3 +300,25 @@ def test_deploy_endpoints_relay() -> None:
             "/api/v1/deploy/start", headers=admin, json={"target_sha": "main"}
         )
         assert bad.status_code == 422
+
+
+def test_os_endpoints_relay() -> None:
+    helper = RecordingHelper()
+    app = create_app(
+        FakeSampler(),  # type: ignore[arg-type]
+        TOKEN,
+        manage_sampler=False,
+        admin_token=ADMIN,
+        helper=helper,
+    )
+    admin = {"Authorization": f"Bearer {ADMIN}"}
+    with TestClient(app) as client:
+        assert client.get("/api/v1/os").status_code == 401
+        client.get("/api/v1/os", headers=admin)
+        assert helper.requests[-1] == {"op": "os_status"}
+        client.post("/api/v1/os/actions/refresh", headers=admin)
+        assert helper.requests[-1] == {"op": "os_start", "action": "refresh"}
+        client.post("/api/v1/os/actions/reboot", headers=admin)
+        assert helper.requests[-1] == {"op": "os_reboot"}
+        bad = client.post("/api/v1/os/actions/shutdown", headers=admin)
+        assert bad.status_code == 422

@@ -21,7 +21,8 @@ DEFAULT_SOCKET_PATH = Path("/run/pimon/helper.sock")
 ERROR_STATUS = {
     "invalid": 422,  # malformed request or value
     "not_found": 404,  # unknown service or config file
-    "conflict": 409,  # file changed since the caller read it
+    "conflict": 409,  # file changed since the caller read it, or a job is running
+    "forbidden": 403,  # disabled in helper.yaml
     "rejected": 422,  # new config failed validation; nothing was changed
     "failed": 502,  # command failed; any config change was rolled back
     "unavailable": 503,  # helper socket missing or refusing connections

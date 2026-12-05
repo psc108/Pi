@@ -209,3 +209,14 @@ input[type="text"], input[type="number"], select {
 .upd-files { margin-top: 8px; }
 .upd-log { max-height: 420px; }
 .upd-job .reload { margin-top: 10px; }
+
+/* OS updates */
+.os-info { margin-bottom: 10px; }
+.os-plan, .os-job { margin-top: 14px; }
+.os-job:empty { display: none; }
+.os-plan .warn-box { margin-bottom: 8px; }
+.os-kept { margin-top: 8px; }
+.os-log { max-height: 420px; }
+.badge-new, .badge-rm { font-size: 11px; padding: 0 6px; border-radius: 8px; margin-left: 4px; }
+.badge-new { background: color-mix(in srgb, var(--good, #1a7f37) 15%, transparent); }
+.badge-rm { background: color-mix(in srgb, var(--critical, #cf222e) 15%, transparent); }

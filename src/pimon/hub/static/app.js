@@ -105,9 +105,11 @@ function route() {
   hideTooltip();
   const sm = hash.match(/^#\/node\/([^/]+)\/service\/([a-z0-9_-]+)$/);
   const um = hash.match(/^#\/node\/([^/]+)\/updates$/);
+  const om = hash.match(/^#\/node\/([^/]+)\/os$/);
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
     : um ? { kind: "updates", name: decodeURIComponent(um[1]) }
+      : om ? { kind: "os", name: decodeURIComponent(om[1]) }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
   svcCards.node = null;
   chartState.clear();
@@ -126,6 +128,7 @@ async function tick() {
     if (current.kind === "fleet") await renderFleet();
     else if (current.kind === "service") await renderServicePage(current.name, current.svc);
     else if (current.kind === "updates") await renderUpdatesPage(current.name);
+    else if (current.kind === "os") await renderOsPage(current.name);
     else await renderNode(current.name);
     $("#last-refresh").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (err) {
@@ -1126,13 +1129,15 @@ async function renderServiceCards(node) {
   svcCards.loading = true;
   svcCards.lastFetch = Date.now();
   try {
-    const [list, deploy] = await Promise.all([
+    const [list, deploy, os] = await Promise.all([
       apiSend("GET", `/api/nodes/${enc(node)}/services`),
-      // Older agents have no deploy API; just leave the card out.
+      // Older agents lack these APIs; just leave their cards out.
       apiSend("GET", `/api/nodes/${enc(node)}/deploy`).catch(() => null),
+      apiSend("GET", `/api/nodes/${enc(node)}/os`).catch(() => null),
     ]);
     if (current?.kind !== "node" || current.name !== node) return;
     const cards = list.services.map((s) => serviceCard(node, s));
+    if (os?.configured) cards.push(osCard(node, os));
     if (deploy?.configured) cards.push(updatesCard(node, deploy));
     root.innerHTML = cards.length ? `<h3>Management</h3><div class="svc-cards">${cards.join("")}</div>` : "";
   } catch (err) {
@@ -1381,6 +1386,216 @@ async function renderUpdatesPage(node) {
     jobEl.insertAdjacentHTML("beforeend", `<button type="button" class="btn primary reload">Reload dashboard</button>`);
     jobEl.querySelector(".reload").addEventListener("click", () => location.reload());
   }
+}
+
+// -------- OS updates (apt + reboot)
+
+const osu = { node: null, status: null, busy: false, rebootAt: null, lastJob: null };
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const OS_ACTION_LABEL = { refresh: "Check", upgrade: "Upgrade" };
+
+function osState(st) {
+  if (st.rebooting || osu.rebootAt) return ["warning", "Rebooting…"];
+  const job = st.job;
+  if (st.running) return ["warning", job?.action === "upgrade" ? "Upgrading…" : "Checking…"];
+  if (job && (job.status === "starting" || job.status === "running")) return ["critical", "Interrupted"];
+  if (job?.status === "failed") return ["critical", `${OS_ACTION_LABEL[job.action] || "Job"} failed`];
+  if (st.reboot?.required) return ["critical", "Reboot required"];
+  if (st.plan) return st.plan.count ? ["warning", plural(st.plan.count, "update")] : ["good", "Up to date"];
+  return ["offline", "Not checked"];
+}
+
+function osCard(node, st) {
+  const [kind, label] = osState(st);
+  const plan = st.plan;
+  return `<a class="card svc-card" href="#/node/${enc(node)}/os">
+    <div class="card-head"><span class="name">OS updates</span><span class="muted">${esc(st.os || "")}</span></div>
+    <div class="svc-card-row">${badge(kind, label)}<span class="muted mono">${esc(st.kernel || "")}</span></div>
+    <div class="svc-card-foot muted"><span>${esc(plan ? `checked ${fmtAgo(plan.checked_at)}` : "apt update / upgrade / reboot")}</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
+function ensureOsLayout(node) {
+  if ($("#os-root")?.dataset.node === node) return;
+  view.innerHTML = `<div id="os-root" data-node="${esc(node)}">
+    <section class="panel wide">
+      <div class="svc-head">
+        <h2>OS updates</h2><span class="muted os-where"></span>
+        <span class="os-status"></span><span class="spacer"></span>
+        <div class="svc-actions">
+          <button type="button" class="btn os-refresh">Check for updates</button>
+          <button type="button" class="btn primary os-upgrade" disabled>Upgrade</button>
+          <button type="button" class="btn os-reboot" hidden>Reboot</button>
+        </div>
+      </div>
+      <div class="os-info"></div>
+      <div class="svc-result os-result" role="status" aria-live="polite"></div>
+      <div class="os-plan"></div>
+      <div class="os-job"></div>
+    </section>
+  </div>`;
+  Object.assign(osu, { node, status: null, busy: false, rebootAt: null, lastJob: null });
+  const root = $("#os-root");
+  root.querySelector(".os-refresh").addEventListener("click", () => osAction(node, "refresh"));
+  root.querySelector(".os-upgrade").addEventListener("click", (ev) => confirmClick(ev.currentTarget, () => osAction(node, "upgrade")));
+  root.querySelector(".os-reboot").addEventListener("click", (ev) => confirmClick(ev.currentTarget, () => osAction(node, "reboot")));
+}
+
+function setOsResult(kind, msg, extra) {
+  const el = $("#os-root .os-result");
+  if (!el) return;
+  const cls = { good: "ok-box", pending: "info-box", critical: "error-box", warning: "warn-box" }[kind];
+  const label = { good: "Done", critical: "Failed", warning: "Note" }[kind];
+  const out = typeof extra === "string" ? extra : extra?.output;
+  el.innerHTML = `<div class="${cls}">${label ? badge(kind, label) + " " : ""}<span class="msg">${esc(msg)}</span>${out ? `<details open><summary>Output</summary><pre class="mono out">${esc(out)}</pre></details>` : ""}</div>`;
+}
+
+async function osAction(node, action) {
+  osu.busy = true;
+  $("#os-root")?.querySelectorAll(".svc-actions button").forEach((b) => { b.disabled = true; });
+  const pending = { refresh: "Starting apt update…", upgrade: "Starting the upgrade…", reboot: "Scheduling a reboot…" }[action];
+  setOsResult("pending", pending);
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/os/actions/${action}`);
+    if (action === "reboot") {
+      osu.rebootAt = Date.now() / 1000;
+      setOsResult("pending", `${node} reboots in about 5 seconds. Its services, and this dashboard if the hub runs there, are offline for a minute or two; this page waits and reconnects.`);
+    } else {
+      setOsResult("pending", action === "upgrade"
+        ? "Upgrading. This can take several minutes; services (pimon included) may restart along the way."
+        : "Refreshing the package lists…");
+    }
+  } catch (err) {
+    setOsResult("critical", err.message, err.detail);
+  } finally {
+    osu.busy = false;
+    clearTimeout(pollTimer);
+    tick();
+  }
+}
+
+function osJobFinished(st) {
+  const job = st.job;
+  const key = job ? `${job.action}:${job.started}` : "";
+  // First look: whatever finished before the page opened is not news.
+  if (osu.lastJob === null) { osu.lastJob = st.running ? "" : key; return; }
+  if (!job || st.running || !job.finished || osu.lastJob === key) return;
+  osu.lastJob = key;
+  if (job.status !== "success") {
+    setOsResult("critical", `${OS_ACTION_LABEL[job.action] || "Job"} failed at “${job.step}”: ${job.error || "see the log below"}.`);
+    return;
+  }
+  const n = st.plan?.count ?? 0;
+  if (job.action === "refresh") {
+    setOsResult(n ? "warning" : "good", n ? `${plural(n, "package change")} available. Review below, then upgrade.` : "Package lists refreshed. Everything is up to date.");
+  } else {
+    setOsResult(st.reboot?.required ? "warning" : "good",
+      `Upgrade finished.${n ? ` ${plural(n, "change")} still pending (kept back or new since).` : ""}${st.reboot?.required ? " A reboot is needed to finish." : ""}`);
+  }
+}
+
+async function renderOsPage(node) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / OS updates`);
+  ensureOsLayout(node);
+  let st;
+  try {
+    st = await apiSend("GET", `/api/nodes/${enc(node)}/os`);
+  } catch (err) {
+    if (osu.rebootAt || osu.status?.running) {
+      // The node is rebooting, or the upgrade restarted pimon: keep waiting.
+      setOsResult("pending", osu.rebootAt ? `Waiting for ${node} to come back after the reboot…` : "pimon restarted during the upgrade; reconnecting…");
+      pollInterval = 3000;
+      return;
+    }
+    throw err;
+  }
+  if (osu.node !== node) return;
+  if (osu.rebootAt) {
+    if (st.booted && st.booted > osu.rebootAt - 5) {
+      osu.rebootAt = null;
+      setOsResult("good", `${node} is back up after the reboot (kernel ${st.kernel}).`);
+    } else if (Date.now() / 1000 - osu.rebootAt > 600) {
+      osu.rebootAt = null;
+      setOsResult("critical", `${node} answers but has not rebooted after 10 minutes. Check it by hand.`);
+    }
+  }
+  osu.status = st;
+  pollInterval = st.running || osu.rebootAt ? 2000 : 5000;
+  const root = $("#os-root");
+  if (!st.configured) {
+    root.querySelector(".os-info").innerHTML = `<div class="muted">OS updates are disabled in <span class="mono">/etc/pimon/helper.yaml</span> on this node (<span class="mono">os_updates: enabled: false</span>).</div>`;
+    root.querySelectorAll(".svc-actions button").forEach((b) => { b.disabled = true; });
+    return;
+  }
+  osJobFinished(st);
+
+  const [kind, label] = osState(st);
+  root.querySelector(".os-where").textContent = st.os || "";
+  root.querySelector(".os-status").innerHTML = badge(kind, label);
+  const plan = st.plan;
+  root.querySelector(".os-info").innerHTML = kv([
+    ["Operating system", esc(st.os || dash)],
+    ["Kernel", `<span class="mono">${esc(st.kernel || dash)}</span>`],
+    ["Up since", st.booted ? `${esc(fmtTime(st.booted))} <span class="muted">(${fmtDuration(Date.now() / 1000 - st.booted)})</span>` : dash],
+    ["Package lists", st.lists_updated ? `updated ${esc(fmtAgo(st.lists_updated))}` : dash],
+    ["Upgrade runs", `<span class="mono">apt-get ${esc(st.mode)}</span> <span class="muted">(non-interactive; keeps your edited config files)</span>`],
+    ["Reboot", st.reboot?.required
+      ? badge("critical", "Required") + (st.reboot.packages.length ? ` <span class="mono">${esc(st.reboot.packages.join(", "))}</span>` : "")
+      : badge("good", "Not needed")],
+  ]);
+
+  const busy = osu.busy || st.running || st.rebooting || !!osu.rebootAt;
+  const upBtn = root.querySelector(".os-upgrade");
+  if (!upBtn.dataset.armed) {
+    upBtn.disabled = busy || !plan?.count;
+    upBtn.textContent = plan?.count ? `Upgrade ${plural(plan.count, "package")}` : "Upgrade";
+  }
+  root.querySelector(".os-refresh").disabled = busy;
+  const rbBtn = root.querySelector(".os-reboot");
+  rbBtn.hidden = !st.allow_reboot;
+  if (!rbBtn.dataset.armed) {
+    rbBtn.disabled = busy;
+    rbBtn.classList.toggle("primary", !!st.reboot?.required);
+  }
+
+  let html = "";
+  if (plan) {
+    const rows = [
+      ...plan.upgrade.map((p) => [esc(p.name), `<span class="mono">${esc(p.from)}</span>`, `<span class="mono">${esc(p.to)}</span>`]),
+      ...plan.install.map((p) => [`${esc(p.name)} <span class="badge-new">new</span>`, dash, `<span class="mono">${esc(p.to)}</span>`]),
+      ...plan.remove.map((p) => [`${esc(p.name)} <span class="badge-rm">remove</span>`, `<span class="mono">${esc(p.from)}</span>`, dash]),
+    ];
+    html += `<h3>Pending <span class="muted">· checked ${esc(fmtAgo(plan.checked_at))}${plan.summary ? ` · ${esc(plan.summary)}` : ""}</span></h3>`;
+    if (plan.kernel_or_firmware?.length) {
+      html += `<div class="warn-box">${badge("warning", "Reboot")} Includes kernel/firmware/core packages (<span class="mono">${esc(plan.kernel_or_firmware.join(", "))}</span>); expect to reboot afterwards.</div>`;
+    }
+    if (plan.remove.length) {
+      html += `<div class="warn-box">${badge("warning", "Removes")} ${plural(plan.remove.length, "package")} will be removed. Check the list before upgrading.</div>`;
+    }
+    html += rows.length ? table(["Package", "Installed", "New"], rows) : `<div class="muted">Nothing to upgrade.</div>`;
+    if (plan.kept_back.length) html += `<div class="muted os-kept">Kept back: <span class="mono">${esc(plan.kept_back.join(", "))}</span></div>`;
+  } else {
+    html = `<div class="muted">Not checked yet. <b>Check for updates</b> runs <span class="mono">apt-get update</span> and previews the upgrade without changing anything.</div>`;
+  }
+  root.querySelector(".os-plan").innerHTML = html;
+
+  const job = st.job;
+  const jobEl = root.querySelector(".os-job");
+  if (!job) { jobEl.innerHTML = ""; return; }
+  const jobBadge = st.running ? badge("warning", "Running")
+    : job.status === "success" ? badge("good", "Succeeded")
+      : job.status === "failed" ? badge("critical", "Failed") : badge("critical", "Interrupted");
+  const prevLog = jobEl.querySelector(".os-log");
+  const stick = !prevLog || prevLog.scrollTop + prevLog.clientHeight >= prevLog.scrollHeight - 20;
+  const keepScroll = prevLog?.scrollTop;
+  jobEl.innerHTML = `<h3>${st.running ? "Current job" : "Last job"}: ${esc(job.action === "upgrade" ? "upgrade" : "check for updates")}</h3>` + kv([
+    ["Result", `${jobBadge} <span class="muted">${esc(job.step || "")}</span>`],
+    ["Started", esc(fmtTime(job.started))],
+    job.finished && ["Finished", `${esc(fmtTime(job.finished))} <span class="muted">(${fmtDuration(job.finished - job.started)})</span>`],
+    job.error && ["Error", esc(job.error)],
+  ]) + (st.log ? `<pre class="mono out os-log">${esc(st.log)}</pre>` : "");
+  const logEl = jobEl.querySelector(".os-log");
+  if (logEl) logEl.scrollTop = stick ? logEl.scrollHeight : keepScroll;
 }
 
 route();

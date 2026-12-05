@@ -209,6 +209,34 @@ later updates can come from the dashboard. The log of the last deploy is in
 `/var/lib/pimon-helper/deploy/deploy.log`, and `journalctl -u pimon-deploy`
 has it too. Rolling back means pushing a revert commit and deploying it.
 
+### OS updates from the dashboard
+
+The **OS updates** card shows each node's OS, kernel, pending package count and
+whether a reboot is needed. Its page has three buttons:
+
+- **Check for updates:** runs `apt-get update`, then a dry run of the upgrade
+  (`apt-get -s full-upgrade`). It lists every package that would be upgraded,
+  newly installed or removed, plus anything kept back. It warns when kernel or
+  firmware packages are included and when packages would be removed. Nothing
+  is changed.
+- **Upgrade N packages:** asks for a second click, then runs
+  `dpkg --configure -a` and `apt-get -y full-upgrade` non-interactively,
+  keeping any config files you have edited (`--force-confold`).
+- **Reboot:** asks for a second click, then reboots 5 seconds later. It is
+  highlighted when `/run/reboot-required` exists. The page waits for the node
+  to come back and confirms the new boot.
+
+Like deploys, check and upgrade run as their own systemd unit
+(`pimon-os.service`), with a live log on the page. An upgrade can restart
+services, pimon included; the page reconnects by itself. A reboot takes the
+node's services offline for a minute or two (on `pi-dns`, that includes DNS
+and this dashboard). A check or upgrade is refused while a pimon deploy is
+running, and vice versa for reboots.
+
+OS updates are on by default once `--enable-control` is set up. To turn them
+off, or to stop the dashboard rebooting a node, set this in `helper.yaml`:
+`os_updates: {enabled: false}` or `os_updates: {allow_reboot: false}`.
+
 ### Development
 
 ```bash
@@ -234,6 +262,8 @@ dashboard hides them.
 | hub | `/api/nodes/{name}/services/…` (same shape, plus `…/{svc}/unbound-records`), `GET /api/audit` | Basic; `PUT`/`POST` also need `X-Pimon-Request: 1` |
 | agent | `GET /api/v1/deploy`, `POST /api/v1/deploy/check`, `POST /api/v1/deploy/start` (`{"target_sha"}`) | admin token |
 | hub | `GET /api/nodes/{name}/deploy`, `POST …/deploy/check`, `POST …/deploy/start` | Basic + `X-Pimon-Request: 1` on `POST` |
+| agent | `GET /api/v1/os`, `POST /api/v1/os/actions/{refresh,upgrade,reboot}` | admin token |
+| hub | `GET /api/nodes/{name}/os`, `POST …/os/actions/{refresh,upgrade,reboot}` | Basic + `X-Pimon-Request: 1` on `POST` |
 
 ## Configuration reference
 
@@ -291,6 +321,10 @@ dashboard hides them.
 | `deploy.remote` / `deploy.branch` | `origin` / `main` | What "Check for updates" fetches |
 | `deploy.install` | inferred | `install.sh` argument lists; default from the roles installed |
 | `deploy.state_dir` | `/var/lib/pimon-helper/deploy` | Job state, last check and log |
+| `os_updates.enabled` | `true` | Show the OS updates card and allow apt from the dashboard |
+| `os_updates.mode` | `full-upgrade` | `full-upgrade` (Raspberry Pi OS advice) or `upgrade` (never adds/removes packages) |
+| `os_updates.allow_reboot` | `true` | Let the dashboard reboot the node |
+| `os_updates.state_dir` | `/var/lib/pimon-helper/os` | Job state, upgrade preview and log |
 
 ## Security notes
 

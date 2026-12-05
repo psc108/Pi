@@ -92,6 +92,20 @@ def parse_apt_upgradable(text: str) -> list[dict[str, str]]:
     return packages
 
 
+_APT_STATE_FILES = (Path("/var/lib/dpkg/status"), Path("/var/cache/apt/pkgcache.bin"))
+
+
+def _apt_stamp() -> tuple[float, ...]:
+    """Modification times of apt's cache and dpkg's database."""
+    out = []
+    for path in _APT_STATE_FILES:
+        try:
+            out.append(path.stat().st_mtime)
+        except OSError:
+            out.append(0.0)
+    return tuple(out)
+
+
 def parse_proc_wireless(text: str | None) -> list[dict[str, Any]]:
     """Parse /proc/net/wireless (link quality, signal dBm, noise dBm)."""
     out = []
@@ -138,6 +152,7 @@ class Sampler:
         self._metrics: dict[str, Any] = {}
         self._slow: dict[str, Any] = {}
         self._updates: dict[str, Any] = {"checked_at": None, "count": None}
+        self._apt_stamp = _apt_stamp()
 
     # ---- lifecycle -------------------------------------------------------
 
@@ -172,7 +187,16 @@ class Sampler:
         self._loop(self.sample_interval, self.sample_once)
 
     def _loop_slow(self) -> None:
-        self._loop(self.slow_interval, self.slow_once)
+        self._loop(self.slow_interval, self._slow_and_apt)
+
+    def _slow_and_apt(self) -> None:
+        self.slow_once()
+        # After `apt update` or an upgrade, refresh the pending list now rather
+        # than at the next hourly check.
+        stamp = _apt_stamp()
+        if stamp != self._apt_stamp and self._updates.get("checked_at") is not None:
+            self.updates_once()
+        self._apt_stamp = stamp
 
     def _loop_updates(self) -> None:
         # Run once soon after start, then on the long interval.
