@@ -26,4 +26,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# AF_NETLINK: validators list the network interfaces (getifaddrs), e.g.
+# unbound-checkconf resolving 'interface:' lines; without it they fail with
+# "Address family not supported by protocol".
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
