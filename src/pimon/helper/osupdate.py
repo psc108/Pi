@@ -145,10 +145,16 @@ def _unit_of(pid_dir: Path) -> str:
     for line in text.splitlines():
         if line.startswith("0::"):
             path = line[3:].rstrip("/")
-            leaf = path.rsplit("/", 1)[-1]
+            # The innermost .service/.scope, not the leaf: a unit may place
+            # its processes in sub-cgroups (systemd-udevd.service/udev).
+            parts = path.split("/")
+            unit = next(
+                (c for c in reversed(parts) if c.endswith((".service", ".scope"))),
+                parts[-1],
+            )
             if path == "/init.scope" or path.startswith("/system.slice/"):
-                return leaf
-            return f"user:{leaf}" if leaf else ""
+                return unit
+            return f"user:{unit}" if unit else ""
     return ""
 
 

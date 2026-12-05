@@ -1419,6 +1419,10 @@ const RESTART_IMPACT = [
   [/^(mariadb|mysql|postgresql.*)$/, "open database connections are dropped"],
   [/^squid$/, "open proxy connections are dropped"],
   [/^systemd \(PID 1\)$/, "re-executes systemd in place; services keep running"],
+  [/^systemd-journald$/, "logging restarts; nothing else is affected"],
+  [/^systemd-logind$/, "logins and open sessions keep working"],
+  [/^systemd-udevd$/, "device events pause for a moment"],
+  [/^systemd-timesyncd$/, "clock sync resumes straight away"],
 ];
 const restartImpact = (u) => RESTART_IMPACT.find(([re]) => re.test(unitName(u)))?.[1] || "";
 

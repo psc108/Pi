@@ -239,6 +239,13 @@ def proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         [OLD_SSL],
     )
     _proc(root, 2000, "python3", "/system.slice/pimon-agent.service", [OLD_SSL])
+    _proc(
+        root,
+        300,
+        "systemd-udevd",
+        "/system.slice/systemd-udevd.service/udev",
+        [OLD_SSL],
+    )
     (root / "self").mkdir()
     monkeypatch.setattr(osupdate, "PROC", root)
     return root
@@ -254,6 +261,7 @@ def test_find_stale_groups_by_unit(proc: Path) -> None:
         "user:session-3.scope",
         "user:dconf.service",
         "pimon-agent.service",
+        "systemd-udevd.service",
     }
     assert stale["squid.service"]["pids"] == [3106, 3110]
     assert stale["squid.service"]["commands"] == ["squid"]
@@ -264,7 +272,9 @@ def test_find_stale_groups_by_unit(proc: Path) -> None:
     assert not stale["user:session-3.scope"]["restartable"]
     assert not stale["user:dconf.service"]["restartable"]
     # restartable first
+    assert stale["systemd-udevd.service"]["restartable"]
     assert [e["restartable"] for e in osupdate.find_stale()] == [
+        True,
         True,
         True,
         True,
