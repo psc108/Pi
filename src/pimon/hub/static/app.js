@@ -1988,7 +1988,7 @@ async function renderStressPage(node) {
     ["CPU", `${r.cores} cores, max ${r.max_freq_mhz ?? "?"} MHz`],
     ["Memory", r.mem_total ? `${fmtBytes(r.mem_total)} usable <span class="muted">(99% = ${fmtBytes(r.mem_total * 0.99)})</span>` : dash],
     ["Storage", r.block_device ? `<span class="mono">${esc(r.block_device)}</span> <span class="muted">(target: busy 99% of the time)</span>` : dash],
-    ["Network", net.iface ? `<span class="mono">${esc(net.iface)}</span> ${net.wireless ? "Wi-Fi" : "wired"}${net.link_mbps ? `, ${net.link_mbps} Mbit/s link` : ""}${net.achievable_mbps ? ` <span class="muted">(${net.achievable_mbps} achievable over TCP)</span>` : net.wireless ? ` <span class="muted">(measured only: no rated rate on Wi-Fi)</span>` : ""}` : dash],
+    ["Network", net.iface ? `<span class="mono">${esc(net.iface)}</span> ${net.wireless ? "Wi-Fi" : "wired"}${net.link_mbps ? `, ${net.link_mbps} Mbit/s link` : ""}${net.max_link_mbps && net.link_mbps < net.max_link_mbps ? ` <span class="warn-text">(port supports ${net.max_link_mbps}: check cable/switch)</span>` : ""}${net.achievable_mbps ? ` <span class="muted">(${net.achievable_mbps} achievable over TCP)</span>` : net.wireless ? ` <span class="muted">(measured only: no rated rate on Wi-Fi)</span>` : ""}` : dash],
     ["Stops at", `${r.temp_limit_c}°C or under-voltage`],
   ]);
   const ratedEl = root.querySelector(".stz-rated");

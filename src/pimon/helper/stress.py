@@ -145,6 +145,22 @@ def _wifi_bitrate(iface: str) -> float | None:
     return None
 
 
+def _max_link_mbps(iface: str) -> int | None:
+    """Fastest speed the port supports (ethtool's "Supported link modes"), so
+    a link that came up slow against a switch is measured against what the
+    hardware can do rather than what it happened to negotiate."""
+    if not shutil.which("ethtool"):
+        return None
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        out = subprocess.run(
+            ["ethtool", iface], capture_output=True, text=True, timeout=5
+        ).stdout
+        m = re.search(r"Supported link modes:(.*?)\n\s*Supported pause", out, re.S)
+        speeds = [int(x) for x in re.findall(r"(\d+)base", m.group(1))] if m else []
+        return max(speeds, default=None)
+    return None
+
+
 def rated() -> dict[str, Any]:
     """The node's rated maxima, from the same sources as the node card."""
     revision = None
@@ -167,8 +183,11 @@ def rated() -> dict[str, Any]:
             speed = read_text(base / "speed")
             link = int(speed) if speed and speed.lstrip("-").isdigit() else -1
             net["link_mbps"] = link if link > 0 else None
+            port = _max_link_mbps(iface)
+            net["max_link_mbps"] = port
+            rate = max(port or 0, link)
             net["achievable_mbps"] = (
-                round(link * tcp_efficiency(mtu), 1) if link > 0 else None
+                round(rate * tcp_efficiency(mtu), 1) if rate > 0 else None
             )
     return {
         "model": read_text("/proc/device-tree/model"),
@@ -369,12 +388,20 @@ def network_result(
         }
     pct = round(100 * worst / achievable, 2) if worst is not None else None
     ok = pct is not None and pct >= 100 * TARGET
+    link, port = net.get("link_mbps"), net.get("max_link_mbps")
+    slow = bool(link and port and link < port)
     return {
         "status": "pass" if ok else "fail",
         "target": f">= {100 * TARGET:g}% of {achievable} Mbit/s achievable "
-        f"({net.get('link_mbps')} Mbit/s link, MTU {net.get('mtu')})",
+        f"({port or link} Mbit/s port, MTU {net.get('mtu')})",
         "achieved": ", ".join(f"{k} {v} Mbit/s" for k, v in results.items())
-        + (f" (worst {pct}%)" if pct is not None else ""),
+        + (f" (worst {pct}%)" if pct is not None else "")
+        + (
+            f"; link negotiated at only {link} Mbit/s: check the cable and "
+            "switch port"
+            if slow
+            else ""
+        ),
         "metrics": {**results, "worst_pct": pct, "achievable_mbps": achievable},
     }
 

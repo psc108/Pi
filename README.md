@@ -262,7 +262,7 @@ speed.
 | CPU | `stress-ng` on every core | each core ≥ 99% busy **and** the clock ≥ 99% of its maximum (throttling fails it) |
 | Memory | `stress-ng --vm`, written and verified | ≥ 99% of RAM in use, no verification errors |
 | Storage | `fio`: sequential and random read/write on the root disk | device busy ≥ 99% of the time (MB/s and IOPS reported) |
-| Network | `iperf3` to a peer, upload then download | ≥ 99% of the achievable TCP rate: link speed less protocol overhead, 941.5 Mbit/s on gigabit. Wi-Fi is measured only. |
+| Network | `iperf3` to a peer, upload then download | ≥ 99% of the achievable TCP rate for the port's fastest supported speed (from `ethtool`), less protocol overhead: 941.5 Mbit/s on gigabit. A link that negotiated lower (bad cable, switch setting) fails, with the reason shown. Wi-Fi is measured only. |
 | Burn-in | all of the above at once | each area as above; CPU on clock only, since the cores are shared |
 
 Throughout the run the page shows live CPU per core, clock, temperature,

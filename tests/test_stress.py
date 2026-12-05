@@ -333,3 +333,33 @@ def test_memory_freed_after_the_hold_does_not_count(
     res = tester.status()["job"]["results"]["memory"]
     assert res["status"] == "pass", res
     assert res["metrics"]["mean_used_pct"] == 99.5
+
+
+def test_network_is_rated_on_the_port_not_a_slow_negotiated_link() -> None:
+    """pi-dns1 came up at 10 Mbit/s on a misconfigured switch: 9.4 Mbit/s must
+    fail against the gigabit port, and say why."""
+    net = {"iface": "eth0", "wireless": False, "mtu": 1500, "link_mbps": 10,
+           "max_link_mbps": 1000, "achievable_mbps": 941.5}  # fmt: skip
+    res = network_result({"upload": 9.3, "download": 9.4}, net, None)
+    assert res["status"] == "fail"
+    assert "1000 Mbit/s port" in res["target"]
+    assert "negotiated at only 10 Mbit/s" in res["achieved"]
+
+
+def test_max_link_mbps_parses_ethtool(monkeypatch: pytest.MonkeyPatch) -> None:
+    out = """Settings for eth0:
+\tSupported ports: [ TP    MII ]
+\tSupported link modes:   10baseT/Half 10baseT/Full
+\t                        100baseT/Half 100baseT/Full
+\t                        1000baseT/Full
+\tSupported pause frame use: Symmetric Receive-only
+\tAdvertised link modes:  10baseT/Half 10baseT/Full
+\tSpeed: 10Mb/s
+"""
+    monkeypatch.setattr(stress.shutil, "which", lambda _: "/usr/sbin/ethtool")
+    monkeypatch.setattr(
+        stress.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, out, ""),
+    )
+    assert stress._max_link_mbps("eth0") == 1000
