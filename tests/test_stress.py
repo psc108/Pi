@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -297,9 +298,31 @@ def test_memory_is_topped_up_when_the_kernel_frees_some(
     monkeypatch.setattr(
         stress, "_meminfo", lambda: {"MemTotal": 4 * gib, "MemAvailable": next(reads)}
     )
-    (shims / "stress-ng").write_text('#!/bin/sh\necho "stress-ng $*"\nsleep 9\n')
-    tester.run_job(["memory"], 8, 0, None)
+    (shims / "stress-ng").write_text('#!/bin/sh\necho "stress-ng $*"\nsleep 21\n')
+    tester.run_job(["memory"], 20, 0, None)
     log = tester.status()["log"]
     assert "% in use, adding" in log
     assert log.count("$ stress-ng --vm 1 ") >= 1
     assert tester.status()["job"]["results"]["memory"]["metrics"]["stress_ng_rc"] == 0
+
+
+def test_memory_freed_after_the_hold_does_not_count(
+    tester: StressTester, shims: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Workers free their memory as they exit at the end of the hold; on
+    pi-dns1 that tail (84%, then 49%) failed an area that had held 99%."""
+    gib = 1 << 30
+    t0 = time.monotonic()
+    hold_end = 8 + stress.RAMP_S
+
+    def meminfo() -> dict[str, int]:
+        late = time.monotonic() - t0 > hold_end
+        avail = 2 * gib if late else int(4 * gib * 0.005)  # 50% vs 99.5% in use
+        return {"MemTotal": 4 * gib, "MemAvailable": avail}
+
+    monkeypatch.setattr(stress, "_meminfo", meminfo)
+    (shims / "stress-ng").write_text("#!/bin/sh\nsleep 13\n")  # outlives the hold
+    tester.run_job(["memory"], 8, 0, None)
+    res = tester.status()["job"]["results"]["memory"]
+    assert res["status"] == "pass", res
+    assert res["metrics"]["mean_used_pct"] == 99.5

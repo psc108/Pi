@@ -624,6 +624,11 @@ class StressTester:
                 save()
                 say(f"== {name}")
 
+            def wind_down() -> None:
+                """The hold is over: workers now exit and free what they held,
+                which must not count against the area's score."""
+                sampler.phase = f"{sampler.phase}:wind-down"
+
             def spawn(cmd: list[str]) -> subprocess.Popen:
                 say("$ " + " ".join(cmd))
                 p = subprocess.Popen(
@@ -698,7 +703,7 @@ class StressTester:
                         "--vm-keep", "--vm-locked", "--verify", "--timeout", f"{t}s",
                         "--metrics-brief"]  # fmt: skip
 
-            def memory_topper() -> tuple[Callable[[float], None], list]:
+            def memory_topper(t: int) -> tuple[Callable[[float], None], list]:
                 """Hold RAM at the target: the kernel answers the first fill by
                 swapping other processes out to zram and dropping cache, which
                 frees memory again, so keep adding to it for the whole hold."""
@@ -708,7 +713,10 @@ class StressTester:
                     mem = _meminfo()
                     total, avail = mem["MemTotal"], mem["MemAvailable"]
                     short = avail - int(total * (1 - TARGET)) + int(total * 0.002)
-                    if short < 16 << 20 or left < 8 or len(extra) >= 20:
+                    # Let the first fill finish before judging it, and add
+                    # nothing in the last seconds, when workers start exiting.
+                    settling = t - left < 6
+                    if settling or short < 16 << 20 or left < 8 or len(extra) >= 20:
                         return
                     say(
                         f"memory: {100 * (total - avail) / total:.2f}% in use, "
@@ -806,15 +814,17 @@ class StressTester:
                     phase(area)
                     if area == "cpu":
                         p = stress_cpu(t)
-                        wait(t + 5, p)
+                        wait(t, p)
+                        wind_down()
                         kill_all()
                         job["results"]["cpu"] = cpu_result(
                             sampler.window("cpu"), r["max_freq_mhz"]
                         )
                     elif area == "memory":
                         p = stress_vm(t, r["cores"])
-                        top_up, extra = memory_topper()
-                        wait(t + 30, p, every=top_up)
+                        top_up, extra = memory_topper(t)
+                        wait(t, p, every=top_up)
+                        wind_down()
                         rc = vm_rc(p, extra)
                         kill_all()
                         job["results"]["memory"] = memory_result(
@@ -876,8 +886,9 @@ class StressTester:
                             net_err = reachable()
                             if not net_err:
                                 net_p = iperf(t, "both")
-                        top_up, extra = memory_topper()
-                        wait(t + 10, *burn, every=top_up)
+                        top_up, extra = memory_topper(t)
+                        wait(t, *burn, every=top_up)
+                        wind_down()
                         rc = vm_rc(burn[1], extra)
                         win = sampler.window("burn-in")
                         res = {
