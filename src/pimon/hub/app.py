@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
 
 from pimon import __version__
 from pimon.hub.auth import BasicAuthMiddleware
@@ -18,6 +19,21 @@ from pimon.hub.poller import NodeState, Poller
 from pimon.hub.store import Store
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+
+class RevalidatingStaticFiles(StaticFiles):
+    """Make browsers revalidate the UI on every load (cheap 304 via ETag).
+
+    Without Cache-Control, browsers cache app.js heuristically and keep running
+    the old dashboard after an upgrade.
+    """
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
 MAX_HISTORY_MINUTES = 60 * 24 * 31
 
 
@@ -128,5 +144,5 @@ def create_app(
         }
 
     app.include_router(create_router(cfg, poller, store))
-    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="ui")
+    app.mount("/", RevalidatingStaticFiles(directory=STATIC_DIR, html=True), name="ui")
     return app

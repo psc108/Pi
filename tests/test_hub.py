@@ -160,6 +160,14 @@ def test_hub_api(tmp_path: Path) -> None:
         assert hist["series"]["cpu.percent"]
         assert client.get("/api/nodes/nope").status_code == 404
         assert client.get("/").status_code == 200
+        js = client.get("/app.js")
+        assert js.headers["cache-control"] == "no-cache"
+        assert (
+            client.get(
+                "/app.js", headers={"If-None-Match": js.headers["etag"]}
+            ).status_code
+            == 304
+        )
 
 
 def test_hub_basic_auth(tmp_path: Path) -> None:
