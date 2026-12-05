@@ -232,6 +232,32 @@ configure_firewall() {
     run ufw allow from "${src}" to any port "${port}" proto tcp comment "${comment}"
 }
 
+# Let the dashboard deploy updates from this checkout: git runs as the
+# checkout's owner, install.sh as root. Added once; never rewritten.
+add_deploy_config() {
+    local helper_cfg="$1" owner branch
+    if [[ -f "${helper_cfg}" ]] && grep -qE '^deploy:' "${helper_cfg}"; then
+        log "keeping deploy settings already in ${helper_cfg}"
+        return
+    fi
+    if [[ ! -d "${SRC_DIR}/.git" ]]; then
+        log "${SRC_DIR} is not a git checkout: dashboard deploys not configured"
+        return
+    fi
+    owner="$(stat -c %U "${SRC_DIR}")"
+    if [[ "${EUID}" -eq 0 ]]; then
+        branch="$(runuser -u "${owner}" -- git -C "${SRC_DIR}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    else
+        branch="$(git -C "${SRC_DIR}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    fi
+    [[ -n "${branch}" && "${branch}" != "HEAD" ]] || branch="main"
+    log "enabling dashboard deploys from ${SRC_DIR} (git as ${owner}, branch ${branch})"
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+        printf '\n# Added by install.sh --enable-control: dashboard deploys from this checkout\ndeploy:\n  repo: %s\n  user: %s\n  remote: origin\n  branch: %s\n' \
+            "${SRC_DIR}" "${owner}" "${branch}" >>"${helper_cfg}"
+    fi
+}
+
 # Service control: a socket-activated root helper the agent talks to over
 # /run/pimon/helper.sock, plus a separate admin token. Never overwrites an
 # existing helper.yaml or token.
@@ -245,6 +271,7 @@ install_control() {
         # root-owned: the agent (group pimon) may read it but never change it.
         run install -m 644 -o root -g root "${SCRIPT_DIR}/config/helper.yaml.example" "${helper_cfg}"
     fi
+    add_deploy_config "${helper_cfg}"
     if [[ -f "${agent_cfg}" ]] && grep -qE '^admin_token_file:' "${agent_cfg}"; then
         log "keeping admin_token_file already set in ${agent_cfg}"
     else

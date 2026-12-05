@@ -50,6 +50,10 @@ class RecordsBody(BaseModel):
     apply: ApplyMode = "reload"
 
 
+class DeployBody(BaseModel):
+    target_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 def require_csrf_header(request: Request) -> None:
     if request.headers.get(CSRF_HEADER) != "1":
         raise HTTPException(status_code=403, detail=f"missing {CSRF_HEADER} header")
@@ -96,7 +100,7 @@ class AgentControl:
                 )
             resp = await self.poller.client(node).request(
                 method,
-                f"/api/v1/services{path}",
+                f"/api/v1{path}",
                 json=body,
                 headers={"Authorization": f"Bearer {state.admin_token}"},
                 timeout=CONTROL_TIMEOUT_S,
@@ -181,11 +185,11 @@ def create_router(cfg: HubConfig, poller: Poller, store: Store) -> APIRouter:
 
     @router.get("/nodes/{name}/services")
     async def list_services(name: str) -> Any:
-        return await control.call(control.node(name), "GET", "")
+        return await control.call(control.node(name), "GET", "/services")
 
     @router.get("/nodes/{name}/services/{service}")
     async def describe(name: str, service: ServiceName) -> Any:
-        return await control.call(control.node(name), "GET", f"/{service}")
+        return await control.call(control.node(name), "GET", f"/services/{service}")
 
     @router.post(
         "/nodes/{name}/services/{service}/actions/{action}", dependencies=mutating
@@ -207,14 +211,14 @@ def create_router(cfg: HubConfig, poller: Poller, store: Store) -> APIRouter:
             label,
             state,
             "POST",
-            f"/{service}/actions/{action}",
+            f"/services/{service}/actions/{action}",
             payload,
         )
 
     @router.get("/nodes/{name}/services/{service}/files/{file_id}")
     async def read_file(name: str, service: ServiceName, file_id: FileId) -> Any:
         return await control.call(
-            control.node(name), "GET", f"/{service}/files/{file_id}"
+            control.node(name), "GET", f"/services/{service}/files/{file_id}"
         )
 
     @router.put(
@@ -235,14 +239,16 @@ def create_router(cfg: HubConfig, poller: Poller, store: Store) -> APIRouter:
             f"edit {file_id} ({body.apply})",
             state,
             "PUT",
-            f"/{service}/files/{file_id}",
+            f"/services/{service}/files/{file_id}",
             body.model_dump(),
         )
 
     @router.get("/nodes/{name}/services/{service}/unbound-records")
     async def read_records(name: str, service: ServiceName) -> Any:
         state = control.node(name)
-        f = await control.call(state, "GET", f"/{service}/files/{RECORDS_FILE}")
+        f = await control.call(
+            state, "GET", f"/services/{service}/files/{RECORDS_FILE}"
+        )
         try:
             records = parse(f["content"])
         except UnboundParseError as exc:
@@ -283,10 +289,32 @@ def create_router(cfg: HubConfig, poller: Poller, store: Store) -> APIRouter:
             f"edit records ({body.apply})",
             state,
             "PUT",
-            f"/{service}/files/{RECORDS_FILE}",
+            f"/services/{service}/files/{RECORDS_FILE}",
             payload,
         )
         return {**result, "records": body.records.model_dump()}
+
+    @router.get("/nodes/{name}/deploy")
+    async def deploy_status(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/deploy")
+
+    @router.post("/nodes/{name}/deploy/check", dependencies=mutating)
+    async def deploy_check(name: str) -> Any:
+        return await control.call(control.node(name), "POST", "/deploy/check")
+
+    @router.post("/nodes/{name}/deploy/start", dependencies=mutating)
+    async def deploy_start(request: Request, name: str, body: DeployBody) -> Any:
+        state = control.node(name)
+        return await audited(
+            request,
+            name,
+            "pimon",
+            f"deploy {body.target_sha[:12]}",
+            state,
+            "POST",
+            "/deploy/start",
+            body.model_dump(),
+        )
 
     @router.get("/audit")
     async def audit(

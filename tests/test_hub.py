@@ -380,3 +380,38 @@ def test_control_unparseable_records(tmp_path: Path) -> None:
             assert r.json()["detail"]["line"] == 2
     finally:
         RECORDS_TEXT = original
+
+
+def test_deploy_proxy_csrf_and_audit(tmp_path: Path) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path in ("/api/v1/metrics", "/api/v1/info"):
+            return httpx.Response(200, json={**SNAPSHOT, "timestamp": time.time()})
+        seen.append(request)
+        if request.url.path == "/api/v1/deploy":
+            return httpx.Response(200, json={"configured": True, "running": False})
+        if request.url.path == "/api/v1/deploy/start":
+            return httpx.Response(200, json={"status": "starting"})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    app = create_app(_control_config(tmp_path), transport=httpx.MockTransport(handler))
+    h = _basic()
+    sha = "b" * 40
+    with TestClient(app) as client:
+        assert client.get("/api/nodes/pi1/deploy", headers=h).json()["configured"]
+        r = client.post(
+            "/api/nodes/pi1/deploy/start", headers=h, json={"target_sha": sha}
+        )
+        assert r.status_code == 403
+        r = client.post(
+            "/api/nodes/pi1/deploy/start",
+            headers={**h, "X-Pimon-Request": "1"},
+            json={"target_sha": sha},
+        )
+        assert r.status_code == 200
+        assert seen[-1].url.path == "/api/v1/deploy/start"
+        audit = client.get("/api/audit?node=pi1&service=pimon", headers=h).json()
+        assert [(e["action"], e["ok"]) for e in audit["entries"]] == [
+            (f"deploy {sha[:12]}", True)
+        ]

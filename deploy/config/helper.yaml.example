@@ -26,3 +26,13 @@ services:
   #   config_files:
   #     site: /etc/nginx/sites-available/default
   #   validate_command: ["nginx", "-t"]
+
+# Dashboard deploys ("pimon updates" card): fetch this checkout from git and
+# re-run install.sh for the roles installed here. install.sh --enable-control
+# adds this section for the checkout it was run from.
+# deploy:
+#   repo: /home/scottp/Pi        # git runs here as `user`, never as root
+#   user: scottp
+#   remote: origin
+#   branch: main
+#   # install: [["--role", "agent", "--enable-control"], ["--role", "hub"]]  # default: inferred

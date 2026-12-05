@@ -16,7 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pimon.helper.config import HelperConfig, ServiceConfig
+from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, ServiceConfig
+from pimon.helper.deploy import Deployer
 from pimon.helper.protocol import HelperError
 
 log = logging.getLogger(__name__)
@@ -126,10 +127,15 @@ class Helper:
         cfg: HelperConfig,
         runner: Runner = run_command,
         sleep: Callable[[float], None] = time.sleep,
+        config_path: Path = DEFAULT_CONFIG_PATH,
+        deployer: Deployer | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
         self._sleep = sleep
+        if deployer is None and cfg.deploy is not None:
+            deployer = Deployer(cfg.deploy, runner, config_path)
+        self.deployer = deployer
 
     # ------------------------------------------------------------ dispatch
 
@@ -144,6 +150,9 @@ class Helper:
                 "action": self._op_action,
                 "read_file": self._op_read_file,
                 "write_file": self._op_write_file,
+                "deploy_status": self._op_deploy_status,
+                "deploy_check": self._op_deploy_check,
+                "deploy_start": self._op_deploy_start,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -432,6 +441,30 @@ class Helper:
             "validation": validation,
             "applied": applied,
         }
+
+    # ------------------------------------------------------------ deploy
+
+    def _deploy(self) -> Deployer:
+        if self.deployer is None:
+            raise HelperError(
+                "not_found", "deploy is not configured in helper.yaml on this node"
+            )
+        return self.deployer
+
+    def _op_deploy_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self.deployer is None:
+            return {"configured": False}
+        return self.deployer.status()
+
+    def _op_deploy_check(self, _: dict[str, Any]) -> dict[str, Any]:
+        deployer = self._deploy()
+        with self._lock():
+            return deployer.check()
+
+    def _op_deploy_start(self, request: dict[str, Any]) -> dict[str, Any]:
+        deployer = self._deploy()
+        with self._lock():
+            return deployer.start(request.get("target"))
 
     # ------------------------------------------------------------ write path
 

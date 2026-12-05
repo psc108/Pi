@@ -200,3 +200,12 @@ input[type="text"], input[type="number"], select {
 .form-table input[type="number"] { width: 90px; }
 .rec-section .add { margin-top: 8px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* pimon updates */
+.upd-info { margin-bottom: 10px; }
+.upd-pending:empty, .upd-job:empty { display: none; }
+.upd-pending, .upd-job { margin-top: 14px; }
+.upd-pending .warn-box { margin-bottom: 10px; }
+.upd-files { margin-top: 8px; }
+.upd-log { max-height: 420px; }
+.upd-job .reload { margin-top: 10px; }

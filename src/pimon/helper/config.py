@@ -18,6 +18,8 @@ from pimon.common import ConfigError, load_yaml
 DEFAULT_CONFIG_PATH = Path("/etc/pimon/helper.yaml")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _UNIT_RE = re.compile(r"^[A-Za-z0-9:_.@-]{1,128}\.service$")
+_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 
 
 class ServiceConfig(BaseModel):
@@ -74,6 +76,50 @@ class ServiceConfig(BaseModel):
         return self.reload_command or ["systemctl", "reload", self.unit]
 
 
+class DeployConfig(BaseModel):
+    """Self-update of pimon from a git checkout on the node."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Checkout to deploy from. git runs here as `user` (the owner), never root.
+    repo: Path
+    user: str
+    remote: str = "origin"
+    branch: str = "main"
+    # install.sh argument lists, run as root in order. Default: inferred from
+    # what is installed (agent.yaml -> agent with control, hub.yaml -> hub).
+    install: list[list[str]] | None = None
+    state_dir: Path = Path("/var/lib/pimon-helper/deploy")
+
+    @field_validator("repo", "state_dir")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+    @field_validator("user")
+    @classmethod
+    def _user(cls, v: str) -> str:
+        if not _USER_RE.match(v):
+            raise ValueError("user must be a valid Unix user name")
+        return v
+
+    @field_validator("remote", "branch")
+    @classmethod
+    def _ref(cls, v: str) -> str:
+        if not _REF_RE.match(v) or ".." in v or v.endswith((".", "/", ".lock")):
+            raise ValueError(f"invalid git remote/branch name {v!r}")
+        return v
+
+    @field_validator("install")
+    @classmethod
+    def _install(cls, v: list[list[str]] | None) -> list[list[str]] | None:
+        if v is not None and not all(step and all(a for a in step) for step in v):
+            raise ValueError("install must be a list of non-empty argument lists")
+        return v
+
+
 class HelperConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -83,6 +129,7 @@ class HelperConfig(BaseModel):
     backups_keep: int = Field(default=20, ge=1, le=1000)
     max_file_bytes: int = Field(default=256 * 1024, ge=1024, le=1024 * 1024)
     services: dict[str, ServiceConfig] = Field(default_factory=dict)
+    deploy: DeployConfig | None = None
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

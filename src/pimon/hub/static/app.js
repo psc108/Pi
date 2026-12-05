@@ -104,9 +104,11 @@ function route() {
   clearTimeout(pollTimer);
   hideTooltip();
   const sm = hash.match(/^#\/node\/([^/]+)\/service\/([a-z0-9_-]+)$/);
+  const um = hash.match(/^#\/node\/([^/]+)\/updates$/);
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
-    : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
+    : um ? { kind: "updates", name: decodeURIComponent(um[1]) }
+      : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
   svcCards.node = null;
   chartState.clear();
   lastHistoryFetch = 0;
@@ -123,6 +125,7 @@ async function tick() {
   try {
     if (current.kind === "fleet") await renderFleet();
     else if (current.kind === "service") await renderServicePage(current.name, current.svc);
+    else if (current.kind === "updates") await renderUpdatesPage(current.name);
     else await renderNode(current.name);
     $("#last-refresh").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (err) {
@@ -1123,10 +1126,15 @@ async function renderServiceCards(node) {
   svcCards.loading = true;
   svcCards.lastFetch = Date.now();
   try {
-    const list = await apiSend("GET", `/api/nodes/${enc(node)}/services`);
+    const [list, deploy] = await Promise.all([
+      apiSend("GET", `/api/nodes/${enc(node)}/services`),
+      // Older agents have no deploy API; just leave the card out.
+      apiSend("GET", `/api/nodes/${enc(node)}/deploy`).catch(() => null),
+    ]);
     if (current?.kind !== "node" || current.name !== node) return;
-    root.innerHTML = list.services.length
-      ? `<h3>Services</h3><div class="svc-cards">${list.services.map((s) => serviceCard(node, s)).join("")}</div>` : "";
+    const cards = list.services.map((s) => serviceCard(node, s));
+    if (deploy?.configured) cards.push(updatesCard(node, deploy));
+    root.innerHTML = cards.length ? `<h3>Management</h3><div class="svc-cards">${cards.join("")}</div>` : "";
   } catch (err) {
     if (current?.kind === "node" && current.name === node) {
       root.innerHTML = `<h3>Services</h3><div class="error-box">${esc(err.message)}</div>`;
@@ -1161,6 +1169,218 @@ function showLeaveWarning() {
   el.querySelector(".stay").addEventListener("click", () => { el.innerHTML = ""; leaveTarget = null; });
   el.querySelector(".leave").addEventListener("click", () => { el.innerHTML = ""; location.hash = leaveTarget || "#/"; });
   el.scrollIntoView({ block: "nearest" });
+}
+
+// -------- pimon updates (deploy from git)
+
+const PAGE_LOADED = Date.now() / 1000;
+const upd = { node: null, check: null, status: null, deploying: false };
+
+const shortSha = (sha) => (sha || "").slice(0, 7);
+
+// The cached check only describes the checkout it was made against.
+function relevantCheck(st) {
+  const chk = upd.check || st.last_check;
+  if (!chk || !st.head) return null;
+  return chk.head?.sha === st.head.sha || chk.remote?.sha === st.head.sha ? chk : null;
+}
+
+// A check made before the last deploy is "stale": it still tells us we're up
+// to date, but its commit list and can_deploy no longer apply.
+const isStale = (st, chk) => !!chk && chk.head?.sha !== st.head?.sha;
+const canDeploy = (st, chk) => !!chk && !isStale(st, chk) && chk.can_deploy && !st.dirty?.length && !st.running;
+
+function deployState(st) {
+  if (st.running) return ["warning", "Deploying…"];
+  const job = st.job;
+  if (job && (job.status === "starting" || job.status === "running")) return ["critical", "Deploy interrupted"];
+  const chk = relevantCheck(st);
+  if (job?.status === "failed" && (!chk || job.started >= chk.checked_at)) return ["critical", "Last deploy failed"];
+  if (chk) {
+    if (chk.remote?.sha === st.head?.sha || chk.behind === 0) return ["good", "Up to date"];
+    return ["warning", `${chk.behind} new commit${chk.behind > 1 ? "s" : ""}`];
+  }
+  return ["offline", "Not checked"];
+}
+
+function updatesCard(node, st) {
+  const [kind, label] = deployState(st);
+  const chk = relevantCheck(st);
+  return `<a class="card svc-card" href="#/node/${enc(node)}/updates">
+    <div class="card-head"><span class="name">pimon updates</span><span class="muted mono">${esc(`${st.remote}/${st.branch}`)}</span></div>
+    <div class="svc-card-row">${badge(kind, label)}<span class="muted mono">${esc(shortSha(st.head?.sha))}</span></div>
+    <div class="svc-card-foot muted"><span>${esc(chk ? `checked ${fmtAgo(chk.checked_at)}` : "Deploy pimon from git")}</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
+function ensureUpdatesLayout(node) {
+  if ($("#upd-root")?.dataset.node === node) return;
+  view.innerHTML = `<div id="upd-root" data-node="${esc(node)}">
+    <section class="panel wide">
+      <div class="svc-head">
+        <h2>pimon updates</h2><span class="muted mono upd-where"></span>
+        <span class="upd-status"></span><span class="spacer"></span>
+        <div class="svc-actions">
+          <button type="button" class="btn upd-check">Check for updates</button>
+          <button type="button" class="btn primary upd-deploy" disabled>Deploy</button>
+        </div>
+      </div>
+      <div class="upd-info"></div>
+      <div class="svc-result upd-result" role="status" aria-live="polite"></div>
+      <div class="upd-pending"></div>
+      <div class="upd-job"></div>
+    </section>
+  </div>`;
+  upd.node = node;
+  upd.check = null;
+  upd.status = null;
+  upd.deploying = false;
+  const root = $("#upd-root");
+  root.querySelector(".upd-check").addEventListener("click", () => checkUpdates(node));
+  root.querySelector(".upd-deploy").addEventListener("click", (ev) => {
+    const chk = upd.status && relevantCheck(upd.status);
+    if (canDeploy(upd.status, chk)) confirmClick(ev.currentTarget, () => startDeploy(node, chk.remote.sha));
+  });
+}
+
+function setUpdResult(kind, msg, extra) {
+  const el = $("#upd-root .upd-result");
+  if (!el) return;
+  const cls = { good: "ok-box", pending: "info-box", critical: "error-box", warning: "warn-box" }[kind];
+  const label = { good: "Done", critical: "Failed", warning: "Check" }[kind];
+  const out = typeof extra === "string" ? extra : extra?.output;
+  el.innerHTML = `<div class="${cls}">${label ? badge(kind, label) + " " : ""}<span class="msg">${esc(msg)}</span>${out ? `<details open><summary>Output</summary><pre class="mono out">${esc(out)}</pre></details>` : ""}</div>`;
+}
+
+function setUpdBusy(busy) {
+  $("#upd-root")?.querySelectorAll(".svc-actions button").forEach((b) => { b.disabled = busy; });
+}
+
+async function checkUpdates(node) {
+  setUpdBusy(true);
+  setUpdResult("pending", "Fetching from git…");
+  try {
+    upd.check = await apiSend("POST", `/api/nodes/${enc(node)}/deploy/check`);
+    const c = upd.check;
+    setUpdResult(c.can_deploy ? "good" : c.behind === 0 && !c.ahead && !c.dirty.length ? "good" : "warning",
+      c.can_deploy ? `${c.behind} new commit${c.behind > 1 ? "s" : ""} on ${c.remote.sha.slice(0, 7)}. Review below, then deploy.`
+        : c.blocked_reason === "already up to date" ? "Already up to date." : `Can't deploy: ${c.blocked_reason}.`);
+  } catch (err) {
+    setUpdResult("critical", err.message, err.detail);
+  } finally {
+    setUpdBusy(false);
+    clearTimeout(pollTimer);
+    tick();
+  }
+}
+
+async function startDeploy(node, sha) {
+  setUpdBusy(true);
+  setUpdResult("pending", `Starting deploy of ${shortSha(sha)}…`);
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/deploy/start`, { target_sha: sha });
+    upd.deploying = true;
+    setUpdResult("pending", `Deploying ${shortSha(sha)}. pimon-agent and pimon-hub restart during this; the page reconnects by itself.`);
+  } catch (err) {
+    setUpdResult("critical", err.message, err.detail);
+  } finally {
+    clearTimeout(pollTimer);
+    tick();
+  }
+}
+
+async function renderUpdatesPage(node) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / updates`);
+  ensureUpdatesLayout(node);
+  let st;
+  try {
+    st = await apiSend("GET", `/api/nodes/${enc(node)}/deploy`);
+  } catch (err) {
+    if (upd.deploying || upd.status?.running) {
+      // The agent and hub restart mid-deploy: keep polling quietly.
+      setUpdResult("pending", "pimon is restarting as part of the deploy; reconnecting…");
+      pollInterval = 2000;
+      return;
+    }
+    throw err;
+  }
+  if (upd.node !== node) return;
+  const wasRunning = upd.deploying || upd.status?.running;
+  upd.status = st;
+  pollInterval = st.running ? 2000 : 5000;
+  const root = $("#upd-root");
+  if (!st.configured) {
+    root.querySelector(".upd-info").innerHTML = `<div class="muted">Deploys are not configured on this node. Re-run <span class="mono">sudo deploy/install.sh --role agent --enable-control</span> from the git checkout to add them.</div>`;
+    root.querySelectorAll(".svc-actions button").forEach((b) => { b.disabled = true; });
+    return;
+  }
+  if (wasRunning && !st.running) {
+    upd.deploying = false;
+    upd.check = null;
+    const job = st.job || {};
+    if (job.status === "success") {
+      const hubUpdated = (st.install || []).some((a) => a.includes("hub"));
+      setUpdResult("good", `Deployed ${shortSha(job.target)}.${hubUpdated ? " Reload the page to load the new dashboard." : ""}`);
+    } else {
+      setUpdResult("critical", `Deploy failed at “${job.step}”: ${job.error || "see the log below"}.`);
+    }
+  }
+
+  const [kind, label] = deployState(st);
+  root.querySelector(".upd-where").textContent = `${st.repo} · ${st.remote}/${st.branch}`;
+  root.querySelector(".upd-status").innerHTML = badge(kind, label);
+
+  const chk = relevantCheck(st);
+  root.querySelector(".upd-info").innerHTML = kv([
+    ["Installed commit", st.head ? `<span class="mono">${esc(shortSha(st.head.sha))}</span> ${esc(st.head.subject)} <span class="muted">· ${esc(fmtTime(st.head.date))}</span>` : `<span class="muted">${esc(st.repo_error || dash)}</span>`],
+    ["Local changes", st.dirty?.length ? badge("warning", `${st.dirty.length} modified`) + ` <span class="mono">${esc(st.dirty.join(", "))}</span>` : badge("good", "None")],
+    ["Deploy runs", (st.install || []).map((a) => `<span class="mono">install.sh ${esc(a.join(" "))}</span>`).join("<br>") || dash],
+    ["git runs as", `<span class="mono">${esc(st.user)}</span> (install.sh as root)`],
+    ["Last checked", chk ? esc(fmtAgo(chk.checked_at)) : "Not yet"],
+  ]);
+
+  const deployBtn = root.querySelector(".upd-deploy");
+  if (!deployBtn.dataset.armed) {
+    const ok = canDeploy(st, chk);
+    deployBtn.disabled = !ok;
+    deployBtn.textContent = ok ? `Deploy ${shortSha(chk.remote.sha)}` : "Deploy";
+  }
+  root.querySelector(".upd-check").disabled = st.running;
+
+  let pending = "";
+  if (chk && !isStale(st, chk) && chk.behind > 0) {
+    pending = `<h3>New on ${esc(st.remote)}/${esc(st.branch)} (${chk.behind})</h3>` +
+      table(["Commit", "Subject", "Author", "Date"], chk.commits.map((c) => [
+        `<span class="mono">${esc(shortSha(c.sha))}</span>`, esc(c.subject), esc(c.author), esc(fmtTime(c.date)),
+      ])) +
+      `<details class="upd-files"><summary>${chk.files.length} changed file${chk.files.length === 1 ? "" : "s"}</summary>` +
+      table(["", "File"], chk.files.map((f) => [`<span class="mono">${esc(f.status)}</span>`, `<span class="mono">${esc(f.path)}</span>`])) + `</details>`;
+    if (!chk.can_deploy) pending = `<div class="warn-box">${badge("warning", "Blocked")} ${esc(chk.blocked_reason)}.</div>` + pending;
+  }
+  root.querySelector(".upd-pending").innerHTML = pending;
+
+  const job = st.job;
+  const jobEl = root.querySelector(".upd-job");
+  if (!job) { jobEl.innerHTML = ""; return; }
+  const jobBadge = st.running ? badge("warning", "Running")
+    : job.status === "success" ? badge("good", "Succeeded")
+      : job.status === "failed" ? badge("critical", "Failed") : badge("critical", "Interrupted");
+  const prevLog = jobEl.querySelector(".upd-log");
+  const stick = !prevLog || prevLog.scrollTop + prevLog.clientHeight >= prevLog.scrollHeight - 20;
+  const keepScroll = prevLog?.scrollTop;
+  jobEl.innerHTML = `<h3>${st.running ? "Current deploy" : "Last deploy"}</h3>` + kv([
+    ["Result", `${jobBadge} <span class="muted">${esc(job.step || "")}</span>`],
+    ["Commit", `<span class="mono">${esc(shortSha(job.from))} → ${esc(shortSha(job.target))}</span>`],
+    ["Started", esc(fmtTime(job.started))],
+    job.finished && ["Finished", `${esc(fmtTime(job.finished))} <span class="muted">(${fmtDuration(job.finished - job.started)})</span>`],
+    job.error && ["Error", esc(job.error)],
+  ]) + (st.log ? `<pre class="mono out upd-log">${esc(st.log)}</pre>` : "");
+  const logEl = jobEl.querySelector(".upd-log");
+  if (logEl) logEl.scrollTop = stick ? logEl.scrollHeight : keepScroll;
+  if (job.status === "success" && job.finished > PAGE_LOADED && (st.install || []).some((a) => a.includes("hub")) && !jobEl.querySelector(".reload")) {
+    jobEl.insertAdjacentHTML("beforeend", `<button type="button" class="btn primary reload">Reload dashboard</button>`);
+    jobEl.querySelector(".reload").addEventListener("click", () => location.reload());
+  }
 }
 
 route();

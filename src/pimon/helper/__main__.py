@@ -100,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
         "list_services",
         "describe",
         "read_file",
+        "deploy_status",
     ):
         log.info(
             "request from uid %s: op=%s service=%s action=%s file=%s apply=%s",
@@ -110,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
             request.get("file"),
             request.get("apply"),
         )
-    resp = Helper(cfg).handle(request)
+    resp = Helper(cfg, config_path=args.config).handle(request)
     if not resp["ok"]:
         log.warning("request failed: %s: %s", resp["code"], resp["message"])
     _respond(resp)

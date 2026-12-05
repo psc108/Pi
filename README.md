@@ -179,6 +179,36 @@ To manage another service, add it to `/etc/pimon/helper.yaml` with
 `kind: generic`, its unit, its config files and a `validate_command`. It gets
 start/stop/restart/reload and raw editing.
 
+### Deploying updates from the dashboard
+
+The node page's **Management** row has a **pimon updates** card next to the
+service cards. Its page has two buttons:
+
+- **Check for updates:** runs `git fetch` in the node's checkout, then lists the
+  new commits and changed files.
+- **Deploy &lt;sha&gt;:** asks for a second click, then:
+  1. Fast-forwards the checkout to exactly that commit (as the checkout's owner).
+  2. Re-runs `install.sh` as root for the roles this node has:
+     `--role agent --enable-control` if `/etc/pimon/agent.yaml` exists, then
+     `--role hub` if `/etc/pimon/hub.yaml` exists.
+
+The deploy runs as its own systemd unit (`pimon-deploy.service`), so it
+survives `pimon-agent` and `pimon-hub` restarting. The page shows the live log
+and reconnects by itself. Nobody is asked for a password: git runs as the
+checkout owner (`systemd-run --uid`) and the root helper runs `install.sh`.
+
+A deploy is refused, with the reason shown, when:
+
+- the checkout has uncommitted changes to tracked files,
+- the checkout has local commits that are not on the remote branch, or
+- the target commit is not on the remote branch.
+
+`install.sh --enable-control` adds the `deploy:` section to `helper.yaml` for
+the checkout it is run from. Run it once by hand after pulling this version;
+later updates can come from the dashboard. The log of the last deploy is in
+`/var/lib/pimon-helper/deploy/deploy.log`, and `journalctl -u pimon-deploy`
+has it too. Rolling back means pushing a revert commit and deploying it.
+
 ### Development
 
 ```bash
@@ -202,6 +232,8 @@ dashboard hides them.
 | hub | `GET /api/docs`: OpenAPI UI | Basic (if `auth` set) |
 | agent | `GET /api/v1/services[/{name}]`, `POST …/{name}/actions/{action}`, `GET`/`PUT …/{name}/files/{id}` | `Authorization: Bearer <admin token>` |
 | hub | `/api/nodes/{name}/services/…` (same shape, plus `…/{svc}/unbound-records`), `GET /api/audit` | Basic; `PUT`/`POST` also need `X-Pimon-Request: 1` |
+| agent | `GET /api/v1/deploy`, `POST /api/v1/deploy/check`, `POST /api/v1/deploy/start` (`{"target_sha"}`) | admin token |
+| hub | `GET /api/nodes/{name}/deploy`, `POST …/deploy/check`, `POST …/deploy/start` | Basic + `X-Pimon-Request: 1` on `POST` |
 
 ## Configuration reference
 
@@ -254,6 +286,11 @@ dashboard hides them.
 | `services.<name>.reload_command` | `systemctl reload <unit>` | Used for "reload" |
 | `services.<name>.control_command` | `unbound-control` | For flush and stats |
 | `services.<name>.settle_s` | `2` | How long the unit must stay active after a change |
+| `deploy.repo` | n/a | git checkout to deploy from (e.g. `/home/scottp/Pi`) |
+| `deploy.user` | n/a | Checkout owner; git runs as this user, never root |
+| `deploy.remote` / `deploy.branch` | `origin` / `main` | What "Check for updates" fetches |
+| `deploy.install` | inferred | `install.sh` argument lists; default from the roles installed |
+| `deploy.state_dir` | `/var/lib/pimon-helper/deploy` | Job state, last check and log |
 
 ## Security notes
 
@@ -278,6 +315,11 @@ dashboard hides them.
   network. Anyone with the admin token and dashboard login can rewrite
   unbound's config, so treat both as you would DNS-server admin rights. Over
   anything but a trusted LAN, use TLS between hub and agent.
+- **Dashboard deploys run whatever is on the deploy branch as root** on each
+  node where `deploy:` is configured. Push access to that branch, or the
+  dashboard login plus an admin token, is therefore root on those Pis. Protect
+  the branch on GitHub, and remove the `deploy:` section from `helper.yaml` on
+  any node that should only be updated by hand.
 
 ## Capacity
 

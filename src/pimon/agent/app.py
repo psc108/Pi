@@ -31,6 +31,10 @@ class ActionRequest(BaseModel):
     zone: str | None = Field(default=None, max_length=253)
 
 
+class DeployRequest(BaseModel):
+    target_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class WriteRequest(BaseModel):
     content: str = Field(max_length=1024 * 1024)
     expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -149,5 +153,19 @@ def create_app(
                 "apply": body.apply,
             }
         )
+
+    @app.get("/api/v1/deploy", dependencies=admin)
+    def deploy_status() -> Any:
+        return call({"op": "deploy_status"})
+
+    @app.post("/api/v1/deploy/check", dependencies=admin)
+    def deploy_check() -> Any:
+        log.info("deploy: check for updates requested")
+        return call({"op": "deploy_check"})
+
+    @app.post("/api/v1/deploy/start", dependencies=admin)
+    def deploy_start(body: DeployRequest) -> Any:
+        log.info("deploy: start %s requested", body.target_sha[:12])
+        return call({"op": "deploy_start", "target": body.target_sha})
 
     return app
