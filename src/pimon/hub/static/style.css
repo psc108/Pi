@@ -148,6 +148,15 @@ td.k { color: var(--text-secondary); width: 38%; }
 
 /* service control */
 #node-services { display: grid; gap: 14px; margin-bottom: 18px; }
+#node-services > h3 { margin: 0 0 -6px; }
+.svc-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 340px)); gap: 12px; }
+.svc-card { padding: 12px 14px; }
+.svc-card-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; font-size: 13px; }
+.svc-card-foot { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.svc-card .go { color: var(--text-primary); font-weight: 600; white-space: nowrap; }
+#svc-leave:empty { display: none; }
+#svc-leave { margin-bottom: 14px; }
+#svc-leave .btn { margin-left: 6px; }
 #node-services:empty, .svc-error:empty { display: none; }
 .service.busy { opacity: .85; }
 .svc-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }

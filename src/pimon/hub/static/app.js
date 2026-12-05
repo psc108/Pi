@@ -86,24 +86,43 @@ async function api(path) {
 
 let pollTimer = null;
 let pollInterval = 5000;
-let current = null; // { kind: "fleet" } | { kind: "node", name }
+let current = null; // { kind: "fleet" } | { kind: "node", name } | { kind: "service", name, svc }
+let leaveTarget = null;
+
+const hasUnsavedEdits = () => [...document.querySelectorAll("#svc-root .dirty")].some((d) => d.textContent);
 
 function route() {
+  const hash = location.hash || "#/";
+  if (current?.kind === "service" && hasUnsavedEdits() && hash !== leaveTarget) {
+    // Put the URL back and ask on the page rather than with a blocking dialog.
+    leaveTarget = hash;
+    history.replaceState(null, "", `#/node/${encodeURIComponent(current.name)}/service/${current.svc}`);
+    showLeaveWarning();
+    return;
+  }
+  leaveTarget = null;
   clearTimeout(pollTimer);
   hideTooltip();
-  const m = location.hash.match(/^#\/node\/(.+)$/);
-  current = m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
+  const sm = hash.match(/^#\/node\/([^/]+)\/service\/([a-z0-9_-]+)$/);
+  const m = hash.match(/^#\/node\/([^/]+)$/);
+  current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
+    : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
+  svcCards.node = null;
   chartState.clear();
   lastHistoryFetch = 0;
   view.innerHTML = "";
   tick();
 }
 window.addEventListener("hashchange", route);
+window.addEventListener("beforeunload", (ev) => {
+  if (current?.kind === "service" && hasUnsavedEdits()) { ev.preventDefault(); ev.returnValue = ""; }
+});
 
 async function tick() {
   const token = current;
   try {
     if (current.kind === "fleet") await renderFleet();
+    else if (current.kind === "service") await renderServicePage(current.name, current.svc);
     else await renderNode(current.name);
     $("#last-refresh").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (err) {
@@ -372,7 +391,6 @@ function ensureNodeLayout(name) {
     tick();
   }));
   for (const c of CHARTS) chartState.set(c.id, { spec: c, data: null, el: $(`#chart-${c.id}`), hovering: false });
-  resetServices(name);
 }
 
 let lastHistoryFetch = 0;
@@ -391,7 +409,7 @@ async function renderNode(name) {
   $("#node-error").innerHTML = s.last_error ? `<div class="error-box"><b>Agent unreachable:</b> ${esc(s.last_error)}</div>` : "";
   $("#node-services").hidden = !s.control;
   // Not awaited: a slow helper call must not hold up the metrics refresh.
-  if (s.control) refreshServices(name);
+  if (s.control) renderServiceCards(name);
 
   // History is coarser than live data; refresh it at most every other poll.
   if (Date.now() - lastHistoryFetch > pollInterval * 2 - 100) {
@@ -529,7 +547,8 @@ function nodePanels(info, m) {
 // the 5 s metrics refresh never wipes an editor the user is typing in.
 
 const SVC_REFRESH_MS = 10000;
-const svc = { node: null, lastFetch: 0, loading: false, items: new Map() };
+const svc = { node: null, only: null, lastFetch: 0, loading: false, items: new Map() };
+const svcCards = { node: null, lastFetch: 0, loading: false };
 const enc = encodeURIComponent;
 
 const ACTION_LABEL = {
@@ -618,8 +637,9 @@ async function apiSend(method, path, body) {
 
 // -------- state and layout
 
-function resetServices(name) {
+function resetServices(name, only = null) {
   svc.node = name;
+  svc.only = only;
   svc.lastFetch = 0;
   svc.loading = false;
   svc.items.clear();
@@ -640,9 +660,10 @@ async function refreshServices(node, force = false) {
   try {
     const list = await apiSend("GET", `/api/nodes/${enc(node)}/services`);
     if (svc.node !== node) return;
-    root.querySelector(".svc-error").innerHTML = list.services.length ? ""
-      : `<section class="panel wide"><h3>Services</h3><div class="muted">No services are listed in /etc/pimon/helper.yaml on this node.</div></section>`;
-    for (const s of list.services) {
+    const services = list.services.filter((s) => !svc.only || s.name === svc.only);
+    root.querySelector(".svc-error").innerHTML = services.length ? ""
+      : `<div class="error-box">${svc.only ? `Service ${esc(svc.only)} is not managed on ${esc(node)}.` : "No services are listed in /etc/pimon/helper.yaml on this node."}</div>`;
+    for (const s of services) {
       // describe adds statistics for unbound; plain status comes from the list.
       const full = s.kind === "unbound" && s.status.active_state === "active"
         ? await apiSend("GET", servicePath(node, s.name)).catch(() => s) : s;
@@ -1078,6 +1099,68 @@ async function loadHistory(node, item, panelEl) {
 function reloadHistory(node, item) {
   const p = section(item.name)?.querySelector('.tab-panel[data-panel="history"]');
   if (p?.dataset.loaded) loadHistory(node, item, p);
+}
+
+// -------- node page cards and the per-service page
+
+function serviceCard(node, s) {
+  const st = s.status;
+  const since = st.active_state === "active" && st.active_since ? `started ${fmtAgo(st.active_since)}` : "";
+  const files = Object.keys(s.files).length;
+  const what = s.kind === "unbound" ? "Records, forwarding, cache, stats" : `${files} config file${files === 1 ? "" : "s"}`;
+  return `<a class="card svc-card" href="#/node/${enc(node)}/service/${enc(s.name)}">
+    <div class="card-head"><span class="name">${esc(s.name)}</span><span class="muted mono">${esc(s.unit)}</span></div>
+    <div class="svc-card-row">${stateBadge(st)}<span class="muted">${esc(since)}</span></div>
+    <div class="svc-card-foot muted"><span>${esc(what)}</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
+async function renderServiceCards(node) {
+  const root = $("#node-services");
+  if (!root || svcCards.loading) return;
+  if (svcCards.node === node && Date.now() - svcCards.lastFetch < SVC_REFRESH_MS) return;
+  svcCards.node = node;
+  svcCards.loading = true;
+  svcCards.lastFetch = Date.now();
+  try {
+    const list = await apiSend("GET", `/api/nodes/${enc(node)}/services`);
+    if (current?.kind !== "node" || current.name !== node) return;
+    root.innerHTML = list.services.length
+      ? `<h3>Services</h3><div class="svc-cards">${list.services.map((s) => serviceCard(node, s)).join("")}</div>` : "";
+  } catch (err) {
+    if (current?.kind === "node" && current.name === node) {
+      root.innerHTML = `<h3>Services</h3><div class="error-box">${esc(err.message)}</div>`;
+    }
+  } finally {
+    svcCards.loading = false;
+  }
+}
+
+function ensureServiceLayout(node, name) {
+  const root = $("#svc-root");
+  if (root?.dataset.node === node && root.dataset.svc === name) return;
+  view.innerHTML = `<div id="svc-root" data-node="${esc(node)}" data-svc="${esc(name)}">
+    <div id="svc-leave"></div>
+    <div id="node-services"></div>
+  </div>`;
+  resetServices(node, name);
+}
+
+async function renderServicePage(node, name) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / ${esc(name)}`);
+  ensureServiceLayout(node, name);
+  await refreshServices(node);
+}
+
+function showLeaveWarning() {
+  const el = $("#svc-leave");
+  if (!el) return;
+  el.innerHTML = `<div class="warn-box">${badge("warning", "Unsaved")} You have unsaved changes on this page.
+    <button type="button" class="btn stay">Stay</button>
+    <button type="button" class="btn danger leave">Discard changes and leave</button></div>`;
+  el.querySelector(".stay").addEventListener("click", () => { el.innerHTML = ""; leaveTarget = null; });
+  el.querySelector(".leave").addEventListener("click", () => { el.innerHTML = ""; location.hash = leaveTarget || "#/"; });
+  el.scrollIntoView({ block: "nearest" });
 }
 
 route();
