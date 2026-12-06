@@ -2435,8 +2435,16 @@ function ensureImagesLayout() {
       <div class="img-cat"></div>
       <div class="img-table"></div>
       <p class="muted img-notes"></p>
+    </section>
+    <section class="panel wide">
+      <div class="svc-head"><h2>Profiles</h2><span class="muted">kernel, boot and system settings applied when a disk is written</span><span class="spacer"></span>
+        <div class="svc-actions admin-only"><button type="button" class="btn prof-new">New profile…</button></div></div>
+      <div class="svc-result prof-result" role="status" aria-live="polite"></div>
+      <div class="prof-edit"></div>
+      <div class="prof-table"></div>
     </section></div>`;
   const root = $("#img-root");
+  root.querySelector(".prof-new").addEventListener("click", () => editProfile(null));
   root.querySelector(".img-cat-btn").addEventListener("click", () => toggleCatalogue());
   root.querySelector(".img-file").addEventListener("change", (ev) => {
     const f = ev.target.files[0];
@@ -2547,11 +2555,207 @@ async function renderImagesPage() {
     d.join_ready ? "" : `Disks that <b>join the cluster</b> need <span class="mono">pimon_repo</span> in hub.yaml (where a new Pi clones pimon from).`,
     "Write an image from a node's page: <b>Write image</b>.",
   ].filter(Boolean).join(" ");
+  renderProfiles((await api("/api/images/profiles")).profiles);
+}
+
+// ---- profiles
+
+const PROF_PRESETS = {
+  "usb-boot": {
+    label: "Boot from USB SSD first (Pi 4)",
+    note: "Sets the Pi's EEPROM boot order to USB, then SD card. It is applied on the Pi this disk first boots in, so it can later boot an SSD with no card in.",
+    spec: {
+      commands: ["cfg=$(mktemp) && rpi-eeprom-config >\"$cfg\" && sed -i '/^BOOT_ORDER=/d' \"$cfg\" && echo BOOT_ORDER=0xf14 >>\"$cfg\" && rpi-eeprom-config --apply \"$cfg\""],
+      reboot: true,
+    },
+  },
+  "nvme-boot": {
+    label: "NVMe SSD, boot from it first (Pi 5)",
+    note: "Turns the PCIe slot on at Gen 3 speed and sets the EEPROM boot order to NVMe, then SD, then USB.",
+    spec: {
+      config_txt: ["[pi5]", "dtparam=pciex1", "dtparam=pciex1_gen=3", "[all]"],
+      commands: ["cfg=$(mktemp) && rpi-eeprom-config >\"$cfg\" && sed -i '/^BOOT_ORDER=/d' \"$cfg\" && echo BOOT_ORDER=0xf416 >>\"$cfg\" && rpi-eeprom-config --apply \"$cfg\""],
+      reboot: true,
+    },
+  },
+  containers: {
+    label: "Containers (k3s / Docker)",
+    note: "Memory cgroups on the kernel command line, bridge and overlay modules, IP forwarding.",
+    spec: {
+      cmdline_add: ["cgroup_memory=1", "cgroup_enable=memory"],
+      modules: ["overlay", "br_netfilter"],
+      sysctl: { "net.ipv4.ip_forward": "1", "net.bridge.bridge-nf-call-iptables": "1", "net.bridge.bridge-nf-call-ip6tables": "1" },
+    },
+  },
+  overclock: {
+    label: "Overclock Pi 4 to 2.0 GHz",
+    note: "Needs a heatsink or fan; run an assessment afterwards to check it is stable.",
+    spec: { config_txt: ["[pi4]", "over_voltage=6", "arm_freq=2000", "[all]"] },
+  },
+  headless: {
+    label: "Headless server",
+    note: "No audio, no Bluetooth; verbose boot messages.",
+    spec: { config_txt: ["dtparam=audio=off", "dtoverlay=disable-bt"], cmdline_remove: ["quiet", "splash"] },
+  },
+  fan: {
+    label: "Fan on GPIO 14, on at 60 °C",
+    note: "A simple on/off fan driven from GPIO 14 (via a transistor).",
+    spec: { config_txt: ["dtoverlay=gpio-fan,gpiopin=14,temp=60000"] },
+  },
+};
+
+const prof = { list: [], editing: undefined };
+
+function profSummary(spec) {
+  const n = (a) => (Array.isArray(a) ? a.length : Object.keys(a || {}).length);
+  return [
+    n(spec.config_txt) && `config.txt ${n(spec.config_txt)} line${n(spec.config_txt) > 1 ? "s" : ""}`,
+    (n(spec.cmdline_add) || n(spec.cmdline_remove)) && "kernel options",
+    n(spec.sysctl) && "sysctl",
+    (n(spec.modules) || n(spec.blacklist)) && "modules",
+    n(spec.packages) && `${n(spec.packages)} package${n(spec.packages) > 1 ? "s" : ""}`,
+    n(spec.files) && `${n(spec.files)} file${n(spec.files) > 1 ? "s" : ""}`,
+    n(spec.commands) && `${n(spec.commands)} command${n(spec.commands) > 1 ? "s" : ""}`,
+    spec.reboot && "reboots",
+  ].filter(Boolean).join(" · ") || "nothing yet";
+}
+
+function setProfResult(kind, msg) {
+  const el = $("#img-root .prof-result");
+  if (!el) return;
+  const cls = { good: "ok-box", critical: "error-box" }[kind];
+  el.innerHTML = msg ? `<div class="${cls}">${esc(msg)}</div>` : "";
+}
+
+function renderProfiles(list) {
+  prof.list = list;
+  const box = $("#img-root .prof-table");
+  if (!box) return;
+  const rows = list.map((r) => [
+    `<b>${esc(r.name)}</b>${r.description ? `<div class="muted">${esc(r.description)}</div>` : ""}`,
+    esc(profSummary(r.spec)),
+    `${esc(fmtAgo(r.updated))}${r.updated_by ? ` <span class="muted">by ${esc(r.updated_by)}</span>` : ""}`,
+    isAdmin() ? `<button type="button" class="btn prof-ed" data-id="${r.id}">Edit</button> <button type="button" class="btn prof-del" data-id="${r.id}">Delete</button>` : "",
+  ]);
+  box.innerHTML = list.length ? table(["Profile", "Changes", "Updated", ""], rows)
+    : `<div class="muted">No profiles yet. A profile is picked when writing a disk; start one from a ready-made set (SSD boot, containers, overclock…) with <b>New profile…</b>.</div>`;
+  box.querySelectorAll(".prof-ed").forEach((b) => b.addEventListener("click", () => editProfile(prof.list.find((r) => String(r.id) === b.dataset.id))));
+  box.querySelectorAll(".prof-del").forEach((b) => b.addEventListener("click", () => confirmClick(b, async () => {
+    try { await apiSend("DELETE", `/api/images/profiles/${b.dataset.id}`); setProfResult("good", "Profile deleted."); } catch (err) { setProfResult("critical", err.message); }
+    clearTimeout(pollTimer);
+    tick();
+  })));
+}
+
+const lines = (t) => t.split("\n").map((x) => x.trim()).filter(Boolean);
+const words = (t) => t.split(/\s+/).filter(Boolean);
+
+function profFileRow(f = { path: "", mode: "0644", content: "" }) {
+  return `<div class="prof-file"><div class="prof-file-head">
+      <input type="text" class="pf-path mono" placeholder="/etc/…" value="${esc(f.path)}">
+      <input type="text" class="pf-mode mono" size="5" value="${esc(f.mode)}" title="permissions">
+      <button type="button" class="btn pf-del">Remove</button></div>
+    <textarea class="pf-content mono" rows="4">${esc(f.content)}</textarea></div>`;
+}
+
+function editProfile(row) {
+  const box = $("#img-root .prof-edit");
+  const spec = row?.spec || {};
+  prof.editing = row?.id ?? null;
+  const sysctl = Object.entries(spec.sysctl || {}).map(([k, v]) => `${k} = ${v}`).join("\n");
+  box.innerHTML = `<form class="stz-form prof-form" onsubmit="return false" autocomplete="off">
+    <h3>${row ? `Edit ${esc(row.name)}` : "New profile"}</h3>
+    <div class="prof-presets muted">Add a ready-made set: ${Object.entries(PROF_PRESETS).map(([k, v]) => `<button type="button" class="btn pf-preset" data-k="${k}" title="${esc(v.note)}">${esc(v.label)}</button>`).join(" ")}</div>
+    <div class="stz-grid">
+      <div>
+        <label>Name <input type="text" class="pf-name" pattern="[A-Za-z0-9_-]{1,64}" value="${esc(row?.name || "")}" placeholder="k3s-ssd"></label>
+        <label>Description <input type="text" class="pf-desc" value="${esc(row?.description || "")}"></label>
+        <h4>Boot partition <span class="muted">(changed as the disk is written)</span></h4>
+        <label>config.txt lines <span class="muted">added in their own block at the end; use [pi4], [pi5], [all] for one board</span>
+          <textarea class="pf-config mono" rows="5" placeholder="dtparam=audio=off">${esc((spec.config_txt || []).join("\n"))}</textarea></label>
+        <label>Kernel options to add <span class="muted">space separated; key=value replaces the image's value</span>
+          <input type="text" class="pf-cadd mono" value="${esc((spec.cmdline_add || []).join(" "))}" placeholder="cgroup_memory=1 cgroup_enable=memory"></label>
+        <label>Kernel options to remove <span class="muted">a bare name removes every value of it</span>
+          <input type="text" class="pf-crem mono" value="${esc((spec.cmdline_remove || []).join(" "))}" placeholder="quiet splash"></label>
+      </div>
+      <div>
+        <h4>First boot <span class="muted">(once the network is up; logged in /var/log/pimon-firstboot.log)</span></h4>
+        <label>sysctl <span class="muted">key = value, one per line</span><textarea class="pf-sysctl mono" rows="3">${esc(sysctl)}</textarea></label>
+        <label>Kernel modules to load <input type="text" class="pf-mods mono" value="${esc((spec.modules || []).join(" "))}"></label>
+        <label>Kernel modules to block <input type="text" class="pf-black mono" value="${esc((spec.blacklist || []).join(" "))}"></label>
+        <label>apt packages <input type="text" class="pf-pkgs mono" value="${esc((spec.packages || []).join(" "))}" placeholder="htop iotop"></label>
+        <label>Commands <span class="muted">one per line, run as root with bash, in order</span><textarea class="pf-cmds mono" rows="3">${esc((spec.commands || []).join("\n"))}</textarea></label>
+        <label class="pf-inline"><input type="checkbox" class="pf-reboot" ${spec.reboot ? "checked" : ""}> Reboot when done <span class="muted">(needed for modules and the EEPROM boot order)</span></label>
+      </div>
+    </div>
+    <h4>Files <button type="button" class="btn pf-addfile">Add a file</button> <span class="muted">under /etc, /usr/local, /opt, /srv, /home, /root or /var/lib</span></h4>
+    <div class="pf-files">${(spec.files || []).map(profFileRow).join("")}</div>
+    <div class="stz-run"><button type="button" class="btn primary pf-save">Save</button> <button type="button" class="btn pf-cancel">Cancel</button></div>
+  </form>`;
+  const form = box.querySelector("form");
+  const q = (c) => form.querySelector(c);
+  const wireFiles = () => form.querySelectorAll(".pf-del").forEach((b) => { b.onclick = () => b.closest(".prof-file").remove(); });
+  wireFiles();
+  q(".pf-addfile").addEventListener("click", () => { q(".pf-files").insertAdjacentHTML("beforeend", profFileRow()); wireFiles(); });
+  q(".pf-cancel").addEventListener("click", () => { box.innerHTML = ""; prof.editing = undefined; });
+  form.querySelectorAll(".pf-preset").forEach((b) => b.addEventListener("click", () => {
+    const p = PROF_PRESETS[b.dataset.k].spec;
+    const addLines = (c, xs) => { if (xs?.length) q(c).value = [...lines(q(c).value), ...xs].join("\n"); };
+    const addWords = (c, xs) => { if (xs?.length) q(c).value = [...new Set([...words(q(c).value), ...xs])].join(" "); };
+    addLines(".pf-config", p.config_txt);
+    addWords(".pf-cadd", p.cmdline_add);
+    addWords(".pf-crem", p.cmdline_remove);
+    addLines(".pf-sysctl", Object.entries(p.sysctl || {}).map(([k, v]) => `${k} = ${v}`));
+    addWords(".pf-mods", p.modules);
+    addLines(".pf-cmds", p.commands);
+    if (p.reboot) q(".pf-reboot").checked = true;
+    if (!q(".pf-name").value) q(".pf-name").value = b.dataset.k;
+    setProfResult("good", `Added: ${PROF_PRESETS[b.dataset.k].label}. ${PROF_PRESETS[b.dataset.k].note}`);
+  }));
+  q(".pf-save").addEventListener("click", async () => {
+    const sysctlObj = {};
+    for (const l of lines(q(".pf-sysctl").value)) {
+      const i = l.indexOf("=");
+      if (i > 0) sysctlObj[l.slice(0, i).trim()] = l.slice(i + 1).trim();
+    }
+    const body = {
+      name: q(".pf-name").value.trim(),
+      description: q(".pf-desc").value.trim(),
+      spec: {
+        config_txt: q(".pf-config").value.split("\n").map((x) => x.trimEnd()).filter((x) => x.trim()),
+        cmdline_add: words(q(".pf-cadd").value),
+        cmdline_remove: words(q(".pf-crem").value),
+        sysctl: sysctlObj,
+        modules: words(q(".pf-mods").value),
+        blacklist: words(q(".pf-black").value),
+        packages: words(q(".pf-pkgs").value),
+        files: [...form.querySelectorAll(".prof-file")].map((f) => ({
+          path: f.querySelector(".pf-path").value.trim(),
+          mode: f.querySelector(".pf-mode").value.trim() || "0644",
+          content: f.querySelector(".pf-content").value,
+        })).filter((f) => f.path),
+        commands: lines(q(".pf-cmds").value),
+        reboot: q(".pf-reboot").checked,
+      },
+    };
+    try {
+      if (prof.editing) await apiSend("PUT", `/api/images/profiles/${prof.editing}`, body);
+      else await apiSend("POST", "/api/images/profiles", body);
+      box.innerHTML = "";
+      prof.editing = undefined;
+      setProfResult("good", `Saved ${body.name}.`);
+    } catch (err) {
+      setProfResult("critical", err.message);
+    }
+    clearTimeout(pollTimer);
+    tick();
+  });
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 // ---- writing an image on a node
 
-const wr = { node: null, disks: null, status: null, images: null, groups: [], lastJob: null, busy: false };
+const wr = { node: null, disks: null, status: null, images: null, profiles: [], groups: [], lastJob: null, busy: false };
 const WR_KEY = "pimon.write";
 const WR_PHASE = { launching: "Starting", writing: "Writing", verifying: "Verifying", "first-boot setup": "First-boot setup", done: "Done", failed: "Failed", stopped: "Stopped" };
 
@@ -2595,6 +2799,8 @@ function ensureWriteLayout(node) {
             <div class="wr-disks muted">Looking for disks…</div>
             <h3>2 · Image <a href="#/images" class="muted">manage images →</a></h3>
             <select class="wr-image"></select>
+            <label>Profile <span class="muted">boot, kernel and system settings (<a href="#/images">edit profiles</a>)</span><select class="wr-profile"><option value="">(none)</option></select></label>
+            <div class="muted wr-prof-note"></div>
             <h3>3 · After writing</h3>
             <fieldset>
               <label><input type="radio" name="mode" value="join" checked> <b>Join the cluster</b> <span class="muted">installs pimon on first boot and joins with a one-use code</span></label>
@@ -2673,7 +2879,8 @@ function writePlan(root) {
   const diskPath = root.querySelector("input[name=disk]:checked")?.value;
   const disk = wr.disks?.find((d) => d.path === diskPath);
   const image = wr.images?.find((i) => String(i.id) === root.querySelector(".wr-image").value);
-  return { mode, settings, disk, image, group: root.querySelector(".wr-group").value || null, assess: root.querySelector(".wr-assess").checked };
+  const profile = wr.profiles?.find((r) => String(r.id) === root.querySelector(".wr-profile").value) || null;
+  return { mode, settings, disk, image, profile, group: root.querySelector(".wr-group").value || null, assess: root.querySelector(".wr-assess").checked };
 }
 
 function updateWriteForm(root) {
@@ -2681,6 +2888,7 @@ function updateWriteForm(root) {
   const p = writePlan(root);
   const joinReady = img.store?.join_ready;
   root.querySelector(".wr-join").classList.toggle("dim", p.mode !== "join");
+  root.querySelector(".wr-prof-note").textContent = p.profile ? profSummary(p.profile.spec) : "";
   root.querySelector(".wr-join-note").innerHTML = p.mode === "join" && !joinReady
     ? `<span class="warn-text">Set <span class="mono">pimon_repo</span> in hub.yaml first.</span>` : "";
   const problems = [
@@ -2704,15 +2912,18 @@ function confirmWrite(root, node) {
     title: `Erase ${p.disk.path} on ${node} and write ${p.image.name}?`,
     body: `Everything on ${esc(p.disk.path)} (${esc(what)}, ${fmtBytes(p.disk.size)}) is lost. ` +
       `It then boots as <b>${esc(p.settings.hostname)}</b> with user <b>${esc(p.settings.user)}</b>` +
+      (p.profile ? `, set up with profile <b>${esc(p.profile.name)}</b> (${esc(profSummary(p.profile.spec))})` : "") +
       (p.mode === "join" ? `, installs pimon and joins the cluster${p.group ? ` in ${esc(p.group)}` : ""}${p.assess ? ", then gets assessed" : ""}. The one-use join code is stored on the card until first boot.` : ".") +
       " Writing, checking and reading back takes a few minutes per GB.",
     action: "Erase and write",
     danger: true,
   }, () => {
     const s = p.settings;
+    localStorage.setItem(`${WR_KEY}.profile`, p.profile ? String(p.profile.id) : "");
     localStorage.setItem(WR_KEY, JSON.stringify({ user: s.user, ssh_keys: s.ssh_keys.join("\n"), timezone: s.timezone, keyboard: s.keyboard, ssid: s.wifi?.ssid || "", country: s.wifi?.country || "GB" }));
     writeCall(node, "start", {
       image_id: p.image.id, disk: p.disk.path, disk_id: p.disk.id, mode: p.mode, settings: s,
+      profile_id: p.profile ? p.profile.id : null,
       ...(p.mode === "join" ? { group: p.group, assess: p.assess } : {}),
     });
   });
@@ -2757,10 +2968,11 @@ function writeLive(st) {
 async function renderWritePage(node) {
   setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / write image`);
   ensureWriteLayout(node);
-  const [st, store, cluster] = await Promise.all([
+  const [st, store, cluster, profiles] = await Promise.all([
     apiSend("GET", `/api/nodes/${enc(node)}/image`),
     api("/api/images"),
     api("/api/cluster").catch(() => ({ groups: [] })),
+    api("/api/images/profiles").catch(() => ({ profiles: [] })),
   ]);
   const root = $("#wr-root");
   if (!root || root.dataset.node !== node) return;
@@ -2781,6 +2993,14 @@ async function renderWritePage(node) {
     sel.dataset.key = key;
   }
   wr.images = ready;
+  wr.profiles = profiles.profiles;
+  const psel = root.querySelector(".wr-profile");
+  const pkey = wr.profiles.map((r) => `${r.id}:${r.name}`).join(",");
+  if (psel.dataset.key !== pkey) {
+    const was = psel.value || localStorage.getItem(`${WR_KEY}.profile`) || "";
+    psel.innerHTML = [`<option value="">(none)</option>`, ...wr.profiles.map((r) => `<option value="${r.id}" ${String(r.id) === was ? "selected" : ""}>${esc(r.name)}</option>`)].join("");
+    psel.dataset.key = pkey;
+  }
   const gsel = root.querySelector(".wr-group");
   const gkey = (cluster.groups || []).join("\u0000");
   if (gsel.dataset.key !== gkey) {

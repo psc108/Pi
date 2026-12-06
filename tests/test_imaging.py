@@ -288,3 +288,40 @@ def test_a_bad_image_is_refused_and_the_disk_spoiled(tmp_path: Path) -> None:
     job = _read_json(tmp_path / "state/state.json")
     assert job["status"] == "failed" and "did not check out" in job["error"]
     assert disk.read_bytes()[: 1024 * 1024] == b"\0" * (1024 * 1024)
+
+
+# ---------------------------------------------------------------- profiles
+
+
+def test_cmdline_edits() -> None:
+    from pimon.helper.imaging import edit_cmdline
+
+    line = "console=serial0,115200 console=tty1 root=PARTUUID=ab rootwait quiet"
+    assert edit_cmdline(line, ["cgroup_memory=1", "cgroup_enable=memory"], []) == (
+        line + " cgroup_memory=1 cgroup_enable=memory"
+    )
+    # Same key: replaced. console= can appear twice: added alongside.
+    assert "rootwait=0" not in edit_cmdline(line, ["rootwait"], [])
+    out = edit_cmdline(line, ["root=/dev/sda2", "console=ttyAMA0"], ["quiet"])
+    assert out == (
+        "console=serial0,115200 console=tty1 rootwait root=/dev/sda2 console=ttyAMA0"
+    )
+    # A bare key removes every value of it; key=value removes just that one.
+    assert edit_cmdline(line, [], ["console"]) == "root=PARTUUID=ab rootwait quiet"
+    assert edit_cmdline(line, [], ["console=tty1"]).count("console=") == 1
+
+
+def test_config_block_is_replaced_not_repeated(tmp_path: Path) -> None:
+    from pimon.helper.imaging import apply_boot_edits
+
+    (tmp_path / "config.txt").write_text("dtparam=audio=on\n[cm4]\notg_mode=1\n")
+    (tmp_path / "cmdline.txt").write_text("console=tty1 root=PARTUUID=ab\n")
+    edits = {"name": "ssd", "config_txt": ["dtparam=pciex1"], "cmdline_add": [],
+             "cmdline_remove": []}  # fmt: skip
+    apply_boot_edits(tmp_path, edits)
+    apply_boot_edits(tmp_path, {**edits, "config_txt": ["dtparam=pciex1_gen=3"]})
+    text = (tmp_path / "config.txt").read_text()
+    assert text.count("# >>> pimon profile") == 1
+    assert "dtparam=pciex1_gen=3" in text and "dtparam=pciex1\n" not in text
+    # The image's own [cm4] section doesn't swallow the profile's lines.
+    assert "[cm4]\notg_mode=1\n\n# >>> pimon profile: ssd\n[all]\n" in text

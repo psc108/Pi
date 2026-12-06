@@ -206,6 +206,64 @@ def detect_init_format(boot: Path, root: Path | None) -> str | None:
     return None
 
 
+CONFIG_START = "# >>> pimon profile"
+CONFIG_END = "# <<< pimon profile"
+# Options the kernel takes more than once: adding one never replaces another.
+_MULTI = {"console", "modprobe.blacklist", "module_blacklist"}
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:,=/+@-]{1,200}$")
+
+
+def _key(token: str) -> str:
+    return token.split("=", 1)[0]
+
+
+def edit_cmdline(line: str, add: list[str], remove: list[str]) -> str:
+    """Remove options (by exact value, or every value of a bare key), then add
+    options, replacing an existing value of the same key."""
+    tokens = line.split()
+    for r in remove:
+        tokens = [t for t in tokens if t != r and ("=" in r or _key(t) != r)]
+    for a in add:
+        if a in tokens:
+            continue
+        if "=" in a and _key(a) not in _MULTI:
+            tokens = [t for t in tokens if _key(t) != _key(a)]
+        tokens.append(a)
+    return " ".join(tokens)
+
+
+def apply_boot_edits(boot: Path, edits: dict[str, Any]) -> list[str]:
+    """A profile's config.txt lines (in a marked block, replaced on a re-run)
+    and kernel command line changes."""
+    done: list[str] = []
+    lines = edits.get("config_txt") or []
+    if lines:
+        cfg = boot / "config.txt"
+        text = cfg.read_text() if cfg.exists() else ""
+        text = re.sub(
+            rf"\n?{re.escape(CONFIG_START)}.*?{re.escape(CONFIG_END)}[^\n]*\n?",
+            "\n",
+            text,
+            flags=re.S,
+        )
+        block = "\n".join(
+            [f"{CONFIG_START}: {edits.get('name') or 'profile'}", "[all]", *lines,
+             CONFIG_END]
+        )  # fmt: skip
+        cfg.write_text(text.rstrip("\n") + "\n\n" + block + "\n")
+        done.append("config.txt")
+    add = edits.get("cmdline_add") or []
+    remove = edits.get("cmdline_remove") or []
+    if add or remove:
+        cmdline = boot / "cmdline.txt"
+        if not cmdline.exists():
+            raise HelperError("failed", "the image has no cmdline.txt to change")
+        line = cmdline.read_text().strip().splitlines()[0]
+        cmdline.write_text(edit_cmdline(line, add, remove) + "\n")
+        done.append("cmdline.txt options")
+    return done
+
+
 def apply_boot_files(
     boot: Path, files: dict[str, str], cmdline_append: str | None = None
 ) -> list[str]:
@@ -252,6 +310,34 @@ def _validate_customise(c: Any) -> dict[str, Any] | None:
         out[fmt] = {"files": files, "cmdline_append": append}
     if not any(fmt in out for fmt in INIT_FORMATS):
         raise HelperError("invalid", "customise needs cloudinit-rpi or systemd files")
+    edits = c.get("boot_edits")
+    if edits is not None:
+        if not isinstance(edits, dict):
+            raise HelperError("invalid", "boot_edits must be an object")
+        lines = edits.get("config_txt") or []
+        if (
+            not isinstance(lines, list)
+            or len(lines) > 100
+            or not all(
+                isinstance(x, str) and len(x) <= 200 and "\n" not in x and "\r" not in x
+                for x in lines
+            )
+        ):
+            raise HelperError("invalid", "boot_edits.config_txt: up to 100 short lines")
+        for k in ("cmdline_add", "cmdline_remove"):
+            toks = edits.get(k) or []
+            if (
+                not isinstance(toks, list)
+                or len(toks) > 40
+                or not all(isinstance(t, str) and _TOKEN_RE.match(t) for t in toks)
+            ):
+                raise HelperError("invalid", f"boot_edits.{k}: kernel options only")
+        out["boot_edits"] = {
+            "name": str(edits.get("name") or "")[:64],
+            "config_txt": lines,
+            "cmdline_add": edits.get("cmdline_add") or [],
+            "cmdline_remove": edits.get("cmdline_remove") or [],
+        }
     return out
 
 
@@ -651,6 +737,10 @@ class ImageWriter:
                     "takes first-boot settings (not Raspberry Pi OS?); "
                     "set it up by hand",
                 )
+            edits = job["customise"].get("boot_edits")
+            if edits:
+                changed = apply_boot_edits(boot, edits)
+                say(f"profile {edits['name']}: changed {', '.join(changed)}")
             done = apply_boot_files(boot, spec["files"], spec.get("cmdline_append"))
             say(f"first-boot setup ({fmt}): wrote {', '.join(done)}")
 

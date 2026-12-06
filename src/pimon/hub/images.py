@@ -537,6 +537,7 @@ class WriteBody(BaseModel):
     settings: FirstBoot
     group: str | None = Field(default=None, max_length=64)
     assess: bool = True
+    profile_id: int | None = Field(default=None, ge=1)
 
 
 def public(row: dict[str, Any]) -> dict[str, Any]:
@@ -552,6 +553,7 @@ def create_images_router(
     control: AgentControl,
     poller: Poller,
     registry: Any,
+    profiles: Any = None,
 ) -> APIRouter:
     from pimon.hub.cluster import join_target
 
@@ -634,6 +636,16 @@ def create_images_router(
         row = images.get(body.image_id)
         if row is None or row["status"] != "ready":
             raise HTTPException(409, "that image isn't ready (still checking?)")
+        profile = None
+        profile_name = ""
+        if body.profile_id is not None:
+            from pimon.hub.profiles import Profile
+
+            prow = profiles.get(body.profile_id) if profiles else None
+            if prow is None:
+                raise HTTPException(404, "no such profile")
+            profile = Profile.model_validate(prow["spec"])
+            profile_name = prow["name"]
         join = None
         code_id = None
         if body.mode == "join":
@@ -653,7 +665,9 @@ def create_images_router(
             join = Join(url=url, code=code["code"], repo=cfg.pimon_repo,
                         ca_fingerprint=fp)  # fmt: skip
         try:
-            customise = await asyncio.to_thread(render, body.settings, body.mode, join)
+            customise = await asyncio.to_thread(
+                render, body.settings, body.mode, join, profile, profile_name
+            )
         except RuntimeError as exc:
             raise HTTPException(500, str(exc)) from exc
         ticket = images.ticket(body.image_id, name)
@@ -682,6 +696,7 @@ def create_images_router(
             f"write {row['name']} to {body.disk} as {body.settings.hostname} "
             f"({body.mode}"
             + (f", group {body.group}" if body.mode == "join" and body.group else "")
+            + (f", profile {profile_name}" if profile_name else "")
             + ")"
         )
         try:

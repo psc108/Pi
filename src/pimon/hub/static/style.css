@@ -301,3 +301,17 @@ body.role-operator #wr-root .svc-actions, body.role-viewer #wr-root .svc-actions
 .wr-live .meter { margin: 4px 0; }
 .img-cat { margin-bottom: 14px; }
 .img-up-label { cursor: pointer; }
+.prof-form label { display: flex; flex-direction: column; gap: 2px; margin-bottom: 6px; }
+.prof-form label.pf-inline { flex-direction: row; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.prof-form input[type=text] { width: 100%; }
+.prof-form textarea { width: 100%; font-size: 12px; }
+.prof-form h4 { margin: 12px 0 6px; }
+.prof-form h4 .btn { font-size: 12px; font-weight: normal; margin-left: 8px; }
+.prof-presets { margin-bottom: 10px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.prof-presets .btn { font-size: 12px; }
+.prof-file { border: 1px solid var(--border, #ccc); border-radius: 6px; padding: 6px; margin-bottom: 6px; }
+.prof-file-head { display: flex; gap: 6px; margin-bottom: 4px; }
+.prof-form .prof-file-head input.pf-path { flex: 1; width: auto; }
+.prof-form .prof-file-head input.pf-mode { flex: 0 0 5em; width: 5em; }
+body.role-operator .prof-edit, body.role-viewer .prof-edit { display: none; }
+.prof-edit { margin-bottom: 14px; }

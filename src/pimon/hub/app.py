@@ -20,6 +20,7 @@ from pimon.hub.config import HubConfig
 from pimon.hub.control import AgentControl, create_router
 from pimon.hub.images import ImageStore, create_images_router
 from pimon.hub.poller import NodeState, Poller
+from pimon.hub.profiles import Profiles, create_profiles_router
 from pimon.hub.store import Store
 
 log = logging.getLogger("pimon.hub")
@@ -91,6 +92,7 @@ def create_app(
     control = AgentControl(cfg, poller)
     assessments = Assessments(cfg, store, poller, control)
     images = ImageStore(cfg, store)
+    profiles = Profiles(store)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -181,8 +183,9 @@ def create_app(
     app.include_router(create_router(cfg, poller, store, control, assessments))
     app.include_router(create_cluster_router(cfg, poller, store, registry, assessments))
     app.include_router(create_assess_router(poller, assessments))
+    app.include_router(create_profiles_router(store, profiles))
     app.include_router(
-        create_images_router(cfg, store, images, control, poller, registry)
+        create_images_router(cfg, store, images, control, poller, registry, profiles)
     )
     app.mount("/", RevalidatingStaticFiles(directory=STATIC_DIR, html=True), name="ui")
     return app

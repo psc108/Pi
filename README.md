@@ -34,7 +34,7 @@ ordered groups, with sign-in through an Authelia front door.
 | Stress test | CPU, memory, storage and network each held within 1% of the node's rated maximum, then a burn-in stability soak | [Stress test](#stress-test-from-the-dashboard) |
 | Assessments | Every stress run kept on the hub by node and board serial; new Pis assessed automatically when they join | [Assessment records](#assessment-records) |
 | Cluster | Ordered groups; new Pis added with a one-time join code (`install.sh --join`) | [Groups and adding Pis](#groups-and-adding-pis) |
-| Disk images | Raspberry Pi OS (official list), uploads or your own folder of images, written to an SD card or SSD attached to any node; verified, then set up to join the cluster or to stand alone on first boot | [Disk images](#disk-images-writing-sd-cards-and-ssds) |
+| Disk images | Raspberry Pi OS (official list), uploads or your own folder of images, written to an SD card or SSD attached to any node; verified, then set up to join the cluster or to stand alone on first boot, with an optional profile of kernel, boot and system settings (SSD/NVMe boot, containers, overclock…) | [Disk images](#disk-images-writing-sd-cards-and-ssds) |
 | Front door | `deploy/frontdoor.sh`: HTTPS from the cluster's own CA, Authelia sign-in (password + TOTP), roles viewer/operator/admin; local-only password login as the fallback | [Front door](#front-door-https-and-sign-in) |
 
 Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
@@ -606,6 +606,27 @@ directly, so leave `listen_host` at `0.0.0.0` and the hub's 8080 rule in ufw
 (the front door still blocks the dashboard on that port: only the ticketed
 download path and `/api/join` answer there without sign-in).
 
+**Profiles: kernel, boot and system settings.** A profile is a saved set of
+changes, kept on the hub (**Images → Profiles**) and picked on the Write image
+page. The stored image never changes; the profile is applied to the disk just
+written:
+
+| Part | When | What |
+|---|---|---|
+| `config.txt` lines | as the disk is written | added at the end in a marked block (`# >>> pimon profile`); `[pi4]`, `[pi5]`, `[all]` work as usual |
+| kernel options | as the disk is written | added to or removed from `cmdline.txt`; `key=value` replaces the image's value of `key`, a bare name removes every value |
+| sysctl, modules to load or block, apt packages, files, commands | first boot, with the network up | `pimon-profile.service`, once, before pimon is installed; logged in `/var/log/pimon-firstboot.log` |
+| reboot | after all of the above | for modules and the EEPROM boot order; when joining, after joining |
+
+**New profile…** starts from ready-made sets that can be mixed: boot from a
+USB SSD first (Pi 4), NVMe and boot from it first (Pi 5), containers
+(k3s/Docker cgroups, modules, forwarding), a 2.0 GHz Pi 4 overclock, headless
+server, and a GPIO fan. The SSD and NVMe sets change the EEPROM boot order of
+**the Pi the disk first boots in**, falling back to the SD card. For a Pi 4
+that should run from a USB SSD, write the profile to an SD card, boot it once
+(the EEPROM is updated), then write the SSD. A failing first-boot command is
+logged and the rest still run.
+
 Notes:
 - The join code sits in clear text on the card's boot partition until first
   boot. It works once, for 7 days; revoke it on the Cluster page if a card goes
@@ -648,6 +669,7 @@ dashboard hides them.
 | hub | `POST /api/join` (`{"code", "name", "port", "token", "admin_token"}`) | join code only (used by `install.sh --join`) |
 | agent | `GET /api/v1/disks`, `GET /api/v1/image`, `POST /api/v1/image/start`, `POST /api/v1/image/stop` | admin token |
 | hub | `GET /api/images`, `GET /api/images/catalogue`; `POST /api/images/fetch` (`{"url"}`), `POST /api/images/upload?name=…` (raw body), `DELETE /api/images/{id}`; `GET /api/nodes/{name}/disks`, `GET …/image`, `POST …/image/start`, `POST …/image/stop` | viewer to read; admin + `X-Pimon-Request: 1` to change |
+| hub | `GET /api/images/profiles`; `POST /api/images/profiles`, `PUT /api/images/profiles/{id}`, `DELETE /api/images/profiles/{id}`; `profile_id` in `POST …/image/start` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/blob/{id}` | `X-Pimon-Image-Ticket` only (used by a node's helper) |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
 

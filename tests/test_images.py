@@ -308,3 +308,134 @@ def test_firstrun_script_is_valid_bash(tmp_path: Path) -> None:
         proc = subprocess.run(["cloud-init", "schema", "-c", str(ud)],
                               capture_output=True, text=True)  # fmt: skip
         assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+# ---------------------------------------------------------------- profiles
+
+SSD_PROFILE = {
+    "name": "k3s-ssd",
+    "description": "containers, SSD first",
+    "spec": {
+        "config_txt": ["[pi4]", "over_voltage=6", "arm_freq=2000", "[all]"],
+        "cmdline_add": ["cgroup_memory=1", "cgroup_enable=memory"],
+        "cmdline_remove": ["quiet"],
+        "sysctl": {"vm.swappiness": "10"},
+        "modules": ["br_netfilter"],
+        "packages": ["htop", "iotop"],
+        "files": [{"path": "/etc/pimon-test/hello.conf", "content": "a = 1\nb = 2\n"}],
+        "commands": ["echo 'hello from the profile'"],
+        "reboot": True,
+    },
+}
+
+
+def test_profiles_are_stored_and_validated(tmp_path: Path) -> None:
+    with TestClient(create_app(_cfg(tmp_path), transport=Agent().transport())) as c:
+        assert c.post("/api/images/profiles", json=SSD_PROFILE).status_code == 401
+        r = c.post("/api/images/profiles", json=SSD_PROFILE, headers=_auth())
+        assert r.status_code == 200, r.text
+        pid = r.json()["id"]
+        assert c.post("/api/images/profiles", json=SSD_PROFILE,
+                      headers=_auth()).status_code == 409  # fmt: skip
+        for bad in (
+            {"modules": ["evil; rm -rf /"]},
+            {"cmdline_add": ["two words"]},
+            {"files": [{"path": "/etc/../root/.ssh/x", "content": ""}]},
+            {"files": [{"path": "/boot/firmware/config.txt", "content": ""}]},
+            {"packages": ["--force-yes"]},
+            {"config_txt": ["a\nb"]},
+        ):
+            body = {**SSD_PROFILE, "name": "bad", "spec": bad}
+            r = c.post("/api/images/profiles", json=body, headers=_auth())
+            assert r.status_code == 422, bad
+        upd = {**SSD_PROFILE, "description": "edited"}
+        r = c.put(f"/api/images/profiles/{pid}", json=upd, headers=_auth())
+        assert r.json()["description"] == "edited"
+        names = [
+            p["name"]
+            for p in c.get("/api/images/profiles", headers=_auth()).json()["profiles"]
+        ]
+        assert names == ["k3s-ssd"]
+        assert (
+            c.delete(f"/api/images/profiles/{pid}", headers=_auth()).status_code == 200
+        )
+
+
+def test_write_with_a_profile(tmp_path: Path) -> None:
+    agent = Agent()
+    cfg = _cfg(tmp_path, pimon_repo="https://github.com/example/Pi.git",
+               join_url="http://192.168.1.182:8080")  # fmt: skip
+    with TestClient(create_app(cfg, transport=agent.transport())) as c:
+        image_id = _ready_image(c)
+        pid = c.post("/api/images/profiles", json=SSD_PROFILE, headers=_auth()).json()[
+            "id"
+        ]
+        assert _write(c, image_id, "join", profile_id=999).status_code == 404
+        assert _write(c, image_id, "join", profile_id=pid).status_code == 200
+        sent = agent.starts[-1]["customise"]
+        want = ["cgroup_memory=1", "cgroup_enable=memory"]
+        assert sent["boot_edits"]["cmdline_add"] == want
+        assert sent["boot_edits"]["config_txt"][1] == "over_voltage=6"
+        ud = yaml.safe_load(sent["cloudinit-rpi"]["files"]["user-data"])
+        files = {f["path"]: f["content"] for f in ud["write_files"]}
+        profile = files["/usr/local/sbin/pimon-profile"]
+        assert "apt-get install -y --no-install-recommends htop iotop" in profile
+        assert "vm.swappiness = 10" in profile and "modprobe br_netfilter" in profile
+        # Joining: the join service, not the profile, reboots at the very end.
+        assert "systemctl reboot" not in profile
+        assert "touch /var/lib/pimon-firstboot/reboot" in profile
+        assert "systemctl reboot" in files["/usr/local/sbin/pimon-firstboot"]
+        assert (
+            "pimon-profile.service"
+            in files["/etc/systemd/system/pimon-firstboot.service"]
+        )
+        # The order cloud-init enables them in: profile first.
+        enables = [c[-1] for c in ud["runcmd"] if c[-1].startswith("pimon-")]
+        assert enables == ["pimon-profile.service", "pimon-firstboot.service"]
+        audit = c.get("/api/audit", headers=_auth()).json()["entries"]
+        assert "profile k3s-ssd" in audit[0]["action"]
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+def test_profile_scripts_are_valid(tmp_path: Path) -> None:
+    from pimon.hub.profiles import Profile
+
+    fb = FirstBoot.model_validate(SETTINGS)
+    prof = Profile.model_validate(SSD_PROFILE["spec"])
+    out = render(fb, "standalone", None, prof, "k3s-ssd")
+    ud = yaml.safe_load(out["cloudinit-rpi"]["files"]["user-data"])
+    script = ud["write_files"][0]["content"]
+    # Standalone: nothing else runs later, so the profile reboots by itself.
+    assert "systemctl reboot" in script
+    # The file's content sits between its heredoc markers, untouched.
+    end = script.split("<<'", 1)[1].split("'", 1)[0]
+    assert f"<<'{end}'\na = 1\nb = 2\n{end}\n" in script
+    firstrun = out["systemd"]["files"]["firstrun.sh"]
+    for name, text in (("profile.sh", script), ("firstrun.sh", firstrun)):
+        (tmp_path / name).write_text(text)
+        assert subprocess.run(["bash", "-n", str(tmp_path / name)]).returncode == 0
+    if shutil.which("cloud-init"):
+        (tmp_path / "user-data").write_text(out["cloudinit-rpi"]["files"]["user-data"])
+        cmd = ["cloud-init", "schema", "-c", str(tmp_path / "user-data")]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_dashboard_presets_are_valid_profiles() -> None:
+    """The ready-made sets on the Profiles page must pass the hub's checks."""
+    from pimon.hub.profiles import Profile, profile_script
+
+    js = Path("src/pimon/hub/static/app.js").read_text()
+    start = js.index("const PROF_PRESETS = ")
+    end = js.index("\n};\n", start) + 3
+    code = js[start:end] + "\nprocess.stdout.write(JSON.stringify(PROF_PRESETS));"
+    out = subprocess.run(["node", "-e", code], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    presets = json.loads(out.stdout)
+    assert {"usb-boot", "nvme-boot", "containers"} <= set(presets)
+    for key, preset in presets.items():
+        spec = Profile.model_validate(preset["spec"])
+        script = profile_script(spec, key, reboot_self=True)
+        proc = subprocess.run(["bash", "-n"], input=script, text=True)
+        assert proc.returncode == 0, key

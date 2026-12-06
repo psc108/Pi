@@ -19,10 +19,14 @@ from __future__ import annotations
 import re
 import shlex
 import subprocess
-from typing import Any, Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+if TYPE_CHECKING:
+    from pimon.hub.profiles import Profile
 
 FIRSTRUN_CMDLINE = (
     "systemd.run=/boot/firmware/firstrun.sh "
@@ -140,13 +144,23 @@ cd "${{dest}}"
 systemctl disable pimon-firstboot.service
 rm -f /etc/systemd/system/pimon-firstboot.service /usr/local/sbin/pimon-firstboot
 echo "[$(date -Is)] pimon first boot: done"
-"""
+{REBOOT_IF_ASKED}"""
 
+
+# A profile may ask for a reboot (kernel modules, EEPROM boot order). The last
+# first-boot service to finish does it, so joining is never cut short.
+REBOOT_FLAG = "/var/lib/pimon-firstboot/reboot"
+REBOOT_IF_ASKED = f"""if [[ -e {REBOOT_FLAG} ]]; then
+    rm -f {REBOOT_FLAG}
+    echo "[$(date -Is)] rebooting, as the profile asked"
+    systemctl reboot
+fi
+"""
 
 BOOTSTRAP_UNIT = """[Unit]
 Description=pimon first boot: install pimon and join the cluster
 Wants=network-online.target
-After=network-online.target time-sync.target
+After=network-online.target time-sync.target pimon-profile.service
 StartLimitIntervalSec=6h
 StartLimitBurst=20
 
@@ -162,8 +176,30 @@ WantedBy=multi-user.target
 """
 
 
+@dataclass(frozen=True)
+class Oneshot:
+    """A service that runs once on first boot (with the network up), then
+    removes itself: /usr/local/sbin/<name> run by <name>.service."""
+
+    name: str
+    script: str
+    unit: str
+
+    @property
+    def path(self) -> str:
+        return f"/usr/local/sbin/{self.name}"
+
+    @property
+    def unit_path(self) -> str:
+        return f"/etc/systemd/system/{self.name}.service"
+
+
+def join_oneshot(fb: FirstBoot, join: Join) -> Oneshot:
+    return Oneshot("pimon-firstboot", bootstrap_script(fb, join), BOOTSTRAP_UNIT)
+
+
 def render_cloudinit(
-    fb: FirstBoot, pw_hash: str | None, join: Join | None
+    fb: FirstBoot, pw_hash: str | None, oneshots: list[Oneshot]
 ) -> dict[str, str]:
     user: dict[str, Any] = {
         "name": fb.user,
@@ -185,22 +221,16 @@ def render_cloudinit(
         "keyboard": {"layout": fb.keyboard, "model": "pc105"},
         "runcmd": [["systemctl", "enable", "--now", "ssh"]],
     }
-    if join:
-        cfg["write_files"] = [
-            {
-                "path": "/usr/local/sbin/pimon-firstboot",
-                "permissions": "0700",
-                "content": bootstrap_script(fb, join),
-            },
-            {
-                "path": "/etc/systemd/system/pimon-firstboot.service",
-                "permissions": "0644",
-                "content": BOOTSTRAP_UNIT,
-            },
-        ]
-        cfg["runcmd"] += [
-            ["systemctl", "daemon-reload"],
-            ["systemctl", "enable", "--now", "--no-block", "pimon-firstboot.service"],
+    if oneshots:
+        cfg["write_files"] = []
+        for o in oneshots:
+            cfg["write_files"] += [
+                {"path": o.path, "permissions": "0700", "content": o.script},
+                {"path": o.unit_path, "permissions": "0644", "content": o.unit},
+            ]
+        cfg["runcmd"] += [["systemctl", "daemon-reload"]] + [
+            ["systemctl", "enable", "--now", "--no-block", f"{o.name}.service"]
+            for o in oneshots
         ]
     files = {
         "user-data": "#cloud-config\n"
@@ -225,7 +255,7 @@ def render_cloudinit(
     return files
 
 
-def render_firstrun(fb: FirstBoot, pw_hash: str | None, join: Join | None) -> str:
+def render_firstrun(fb: FirstBoot, pw_hash: str | None, oneshots: list[Oneshot]) -> str:
     """Imager-style firstrun.sh for Bookworm images (no cloud-init there)."""
     q = shlex.quote
     # A locked account still needs a hash: a random one nobody knows.
@@ -282,15 +312,14 @@ def render_firstrun(fb: FirstBoot, pw_hash: str | None, join: Join | None) -> st
             f"raspi-config nonint do_wifi_country {q(fb.wifi.country)} || true",
             "rfkill unblock wifi || true",
         ]
-    if join:
+    if oneshots:
+        lines.append("install -d -m 755 /usr/local/sbin")
+    for o in oneshots:
         lines += [
-            "install -d -m 755 /usr/local/sbin",
-            f"printf '%s' {q(bootstrap_script(fb, join))} "
-            ">/usr/local/sbin/pimon-firstboot",
-            "chmod 700 /usr/local/sbin/pimon-firstboot",
-            f"printf '%s' {q(BOOTSTRAP_UNIT)} "
-            ">/etc/systemd/system/pimon-firstboot.service",
-            "systemctl enable pimon-firstboot.service",
+            f"printf '%s' {q(o.script)} >{o.path}",
+            f"chmod 700 {o.path}",
+            f"printf '%s' {q(o.unit)} >{o.unit_path}",
+            f"systemctl enable {o.name}.service",
         ]
     lines += [
         "rm -f /boot/firmware/firstrun.sh",
@@ -302,16 +331,36 @@ def render_firstrun(fb: FirstBoot, pw_hash: str | None, join: Join | None) -> st
 
 
 def render(
-    fb: FirstBoot, mode: Literal["join", "standalone"], join: Join | None
+    fb: FirstBoot,
+    mode: Literal["join", "standalone"],
+    join: Join | None,
+    profile: Profile | None = None,
+    profile_name: str = "",
 ) -> dict[str, Any]:
-    """Both forms, for the helper to pick from once it sees the image."""
+    """Both forms, for the helper to pick from once it sees the image, plus
+    the profile's boot-partition edits (config.txt, cmdline.txt)."""
+    from pimon.hub.profiles import boot_edits, profile_oneshot
+
     pw_hash = hash_password(fb.password) if fb.password else None
-    j = join if mode == "join" else None
-    return {
+    oneshots: list[Oneshot] = []
+    has_join = mode == "join" and join is not None
+    if profile is not None:
+        o = profile_oneshot(profile, profile_name, reboot_self=not has_join)
+        if o is not None:
+            oneshots.append(o)
+    if has_join:
+        assert join is not None
+        oneshots.append(join_oneshot(fb, join))
+    out: dict[str, Any] = {
         "mode": mode,
-        "cloudinit-rpi": {"files": render_cloudinit(fb, pw_hash, j)},
+        "cloudinit-rpi": {"files": render_cloudinit(fb, pw_hash, oneshots)},
         "systemd": {
-            "files": {"firstrun.sh": render_firstrun(fb, pw_hash, j)},
+            "files": {"firstrun.sh": render_firstrun(fb, pw_hash, oneshots)},
             "cmdline_append": FIRSTRUN_CMDLINE,
         },
     }
+    if profile is not None:
+        edits = boot_edits(profile, profile_name)
+        if edits:
+            out["boot_edits"] = edits
+    return out
