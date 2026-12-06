@@ -249,6 +249,9 @@ the checkout it is run from. Run it once by hand after pulling this version;
 later updates can come from the dashboard. The log of the last deploy is in
 `/var/lib/pimon-helper/deploy/deploy.log`, and `journalctl -u pimon-deploy`
 has it too. Rolling back means pushing a revert commit and deploying it.
+After a deploy to the hub, any dashboard tab that was already open shows a
+bar, **pimon was updated on the hub**, with a **Reload** button: open pages
+keep running the version they loaded until reloaded.
 
 ### OS updates from the dashboard
 
