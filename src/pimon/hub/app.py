@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -25,6 +26,17 @@ from pimon.hub.store import Store
 
 log = logging.getLogger("pimon.hub")
 STATIC_DIR = Path(__file__).parent / "static"
+UI_HEADER = "X-Pimon-UI"
+
+
+def ui_build() -> str:
+    """A fingerprint of the dashboard's files. Open pages compare it with the
+    one they loaded with, and offer a reload once a deploy changes it."""
+    h = hashlib.sha256()
+    for f in sorted(p for p in STATIC_DIR.rglob("*") if p.is_file()):
+        h.update(f.relative_to(STATIC_DIR).as_posix().encode() + b"\0")
+        h.update(f.read_bytes())
+    return h.hexdigest()[:16]
 
 
 class RevalidatingStaticFiles(StaticFiles):
@@ -118,6 +130,13 @@ def create_app(
     app.state.assessments = assessments
     app.state.images = images
     app.add_middleware(AuthMiddleware, cfg=cfg)
+    build = ui_build()
+
+    @app.middleware("http")
+    async def _ui_build(request: Request, call_next: Any) -> Response:
+        resp: Response = await call_next(request)
+        resp.headers[UI_HEADER] = build
+        return resp
 
     def _node(name: str) -> NodeState:
         state = poller.nodes.get(name)

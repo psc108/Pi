@@ -76,3 +76,16 @@ def test_front_door_request_through_uvicorn(tmp_path: Path) -> None:
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+def test_responses_carry_the_dashboard_build(tmp_path: Path) -> None:
+    """Open pages compare this with the build they loaded, to offer a reload."""
+    from fastapi.testclient import TestClient
+
+    from pimon.hub.app import UI_HEADER, create_app, ui_build
+    from pimon.hub.config import HubConfig
+
+    cfg = HubConfig.model_validate({"database": str(tmp_path / "hub.db"), "nodes": []})
+    with TestClient(create_app(cfg)) as c:
+        for path in ("/", "/app.js", "/healthz", "/api/me"):
+            assert c.get(path).headers[UI_HEADER] == ui_build()

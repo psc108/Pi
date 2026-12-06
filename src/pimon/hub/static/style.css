@@ -316,3 +316,5 @@ body.role-operator #wr-root .svc-actions, body.role-viewer #wr-root .svc-actions
 .prof-form .prof-file-head input.pf-mode { flex: 0 0 5em; width: 5em; }
 body.role-operator .prof-edit, body.role-viewer .prof-edit { display: none; }
 .prof-edit { margin-bottom: 14px; }
+
+#ui-update { position: sticky; top: 0; z-index: 50; display: flex; gap: 10px; align-items: center; justify-content: center; padding: 8px 12px; background: var(--surface-1); color: var(--text-primary); border-bottom: 2px solid var(--series-1); font-size: 14px; }

@@ -86,8 +86,25 @@ function reauthIfLapsed(resp) {
   location.reload();
 }
 
+// The dashboard build this page was loaded with. After a deploy the hub sends
+// a different one: offer a reload, since an open page keeps running old code.
+let uiBuild = null;
+function checkUiBuild(resp) {
+  const b = resp.headers.get("X-Pimon-UI");
+  if (!b) return;
+  if (uiBuild === null) { uiBuild = b; return; }
+  if (b === uiBuild || $("#ui-update")) return;
+  const bar = document.createElement("div");
+  bar.id = "ui-update";
+  bar.setAttribute("role", "status");
+  bar.innerHTML = `pimon was updated on the hub. <button type="button" class="btn primary">Reload</button> <span class="muted">to use the new version</span>`;
+  bar.querySelector("button").addEventListener("click", () => location.reload());
+  document.body.prepend(bar);
+}
+
 async function api(path) {
   const resp = await fetch(path, { headers: { Accept: "application/json" } });
+  checkUiBuild(resp);
   if (!resp.ok) {
     reauthIfLapsed(resp);
     throw new Error(`${resp.status} ${resp.statusText} for ${path}`);
@@ -684,6 +701,7 @@ async function apiSend(method, path, body) {
     headers: { Accept: "application/json", "Content-Type": "application/json", "X-Pimon-Request": "1" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  checkUiBuild(resp);
   let data = null;
   try { data = await resp.json(); } catch { /* non-JSON error body */ }
   if (!resp.ok) {
