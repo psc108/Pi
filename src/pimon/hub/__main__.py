@@ -81,6 +81,11 @@ def main(argv: list[str] | None = None) -> int:
         ssl_certfile=str(cfg.tls_certfile) if cfg.tls_certfile else None,
         ssl_keyfile=str(cfg.tls_keyfile) if cfg.tls_keyfile else None,
         access_log=False,
+        # uvicorn would otherwise replace the peer address with X-Forwarded-For
+        # on connections from 127.0.0.1, so the front door (NGINX on loopback)
+        # would look like the browser's LAN address. pimon reads X-Real-IP
+        # itself, and only after checking the proxy secret.
+        proxy_headers=False,
     )
     return 0
 
