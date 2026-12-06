@@ -11,11 +11,30 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 from pathlib import Path
 from typing import Any
 
 MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 DEFAULT_SOCKET_PATH = Path("/run/pimon/helper.sock")
+
+# Requests that change nothing: not logged by the helper, and safe to send
+# again when the helper closed the connection without answering.
+READ_ONLY_OPS = frozenset(
+    {
+        "list_services",
+        "describe",
+        "read_file",
+        "deploy_status",
+        "os_status",
+        "stress_status",
+        "image_status",
+        "image_disks",
+    }
+)
+# systemd closes connections past the socket's MaxConnections at once; a page
+# that asks for several statuses together can hit that. Back off and retry.
+RETRY_DELAYS = (0.1, 0.3, 0.6, 1.2)
 
 # Error codes, and the HTTP status the agent maps each one to.
 ERROR_STATUS = {
@@ -39,6 +58,9 @@ class HelperError(Exception):
         self.code = code if code in ERROR_STATUS else "internal"
         self.message = message
         self.detail = detail or {}
+        # True when the helper never saw the request (connection refused or
+        # dropped unanswered): safe to retry a read-only request.
+        self.busy = False
 
     def to_response(self) -> dict[str, Any]:
         return {
@@ -47,6 +69,12 @@ class HelperError(Exception):
             "message": self.message,
             "detail": self.detail,
         }
+
+
+def _busy(message: str) -> HelperError:
+    exc = HelperError("unavailable", f"{message} (too many requests at once?)")
+    exc.busy = True
+    return exc
 
 
 class HelperClient:
@@ -58,6 +86,17 @@ class HelperClient:
 
     def call(self, request: dict[str, Any]) -> Any:
         payload = json.dumps(request).encode() + b"\n"
+        retry = request.get("op") in READ_ONLY_OPS
+        for delay in RETRY_DELAYS if retry else ():
+            try:
+                return self._call_once(payload)
+            except HelperError as exc:
+                if not exc.busy:
+                    raise
+            time.sleep(delay)
+        return self._call_once(payload)
+
+    def _call_once(self, payload: bytes) -> Any:
         chunks: list[bytes] = []
         total = 0
         try:
@@ -81,11 +120,15 @@ class HelperClient:
                 f"privileged helper not reachable at {self.socket_path} ({exc}); "
                 "install it with: deploy/install.sh --role agent --enable-control",
             ) from exc
+        except (ConnectionResetError, BrokenPipeError) as exc:
+            raise _busy(f"helper connection failed: {exc}") from exc
         except OSError as exc:
             raise HelperError(
                 "unavailable", f"helper connection failed: {exc}"
             ) from exc
 
+        if not chunks:
+            raise _busy("the helper closed the connection without answering")
         try:
             resp = json.loads(b"".join(chunks))
         except ValueError as exc:

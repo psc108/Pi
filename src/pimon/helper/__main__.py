@@ -22,7 +22,7 @@ from typing import Any
 from pimon.common import ConfigError
 from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig
 from pimon.helper.ops import Helper
-from pimon.helper.protocol import MAX_MESSAGE_BYTES, HelperError
+from pimon.helper.protocol import MAX_MESSAGE_BYTES, READ_ONLY_OPS, HelperError
 
 log = logging.getLogger("pimon.helper")
 
@@ -96,16 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         _respond(HelperError("invalid", "request is not valid JSON").to_response())
         return 1
 
-    if isinstance(request, dict) and request.get("op") not in (
-        "list_services",
-        "describe",
-        "read_file",
-        "deploy_status",
-        "os_status",
-        "stress_status",
-        "image_status",
-        "image_disks",
-    ):
+    if isinstance(request, dict) and request.get("op") not in READ_ONLY_OPS:
         log.info(
             "request from uid %s: op=%s service=%s action=%s file=%s apply=%s",
             peer,

@@ -313,3 +313,60 @@ def test_config_rejects_bad_values() -> None:
         HelperConfig.model_validate({"services": {"Bad Name": {"unit": "a.service"}}})
     with pytest.raises(ValidationError):
         HelperConfig.model_validate({"services": {"x": {"unit": "a.service", "y": 1}}})
+
+
+# ---------------------------------------------------------------- client
+
+
+def _flaky_helper(sock_path: Path, drop: int, seen: list[bytes]) -> None:
+    """Answer like the helper, but close the first `drop` connections unanswered
+    (what systemd does past the socket's MaxConnections)."""
+    import json
+    import socket
+    import threading
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(8)
+
+    def run() -> None:
+        n = 0
+        while True:
+            conn, _ = srv.accept()
+            with conn:
+                data = b""
+                while chunk := conn.recv(65536):
+                    data += chunk
+                seen.append(data)
+                n += 1
+                if n > drop:
+                    conn.sendall(json.dumps({"ok": True, "result": n}).encode())
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def test_client_retries_read_only_requests_the_helper_dropped(tmp_path: Path) -> None:
+    from pimon.helper.protocol import HelperClient
+
+    seen: list[bytes] = []
+    _flaky_helper(tmp_path / "h.sock", drop=2, seen=seen)
+    client = HelperClient(tmp_path / "h.sock", timeout=5)
+    assert client.call({"op": "image_status"}) == 3
+    assert len(seen) == 3
+
+
+def test_client_never_resends_a_request_that_changes_things(tmp_path: Path) -> None:
+    from pimon.helper.protocol import HelperClient, HelperError
+
+    seen: list[bytes] = []
+    _flaky_helper(tmp_path / "h.sock", drop=1, seen=seen)
+    client = HelperClient(tmp_path / "h.sock", timeout=5)
+    with pytest.raises(HelperError) as err:
+        client.call({"op": "image_start", "request": {}})
+    assert err.value.code == "unavailable" and len(seen) == 1
+
+
+def test_helper_socket_allows_a_node_pages_worth_of_requests() -> None:
+    unit = Path("deploy/systemd/pimon-helper.socket").read_text()
+    limit = int(unit.split("MaxConnections=")[1].split()[0])
+    assert limit >= 8

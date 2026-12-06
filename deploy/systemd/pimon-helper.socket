@@ -9,9 +9,11 @@ SocketUser=root
 SocketGroup=pimon
 SocketMode=0660
 DirectoryMode=0755
-# One helper process per request, so no long-running root daemon.
+# One helper process per request, so no long-running root daemon. A node page
+# asks for several statuses at once; the agent retries read-only requests
+# that land past the limit.
 Accept=yes
-MaxConnections=4
+MaxConnections=16
 
 [Install]
 WantedBy=sockets.target
