@@ -166,6 +166,24 @@ class StressConfig(BaseModel):
         return v
 
 
+class ImagingConfig(BaseModel):
+    """Writing disk images from the hub's store to disks on this node."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Only disks with nothing on them in use (not the one the node runs
+    # from) are ever offered; turn it off to refuse writes altogether.
+    enabled: bool = True
+    state_dir: Path = Path("/var/lib/pimon-helper/image")
+
+    @field_validator("state_dir")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+
 class HelperConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -178,6 +196,7 @@ class HelperConfig(BaseModel):
     deploy: DeployConfig | None = None
     os_updates: OsUpdateConfig = Field(default_factory=OsUpdateConfig)
     stress: StressConfig = Field(default_factory=StressConfig)
+    imaging: ImagingConfig = Field(default_factory=ImagingConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

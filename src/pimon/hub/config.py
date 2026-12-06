@@ -110,6 +110,18 @@ class HubConfig(BaseModel):
     # The cluster CA's root certificate (public; deploy/frontdoor.sh makes it).
     # Join commands pin its SHA-256 so a new Pi can trust the front door.
     ca_file: Path | None = None
+    # Disk images ("Images" page). Downloads and uploads are kept here;
+    # image_dirs are folders of your own images (.img, .img.xz, .img.gz) that
+    # are listed but never changed. The hub can't see /home (its unit has
+    # ProtectHome), so use somewhere like /srv/images.
+    image_store: Path = Path("/var/lib/pimon/images")
+    image_dirs: list[Path] = Field(default_factory=list)
+    # A disk written in "join" mode clones pimon from here on first boot.
+    pimon_repo: str | None = Field(default=None, pattern=r"^https://[^\s'\"]+$")
+    # The hub address new Pis join through. Default: the way you reach the
+    # dashboard (the front door's https name, with its CA pinned). Set it when
+    # new Pis can't resolve that name, e.g. http://192.168.1.182:8080.
+    join_url: str | None = Field(default=None, pattern=r"^https?://[^/\s]+/?$")
     nodes: list[NodeConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")

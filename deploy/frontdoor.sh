@@ -667,6 +667,18 @@ $(upstream_headers)
         proxy_read_timeout 300s;
     }
 
+    # Disk image uploads (several GB): no size limit, streamed straight to
+    # the hub rather than spooled to NGINX's own disk first.
+    location = /api/images/upload {
+        auth_request /internal/authelia/authz;
+$(identity_headers)
+$(upstream_headers)
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
     location / {
         auth_request /internal/authelia/authz;
         auth_request_set \$pimon_redirect \$upstream_http_location;

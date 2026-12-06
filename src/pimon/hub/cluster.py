@@ -539,19 +539,27 @@ def ca_fingerprint(ca_file: Path | None) -> str | None:
     return hashlib.sha256(der).hexdigest()
 
 
-def _join_command(cfg: HubConfig, request: Request, code: str) -> str:
-    """The install.sh line for a new Pi, pointing at the hub the way the
-    admin reached it. Behind the front door that is https on its public name
-    (NGINX talks plain http to the hub, so base_url would say http), with the
-    root CA pinned by fingerprint: the new Pi doesn't trust it yet."""
+def join_target(cfg: HubConfig, request: Request) -> tuple[str, str | None]:
+    """The hub URL a new Pi joins through, and the CA fingerprint to pin.
+
+    hub.yaml's join_url wins. Otherwise the way the admin reached the hub:
+    behind the front door that is https on its public name (NGINX talks plain
+    http to the hub, so base_url would say http), with the root CA pinned by
+    fingerprint because the new Pi doesn't trust it yet."""
+    if cfg.join_url:
+        url = cfg.join_url.rstrip("/")
+        return url, ca_fingerprint(cfg.ca_file) if url.startswith("https") else None
     hub = str(request.base_url).rstrip("/")
-    extra = ""
     host = request.headers.get("host", "")
     if request.scope.get("pimon.via") == "proxy" and HOST_RE.match(host):
-        hub = f"https://{host}"
-        fp = ca_fingerprint(cfg.ca_file)
-        if fp:
-            extra = f" --ca-fingerprint {fp}"
+        return f"https://{host}", ca_fingerprint(cfg.ca_file)
+    return hub, None
+
+
+def _join_command(cfg: HubConfig, request: Request, code: str) -> str:
+    """The install.sh line for a new Pi."""
+    hub, fp = join_target(cfg, request)
+    extra = f" --ca-fingerprint {fp}" if fp else ""
     return f"sudo ./deploy/install.sh --join {hub} --code {code}{extra}"
 
 

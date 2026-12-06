@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal, Protocol
 
-from fastapi import Depends, FastAPI, HTTPException, Path, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -43,6 +43,29 @@ class StressRequest(BaseModel):
     hold_s: int | None = None
     burnin_s: int | None = None
     peer: str | None = Field(default=None, max_length=253)
+
+
+class ImageSource(BaseModel):
+    """Where the helper downloads the image: the hub that sent this request,
+    on its own port, with a one-time ticket."""
+
+    scheme: Literal["http", "https"] = "http"
+    port: int = Field(ge=1, le=65535)
+    image_id: int = Field(ge=1)
+    ticket: str = Field(pattern=r"^[A-Za-z0-9_-]{32,128}$")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    download_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    image_size: int = Field(gt=0)
+    compression: Literal["xz", "gz", "none"]
+
+
+class ImageStartRequest(BaseModel):
+    disk: str = Field(pattern=r"^/dev/[A-Za-z0-9/_-]{1,60}$")
+    disk_id: str = Field(pattern=r"^[0-9a-f]{16}$")
+    image_name: str = Field(default="", max_length=200)
+    source: ImageSource
+    init_format: Literal["cloudinit-rpi", "systemd"] | None = None
+    customise: dict[str, Any] | None = None
 
 
 class DeployRequest(BaseModel):
@@ -195,6 +218,43 @@ def create_app(
     def stress_stop() -> Any:
         log.info("stress: stop requested")
         return call({"op": "stress_stop"})
+
+    @app.get("/api/v1/disks", dependencies=admin)
+    def image_disks() -> Any:
+        return call({"op": "image_disks"})
+
+    @app.get("/api/v1/image", dependencies=admin)
+    def image_status() -> Any:
+        return call({"op": "image_status"})
+
+    @app.post("/api/v1/image/start", dependencies=admin)
+    def image_start(request: Request, body: ImageStartRequest) -> Any:
+        # The hub is whoever sent this (with the admin token): fetch from it.
+        hub = request.client.host if request.client else "127.0.0.1"
+        if ":" in hub:
+            hub = f"[{hub}]"
+        src = body.source
+        log.info("image: write %s to %s requested", body.image_name, body.disk)
+        return call(
+            {
+                "op": "image_start",
+                "disk": body.disk,
+                "disk_id": body.disk_id,
+                "image_name": body.image_name,
+                "init_format": body.init_format,
+                "customise": body.customise,
+                "source": {
+                    "url": f"{src.scheme}://{hub}:{src.port}"
+                    f"/api/images/blob/{src.image_id}",
+                    **src.model_dump(exclude={"scheme", "port", "image_id"}),
+                },
+            }
+        )
+
+    @app.post("/api/v1/image/stop", dependencies=admin)
+    def image_stop() -> Any:
+        log.info("image: stop requested")
+        return call({"op": "image_stop"})
 
     @app.get("/api/v1/os", dependencies=admin)
     def os_status() -> Any:

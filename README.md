@@ -34,6 +34,7 @@ ordered groups, with sign-in through an Authelia front door.
 | Stress test | CPU, memory, storage and network each held within 1% of the node's rated maximum, then a burn-in stability soak | [Stress test](#stress-test-from-the-dashboard) |
 | Assessments | Every stress run kept on the hub by node and board serial; new Pis assessed automatically when they join | [Assessment records](#assessment-records) |
 | Cluster | Ordered groups; new Pis added with a one-time join code (`install.sh --join`) | [Groups and adding Pis](#groups-and-adding-pis) |
+| Disk images | Raspberry Pi OS (official list), uploads or your own folder of images, written to an SD card or SSD attached to any node; verified, then set up to join the cluster or to stand alone on first boot | [Disk images](#disk-images-writing-sd-cards-and-ssds) |
 | Front door | `deploy/frontdoor.sh`: HTTPS from the cluster's own CA, Authelia sign-in (password + TOTP), roles viewer/operator/admin; local-only password login as the fallback | [Front door](#front-door-https-and-sign-in) |
 
 Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
@@ -540,6 +541,80 @@ when the test starts, and fails if it becomes busy part-way through.
 Assess new Pis one at a time, or run a second server on another port (a copy
 of `pimon-iperf3.service` with `--port 5202`, and that port in `stress.port`).
 
+### Disk images: writing SD cards and SSDs
+
+The **Images** page keeps disk images on the hub. Each node's **Write image**
+card writes one to a disk attached to that node: an SD card in a USB reader,
+a USB SSD, or a second disk the Pi doesn't run from.
+
+**Where images come from**
+
+| Source | How | Checked against |
+|---|---|---|
+| Raspberry Pi OS | **Add from Raspberry Pi OS…**: the list Raspberry Pi Imager uses; the hub downloads the image into `image_store` | the SHA-256 Raspberry Pi publishes; a mismatch is deleted |
+| Upload | **Upload…** a `.img`, `.img.xz` or `.img.gz` (through the front door: no size limit) | its own SHA-256, worked out once it arrives |
+| Your folder | list folders under `image_dirs` in hub.yaml; never changed or deleted by pimon | its own SHA-256, worked out when first seen or changed |
+
+Every image is decompressed and hashed once before it can be written, so each
+write is checked end to end.
+
+**Writing.** Pick a disk, an image, and what the disk should do on its first
+boot, then **Write…** and confirm. Only whole disks with nothing on them in
+use are offered: the disk the node runs from, anything mounted, swap, and
+LVM/RAID/encrypted disks are listed with the reason and can't be picked. The
+node's helper then:
+
+1. downloads the image straight from the hub, with a one-time ticket
+   (`/api/images/blob/{id}` on the hub's port, 8080), decompressing as it
+   writes;
+2. checks the SHA-256 of what it wrote, then reads the whole disk back and
+   checks it again (a bad card or reader shows up here; a disk that fails is
+   wiped at the start so it can't boot half-written);
+3. puts the first-boot settings on its boot partition.
+
+Re-plugging or swapping the card after picking it is caught: the request names
+the disk by its path *and* an id from its serial, size and model. Expect a few
+minutes per GB on an SD card; the page can be closed meanwhile.
+
+**First boot: join the cluster, or standalone.** Both set the hostname, a
+user (password and/or SSH keys, with sudo), time zone, keyboard and,
+optionally, Wi-Fi. Passwords are hashed on the hub and never stored.
+*Join the cluster* also makes a one-use join code (valid 7 days, in the group
+you pick, assessed after joining if you tick it) and installs a service that,
+once the new Pi is on the network, clones pimon from `pimon_repo` and runs
+`install.sh --join` with it. Power the Pi up and it appears on the Cluster
+page a few minutes later; its first-boot log is
+`/var/log/pimon-firstboot.log`.
+
+Current Raspberry Pi OS (Trixie) takes the settings through cloud-init
+(`user-data`, `network-config`); the Legacy (Bookworm) images through a
+`firstrun.sh` on the kernel command line, as Raspberry Pi Imager does. pimon
+writes both and the node uses whichever the image has. Images that are
+neither (other OSes) are written and verified, then reported as not set up.
+
+**Before the first join-mode write**, in hub.yaml:
+
+```yaml
+pimon_repo: https://github.com/<you>/Pi.git     # where new Pis clone pimon from
+# Only if new Pis can't resolve the front door's name (e.g. DHCP hands out
+# a different DNS server): join over the LAN instead.
+# join_url: http://192.168.1.182:8080
+```
+
+Then `systemctl restart pimon-hub`. Nodes fetch images from the hub's port
+directly, so leave `listen_host` at `0.0.0.0` and the hub's 8080 rule in ufw
+(the front door still blocks the dashboard on that port: only the ticketed
+download path and `/api/join` answer there without sign-in).
+
+Notes:
+- The join code sits in clear text on the card's boot partition until first
+  boot. It works once, for 7 days; revoke it on the Cluster page if a card goes
+  astray.
+- Writing to the disk a Pi runs from isn't possible. To move a Pi to a fresh
+  disk, write the other disk (e.g. a USB SSD), then boot from it.
+- Turn writing off on a node with `imaging: {enabled: false}` in its
+  helper.yaml.
+
 ### Development
 
 ```bash
@@ -571,6 +646,9 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/stress`, `POST …/stress/start`, `POST …/stress/stop` | Basic + `X-Pimon-Request: 1` on `POST` |
 | hub | `GET /api/cluster`; `POST/PUT /api/cluster/groups`, `DELETE …/groups/{group}`; `PUT /api/cluster/nodes/{name}/group`, `DELETE /api/cluster/nodes/{name}`; `POST /api/cluster/join-codes`, `DELETE …/join-codes/{id}` | Basic + `X-Pimon-Request: 1` on changes |
 | hub | `POST /api/join` (`{"code", "name", "port", "token", "admin_token"}`) | join code only (used by `install.sh --join`) |
+| agent | `GET /api/v1/disks`, `GET /api/v1/image`, `POST /api/v1/image/start`, `POST /api/v1/image/stop` | admin token |
+| hub | `GET /api/images`, `GET /api/images/catalogue`; `POST /api/images/fetch` (`{"url"}`), `POST /api/images/upload?name=…` (raw body), `DELETE /api/images/{id}`; `GET /api/nodes/{name}/disks`, `GET …/image`, `POST …/image/start`, `POST …/image/stop` | viewer to read; admin + `X-Pimon-Request: 1` to change |
+| hub | `GET /api/images/blob/{id}` | `X-Pimon-Image-Ticket` only (used by a node's helper) |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
 
 ## Configuration reference
@@ -602,6 +680,10 @@ dashboard hides them.
 | `retention_days` | `7` | History retention (pruned hourly) |
 | `stress_peer` | none | iperf3 server for new Pis' assessments, when the node has no `stress.peer` |
 | `ca_file` | none | The cluster root CA certificate (written by `frontdoor.sh`); join commands made through the front door pin its fingerprint |
+| `image_store` | `/var/lib/pimon/images` | Where downloaded and uploaded disk images are kept |
+| `image_dirs` | `[]` | Folders of your own images, listed but never changed (not under `/home`: the hub can't see it) |
+| `pimon_repo` | none | git URL new Pis clone pimon from; needed to write disks that join the cluster |
+| `join_url` | how you reach the dashboard | Hub address new Pis join through, e.g. `http://192.168.1.182:8080` |
 | `auth.username` / `auth.password_hash` | unset | Dashboard password login (admin); hash from `pimon-hub hash-password`. Local-only once `proxy_auth` is set |
 | `proxy_auth.secret_file` | n/a | Shared secret the front door sends as `X-Pimon-Proxy-Secret` (≥ 32 chars, 640 root:pimon) |
 | `proxy_auth.trusted_proxies` | `[127.0.0.1, ::1]` | Addresses/CIDRs the front door connects from |
@@ -644,6 +726,8 @@ dashboard hides them.
 | `stress.hold_s` / `stress.burnin_s` | `300` / `1800` | Default hold per area and burn-in length (dashboard can change) |
 | `stress.peer` / `stress.port` | none / `5201` | Default iperf3 server for the network test |
 | `stress.work_dir` | `/var/tmp` | Scratch file for the storage test (must be on the disk under test) |
+| `imaging.enabled` | `true` | Show the Write image card and allow writing disk images to unused disks |
+| `imaging.state_dir` | `/var/lib/pimon-helper/image` | Job state and log |
 
 ## Security notes
 

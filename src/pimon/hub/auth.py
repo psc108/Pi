@@ -20,6 +20,7 @@ from pimon.hub.config import ROLES, HubConfig
 _N, _R, _P = 2**14, 8, 1
 # /api/join: a new Pi has no login, only a join code (checked there).
 _OPEN_PATHS = {"/healthz", "/api/join"}
+_BLOB_PREFIX = "/api/images/blob/"
 
 
 def hash_password(password: str) -> str:
@@ -120,7 +121,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
         scope = request.scope
         proxied = self._from_front_door(request, peer)
         scope["pimon.client"] = self._real_client(request) if proxied else peer
-        if request.url.path in _OPEN_PATHS:
+        # Image downloads by a node's helper carry a one-time ticket instead,
+        # checked by the endpoint itself.
+        path = request.url.path
+        if path in _OPEN_PATHS or (
+            path.startswith(_BLOB_PREFIX) and request.method in ("GET", "HEAD")
+        ):
             return await call_next(request)  # type: ignore[operator]
 
         if proxied:

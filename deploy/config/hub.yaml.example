@@ -19,11 +19,20 @@ log_level: info
 # Remote-User / Remote-Groups only from trusted_proxies AND with the shared
 # secret NGINX adds as X-Pimon-Proxy-Secret. With this set, the 'auth'
 # password login above works only from this host (ssh -L 18080:127.0.0.1:8080),
-# the way in when the front door is down. Bind the hub to 127.0.0.1 then.
+# the way in when the front door is down. Signed-in pages on this port then
+# answer 403 to the LAN; keep listen_host 0.0.0.0 anyway if Pis write disk
+# images (they download from here) or join over plain http (join_url).
 # proxy_auth:
 #   secret_file: /etc/pimon/proxy.secret     # 640 root:pimon, >= 32 chars
 #   trusted_proxies: [127.0.0.1, "::1"]
 #   group_roles: {admins: admin, operators: operator, viewers: viewer}
+
+# Disk images (Images page). Nodes download images from this hub's port, so
+# keep listen_host 0.0.0.0 if other Pis are to write them.
+# image_store: /var/lib/pimon/images
+# image_dirs: [/srv/images]                 # your own .img/.img.xz/.img.gz files
+# pimon_repo: https://github.com/<you>/Pi.git   # for disks that join the cluster
+# join_url: http://192.168.1.182:8080       # if new Pis can't resolve the front door
 
 # tls_certfile: /etc/pimon/tls/hub.crt
 # tls_keyfile:  /etc/pimon/tls/hub.key

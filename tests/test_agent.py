@@ -374,3 +374,47 @@ def test_stress_endpoints_relay() -> None:
         }
         client.post("/api/v1/stress/stop", headers=admin)
         assert helper.requests[-1] == {"op": "stress_stop"}
+
+
+def test_image_endpoints_fetch_from_the_hub_that_asked() -> None:
+    helper = RecordingHelper()
+    app = create_app(
+        FakeSampler(),  # type: ignore[arg-type]
+        TOKEN,
+        manage_sampler=False,
+        admin_token=ADMIN,
+        helper=helper,
+    )
+    admin = {"Authorization": f"Bearer {ADMIN}"}
+    body = {
+        "disk": "/dev/sda",
+        "disk_id": "0123456789abcdef",
+        "image_name": "Raspberry Pi OS Lite",
+        "source": {
+            "port": 8080,
+            "image_id": 3,
+            "ticket": "T" * 43,
+            "sha256": "a" * 64,
+            "image_size": 2_000_000_000,
+            "compression": "xz",
+        },
+    }
+    with TestClient(app) as client:
+        assert client.get("/api/v1/disks").status_code == 401
+        client.get("/api/v1/disks", headers=admin)
+        assert helper.requests[-1] == {"op": "image_disks"}
+        assert client.post("/api/v1/image/start", json=body).status_code == 401
+        bad = {**body, "disk": "/dev/sda; rm -rf /"}
+        assert (
+            client.post("/api/v1/image/start", headers=admin, json=bad).status_code
+            == 422
+        )
+        r = client.post("/api/v1/image/start", headers=admin, json=body)
+        assert r.status_code == 200, r.text
+        sent = helper.requests[-1]
+        # TestClient's peer is "testclient": the address the hub called from.
+        assert sent["source"]["url"] == "http://testclient:8080/api/images/blob/3"
+        assert sent["source"]["ticket"] == "T" * 43
+        assert "port" not in sent["source"] and sent["op"] == "image_start"
+        client.post("/api/v1/image/stop", headers=admin)
+        assert helper.requests[-1] == {"op": "image_stop"}

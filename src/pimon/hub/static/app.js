@@ -135,12 +135,15 @@ function route() {
   const um = hash.match(/^#\/node\/([^/]+)\/updates$/);
   const om = hash.match(/^#\/node\/([^/]+)\/os$/);
   const xm = hash.match(/^#\/node\/([^/]+)\/stress$/);
+  const wm = hash.match(/^#\/node\/([^/]+)\/image$/);
   const cm = hash === "#/cluster";
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
     : um ? { kind: "updates", name: decodeURIComponent(um[1]) }
       : om ? { kind: "os", name: decodeURIComponent(om[1]) }
         : xm ? { kind: "stress", name: decodeURIComponent(xm[1]) }
+          : wm ? { kind: "image", name: decodeURIComponent(wm[1]) }
+          : hash === "#/images" ? { kind: "images" }
           : cm ? { kind: "cluster" }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
   svcCards.node = null;
@@ -162,6 +165,8 @@ async function tick() {
     else if (current.kind === "updates") await renderUpdatesPage(current.name);
     else if (current.kind === "os") await renderOsPage(current.name);
     else if (current.kind === "stress") await renderStressPage(current.name);
+    else if (current.kind === "image") await renderWritePage(current.name);
+    else if (current.kind === "images") await renderImagesPage();
     else if (current.kind === "cluster") await renderClusterPage();
     else await renderNode(current.name);
     $("#last-refresh").textContent = `Updated ${new Date().toLocaleTimeString()}`;
@@ -1190,18 +1195,20 @@ async function renderServiceCards(node) {
   svcCards.loading = true;
   svcCards.lastFetch = Date.now();
   try {
-    const [list, deploy, os, stressSt] = await Promise.all([
+    const [list, deploy, os, stressSt, imageSt] = await Promise.all([
       apiSend("GET", `/api/nodes/${enc(node)}/services`),
       // Older agents lack these APIs; just leave their cards out.
       apiSend("GET", `/api/nodes/${enc(node)}/deploy`).catch(() => null),
       apiSend("GET", `/api/nodes/${enc(node)}/os`).catch(() => null),
       apiSend("GET", `/api/nodes/${enc(node)}/stress`).catch(() => null),
+      apiSend("GET", `/api/nodes/${enc(node)}/image`).catch(() => null),
     ]);
     if (current?.kind !== "node" || current.name !== node) return;
     const cards = list.services.map((s) => serviceCard(node, s));
     // Deploys, OS upgrades and stress tests are for admins only.
     if (isAdmin() && os?.configured) cards.push(osCard(node, os));
     if (isAdmin() && stressSt?.configured) cards.push(stressCard(node, stressSt));
+    if (isAdmin() && imageSt?.configured) cards.push(imageCard(node, imageSt));
     if (isAdmin() && deploy?.configured) cards.push(updatesCard(node, deploy));
     root.innerHTML = cards.length ? `<h3>Management</h3><div class="svc-cards">${cards.join("")}</div>` : "";
   } catch (err) {
@@ -2400,6 +2407,410 @@ async function copyText(text) {
   try { ok = document.execCommand("copy"); } catch { ok = false; }
   ta.remove();
   return ok;
+}
+
+// ---------------------------------------------------------------- disk images
+
+const img = { store: null, catalogue: null, catOpen: false, upload: null };
+const IMG_STATUS = {
+  ready: ["good", "Ready"], downloading: ["pending", "Downloading"], checking: ["pending", "Checking"],
+  uploading: ["pending", "Uploading"], failed: ["critical", "Failed"],
+};
+const imgBadge = (r) => {
+  const [k, l] = IMG_STATUS[r.status] || ["offline", r.status];
+  return badge(k === "pending" ? "warning" : k, isNum(r.progress) ? `${l} ${Math.round(r.progress * 100)}%` : l);
+};
+const IMG_SOURCE = { catalogue: "Raspberry Pi OS", upload: "uploaded", folder: "your folder" };
+
+function ensureImagesLayout() {
+  if ($("#img-root")) return;
+  view.innerHTML = `<div id="img-root">
+    <section class="panel wide">
+      <div class="svc-head"><h2>Disk images</h2><span class="muted img-where"></span><span class="spacer"></span>
+        <div class="svc-actions admin-only">
+          <button type="button" class="btn img-cat-btn">Add from Raspberry Pi OS…</button>
+          <label class="btn img-up-label">Upload…<input type="file" class="img-file" accept=".img,.xz,.gz" hidden></label>
+        </div></div>
+      <div class="svc-result img-result" role="status" aria-live="polite"></div>
+      <div class="img-cat"></div>
+      <div class="img-table"></div>
+      <p class="muted img-notes"></p>
+    </section></div>`;
+  const root = $("#img-root");
+  root.querySelector(".img-cat-btn").addEventListener("click", () => toggleCatalogue());
+  root.querySelector(".img-file").addEventListener("change", (ev) => {
+    const f = ev.target.files[0];
+    ev.target.value = "";
+    if (f) uploadImage(f);
+  });
+}
+
+function setImgResult(kind, msg) {
+  const el = $("#img-root .img-result");
+  if (!el) return;
+  const cls = { good: "ok-box", pending: "info-box", critical: "error-box" }[kind];
+  el.innerHTML = msg ? `<div class="${cls}">${kind !== "pending" ? badge(kind, kind === "good" ? "Done" : "Failed") + " " : ""}${esc(msg)}</div>` : "";
+}
+
+async function toggleCatalogue() {
+  const box = $("#img-root .img-cat");
+  img.catOpen = !img.catOpen;
+  if (!img.catOpen) { box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="info-box">Loading the Raspberry Pi OS list…</div>`;
+  try {
+    img.catalogue = (await api("/api/images/catalogue")).images;
+  } catch (err) {
+    box.innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+    return;
+  }
+  const have = new Set((img.store?.images || []).filter((r) => r.status !== "failed").map((r) => r.url));
+  const rows = img.catalogue.map((e, i) => [
+    `<b>${esc(e.name)}</b><div class="muted">${esc(e.description)}</div>`,
+    esc(e.release_date || ""),
+    `${fmtBytes(e.download_size)} <span class="muted">→ ${fmtBytes(e.image_size)}</span>`,
+    esc(e.devices.filter((d) => /^pi[45]/.test(d)).join(", ") || e.devices.join(", ")),
+    have.has(e.url) ? `<span class="muted">in the store</span>` : `<button type="button" class="btn img-fetch" data-i="${i}">Add</button>`,
+  ]);
+  box.innerHTML = `<h3>Raspberry Pi OS <span class="muted">· the list Raspberry Pi Imager uses; checked against its published SHA-256</span></h3>${table(["Image", "Released", "Download → written", "Boards", ""], rows)}`;
+  box.querySelectorAll(".img-fetch").forEach((b) => b.addEventListener("click", async () => {
+    const e = img.catalogue[Number(b.dataset.i)];
+    b.disabled = true;
+    try {
+      await apiSend("POST", "/api/images/fetch", { url: e.url });
+      setImgResult("pending", `Downloading ${e.name}: it shows below, then is checked before it can be written.`);
+      img.catOpen = true;
+      b.outerHTML = `<span class="muted">in the store</span>`;
+      clearTimeout(pollTimer);
+      tick();
+    } catch (err) {
+      b.disabled = false;
+      setImgResult("critical", err.message);
+    }
+  }));
+}
+
+function uploadImage(file) {
+  if (!/\.img(\.xz|\.gz)?$/.test(file.name)) {
+    setImgResult("critical", "Pick a .img, .img.xz or .img.gz file.");
+    return;
+  }
+  const xhr = new XMLHttpRequest();
+  img.upload = { name: file.name, done: 0, total: file.size };
+  xhr.open("POST", `/api/images/upload?name=${enc(file.name)}`);
+  xhr.setRequestHeader("X-Pimon-Request", "1");
+  xhr.setRequestHeader("Content-Type", "application/octet-stream");
+  xhr.upload.onprogress = (ev) => {
+    img.upload.done = ev.loaded;
+    setImgResult("pending", `Uploading ${file.name}: ${fmtBytes(ev.loaded)} of ${fmtBytes(file.size)} (${Math.round(ev.loaded / file.size * 100)}%). Keep this page open.`);
+  };
+  xhr.onload = () => {
+    img.upload = null;
+    if (xhr.status === 200) setImgResult("good", `Uploaded ${file.name}; it is being checked.`);
+    else {
+      let msg = `${xhr.status} ${xhr.statusText}`;
+      try { msg = JSON.parse(xhr.responseText).detail || msg; } catch { /* not JSON */ }
+      setImgResult("critical", `Upload failed: ${msg}`);
+    }
+    clearTimeout(pollTimer);
+    tick();
+  };
+  xhr.onerror = () => { img.upload = null; setImgResult("critical", "Upload failed: the connection dropped."); };
+  xhr.send(file);
+  setImgResult("pending", `Uploading ${file.name}…`);
+}
+
+async function renderImagesPage() {
+  setCrumbs(`<a href="#/">Fleet</a> / images`);
+  ensureImagesLayout();
+  const d = await api("/api/images");
+  img.store = d;
+  const root = $("#img-root");
+  root.querySelector(".img-where").textContent = `${d.store}${isNum(d.free_bytes) ? ` · ${fmtBytes(d.free_bytes)} free` : ""}`;
+  const rows = d.images.map((r) => [
+    `<b>${esc(r.name)}</b>${r.error ? `<div class="warn-text">${esc(r.error)}</div>` : ""}`,
+    esc(IMG_SOURCE[r.source] || r.source),
+    r.image_size ? fmtBytes(r.image_size) : dash,
+    imgBadge(r),
+    esc(r.release_date || fmtTime(r.added)),
+    r.source !== "folder" && isAdmin() ? `<button type="button" class="btn img-del" data-id="${r.id}">Delete</button>` : "",
+  ]);
+  root.querySelector(".img-table").innerHTML = d.images.length
+    ? table(["Image", "From", "Size", "Status", "Released / added", ""], rows)
+    : `<div class="muted">No images yet. Add one from the Raspberry Pi OS list, upload one, or list a folder of your own as <span class="mono">image_dirs</span> in hub.yaml.</div>`;
+  root.querySelectorAll(".img-del").forEach((b) => b.addEventListener("click", () => confirmClick(b, async () => {
+    try { await apiSend("DELETE", `/api/images/${b.dataset.id}`); } catch (err) { setImgResult("critical", err.message); }
+    clearTimeout(pollTimer);
+    tick();
+  })));
+  root.querySelector(".img-notes").innerHTML = [
+    d.image_dirs.length ? `Also listing ${d.image_dirs.map((x) => `<span class="mono">${esc(x)}</span>`).join(", ")}.` : "",
+    d.join_ready ? "" : `Disks that <b>join the cluster</b> need <span class="mono">pimon_repo</span> in hub.yaml (where a new Pi clones pimon from).`,
+    "Write an image from a node's page: <b>Write image</b>.",
+  ].filter(Boolean).join(" ");
+}
+
+// ---- writing an image on a node
+
+const wr = { node: null, disks: null, status: null, images: null, groups: [], lastJob: null, busy: false };
+const WR_KEY = "pimon.write";
+const WR_PHASE = { launching: "Starting", writing: "Writing", verifying: "Verifying", "first-boot setup": "First-boot setup", done: "Done", failed: "Failed", stopped: "Stopped" };
+
+function imageCard(node, st) {
+  const job = st.job;
+  let b = badge("offline", "Idle");
+  if (st.running) b = badge("warning", `${WR_PHASE[job?.phase] || "Writing"} ${wrPercent(job)}%`);
+  else if (job?.status === "done") b = badge("good", "Last write done");
+  else if (job?.status === "failed" || job?.status === "stopped") b = badge("critical", job.status === "failed" ? "Last write failed" : "Last write stopped");
+  return `<a class="card svc-card" href="#/node/${enc(node)}/image">
+    <div class="card-head"><span class="name">Write image</span><span class="muted">SD card / SSD</span></div>
+    <div class="svc-card-row">${b}</div>
+    <div class="svc-card-foot muted"><span>${esc(job?.finished ? `${job.image} · ${fmtAgo(job.finished)}` : "Raspberry Pi OS onto a disk attached here")}</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
+function wrPercent(job) {
+  const size = job?.source?.image_size;
+  if (!size) return 0;
+  const done = job.phase === "verifying" ? job.verified : job.phase === "writing" ? job.written : size;
+  return Math.min(100, Math.floor((done || 0) / size * 100));
+}
+
+function ensureWriteLayout(node) {
+  if ($("#wr-root")?.dataset.node === node) return;
+  const saved = JSON.parse(localStorage.getItem(WR_KEY) || "{}");
+  const tz = saved.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/London";
+  const user = saved.user || (/^[a-z_][a-z0-9_-]{0,31}$/.test(me.user || "") ? me.user : "");
+  view.innerHTML = `<div id="wr-root" data-node="${esc(node)}">
+    <section class="panel wide">
+      <div class="svc-head"><h2>Write a disk image</h2><span class="muted">on ${esc(node)}</span>
+        <span class="wr-status"></span><span class="spacer"></span>
+        <div class="svc-actions"><button type="button" class="btn danger wr-stop" hidden>Stop</button></div></div>
+      <div class="wr-confirm"></div>
+      <div class="svc-result wr-result" role="status" aria-live="polite"></div>
+      <div class="wr-live"></div>
+      <form class="wr-form stz-form" onsubmit="return false" autocomplete="off">
+        <div class="stz-grid">
+          <div>
+            <h3>1 · Disk <button type="button" class="btn wr-refresh">Refresh</button></h3>
+            <div class="wr-disks muted">Looking for disks…</div>
+            <h3>2 · Image <a href="#/images" class="muted">manage images →</a></h3>
+            <select class="wr-image"></select>
+            <h3>3 · After writing</h3>
+            <fieldset>
+              <label><input type="radio" name="mode" value="join" checked> <b>Join the cluster</b> <span class="muted">installs pimon on first boot and joins with a one-use code</span></label>
+              <label><input type="radio" name="mode" value="standalone"> <b>Standalone</b> <span class="muted">just the settings below; no pimon</span></label>
+            </fieldset>
+            <div class="wr-join">
+              <label>Group <select class="wr-group"></select></label>
+              <label><input type="checkbox" class="wr-assess" checked> Assess it once it joins (full stress test)</label>
+              <div class="muted wr-join-note"></div>
+            </div>
+          </div>
+          <div>
+            <h3>4 · First-boot settings</h3>
+            <label>Hostname <input type="text" class="wr-host" required pattern="[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" placeholder="pi-node2"></label>
+            <label>User <input type="text" class="wr-user" value="${esc(user)}" pattern="[a-z_][a-z0-9_-]{0,31}"></label>
+            <label>Password <input type="password" class="wr-pass" minlength="8" placeholder="optional with an SSH key" autocomplete="new-password"></label>
+            <label>SSH public keys <span class="muted">one per line</span><textarea class="wr-keys mono" rows="3" placeholder="ssh-ed25519 AAAA… you@laptop">${esc(saved.ssh_keys || "")}</textarea></label>
+            <label>Time zone <input type="text" class="wr-tz" value="${esc(tz)}"></label>
+            <label>Keyboard <input type="text" class="wr-kb" value="${esc(saved.keyboard || "gb")}" size="6"></label>
+            <details class="wr-wifi"><summary>Wi-Fi <span class="muted">(leave closed for Ethernet)</span></summary>
+              <label>SSID <input type="text" class="wr-ssid" value="${esc(saved.ssid || "")}"></label>
+              <label>Password <input type="password" class="wr-wpass" autocomplete="new-password"></label>
+              <label>Country <input type="text" class="wr-wcountry" value="${esc(saved.country || "GB")}" size="3"></label>
+            </details>
+          </div>
+        </div>
+        <div class="stz-run"><button type="button" class="btn primary wr-go">Write…</button> <span class="muted wr-hint"></span></div>
+      </form>
+      <details class="wr-log"><summary>Log</summary><pre class="mono out"></pre></details>
+    </section></div>`;
+  const root = $("#wr-root");
+  root.querySelector(".wr-refresh").addEventListener("click", () => loadDisks(node));
+  root.querySelector(".wr-stop").addEventListener("click", (ev) => confirmClick(ev.target, () => writeCall(node, "stop")));
+  root.querySelector(".wr-go").addEventListener("click", () => confirmWrite(root, node));
+  root.querySelector("form").addEventListener("input", () => updateWriteForm(root));
+  root.querySelector("form").addEventListener("change", () => updateWriteForm(root));
+  wr.node = node;
+  wr.lastJob = null;
+  wr.disks = null;
+  loadDisks(node);
+}
+
+async function loadDisks(node) {
+  const box = $("#wr-root .wr-disks");
+  if (!box) return;
+  box.textContent = "Looking for disks…";
+  try {
+    wr.disks = (await apiSend("GET", `/api/nodes/${enc(node)}/disks`)).disks;
+  } catch (err) {
+    box.innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+    return;
+  }
+  const picked = box.querySelector("input:checked")?.value;
+  box.classList.remove("muted");
+  box.innerHTML = wr.disks.length ? wr.disks.map((d) => {
+    const what = [d.vendor, d.model].filter(Boolean).join(" ") || d.name;
+    return `<label class="wr-disk ${d.usable ? "" : "dim"}"><input type="radio" name="disk" value="${esc(d.path)}" ${d.usable ? "" : "disabled"} ${picked === d.path ? "checked" : ""}>
+      <b class="mono">${esc(d.path)}</b> ${esc(what)} · ${fmtBytes(d.size)}${d.transport ? ` · ${esc(d.transport)}` : ""}${d.partitions.length ? ` <span class="muted">(${d.partitions.length} partition${d.partitions.length > 1 ? "s" : ""}: ${esc(d.partitions.map((p) => p.label || p.fstype || "?").join(", "))})</span>` : ""}
+      ${d.usable ? "" : `<div class="muted">${esc(d.reason)}</div>`}</label>`;
+  }).join("") : `<div class="muted">No disks found.</div>`;
+  if (!wr.disks.some((d) => d.usable)) box.insertAdjacentHTML("beforeend", `<div class="muted">Plug an SD card reader or SSD into this Pi, then Refresh.</div>`);
+  updateWriteForm($("#wr-root"));
+}
+
+function writePlan(root) {
+  const val = (c) => root.querySelector(c).value.trim();
+  const mode = root.querySelector("input[name=mode]:checked").value;
+  const wifiOpen = root.querySelector(".wr-wifi").open && val(".wr-ssid");
+  const settings = {
+    hostname: val(".wr-host"), user: val(".wr-user"),
+    password: root.querySelector(".wr-pass").value || null,
+    ssh_keys: val(".wr-keys").split("\n").map((k) => k.trim()).filter(Boolean),
+    timezone: val(".wr-tz"), keyboard: val(".wr-kb"),
+    wifi: wifiOpen ? { ssid: val(".wr-ssid"), password: root.querySelector(".wr-wpass").value, country: val(".wr-wcountry").toUpperCase() } : null,
+  };
+  const diskPath = root.querySelector("input[name=disk]:checked")?.value;
+  const disk = wr.disks?.find((d) => d.path === diskPath);
+  const image = wr.images?.find((i) => String(i.id) === root.querySelector(".wr-image").value);
+  return { mode, settings, disk, image, group: root.querySelector(".wr-group").value || null, assess: root.querySelector(".wr-assess").checked };
+}
+
+function updateWriteForm(root) {
+  if (!root) return;
+  const p = writePlan(root);
+  const joinReady = img.store?.join_ready;
+  root.querySelector(".wr-join").classList.toggle("dim", p.mode !== "join");
+  root.querySelector(".wr-join-note").innerHTML = p.mode === "join" && !joinReady
+    ? `<span class="warn-text">Set <span class="mono">pimon_repo</span> in hub.yaml first.</span>` : "";
+  const problems = [
+    !p.disk && "pick a disk",
+    !p.image && "pick an image",
+    p.disk && p.image && p.disk.size < p.image.image_size && "the image is bigger than the disk",
+    !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(p.settings.hostname) && "a hostname (lower-case letters, digits, -)",
+    !/^[a-z_][a-z0-9_-]{0,31}$/.test(p.settings.user) && "a user name",
+    !p.settings.password && !p.settings.ssh_keys.length && "a password or an SSH key",
+    p.settings.password && p.settings.password.length < 8 && "a password of 8+ characters",
+    p.mode === "join" && !joinReady && "pimon_repo in hub.yaml",
+  ].filter(Boolean);
+  root.querySelector(".wr-hint").textContent = problems.length ? `Needs: ${problems.join(", ")}.` : "";
+  root.querySelector(".wr-go").disabled = wr.busy || wr.status?.running || problems.length > 0;
+}
+
+function confirmWrite(root, node) {
+  const p = writePlan(root);
+  const what = [p.disk.vendor, p.disk.model].filter(Boolean).join(" ");
+  askConfirm(root.querySelector(".wr-confirm"), {
+    title: `Erase ${p.disk.path} on ${node} and write ${p.image.name}?`,
+    body: `Everything on ${esc(p.disk.path)} (${esc(what)}, ${fmtBytes(p.disk.size)}) is lost. ` +
+      `It then boots as <b>${esc(p.settings.hostname)}</b> with user <b>${esc(p.settings.user)}</b>` +
+      (p.mode === "join" ? `, installs pimon and joins the cluster${p.group ? ` in ${esc(p.group)}` : ""}${p.assess ? ", then gets assessed" : ""}. The one-use join code is stored on the card until first boot.` : ".") +
+      " Writing, checking and reading back takes a few minutes per GB.",
+    action: "Erase and write",
+    danger: true,
+  }, () => {
+    const s = p.settings;
+    localStorage.setItem(WR_KEY, JSON.stringify({ user: s.user, ssh_keys: s.ssh_keys.join("\n"), timezone: s.timezone, keyboard: s.keyboard, ssid: s.wifi?.ssid || "", country: s.wifi?.country || "GB" }));
+    writeCall(node, "start", {
+      image_id: p.image.id, disk: p.disk.path, disk_id: p.disk.id, mode: p.mode, settings: s,
+      ...(p.mode === "join" ? { group: p.group, assess: p.assess } : {}),
+    });
+  });
+}
+
+function setWrResult(kind, msg, extra) {
+  const el = $("#wr-root .wr-result");
+  if (!el) return;
+  const cls = { good: "ok-box", pending: "info-box", critical: "error-box" }[kind];
+  const out = typeof extra === "string" ? extra : extra?.output;
+  el.innerHTML = msg ? `<div class="${cls}">${kind !== "pending" ? badge(kind, kind === "good" ? "Done" : "Failed") + " " : ""}<span class="msg">${esc(msg)}</span>${out ? `<pre class="mono out">${esc(out)}</pre>` : ""}</div>` : "";
+}
+
+async function writeCall(node, what, body) {
+  wr.busy = true;
+  setWrResult("pending", what === "start" ? "Starting the write…" : "Stopping…");
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/image/${what}`, body);
+    $("#wr-root .wr-pass").value = "";
+    $("#wr-root .wr-wpass").value = "";
+    setWrResult("pending", what === "start" ? "Writing. Progress below; the page can be closed, the write carries on." : "Stopping the write…");
+  } catch (err) {
+    setWrResult("critical", err.message, err.detail);
+  } finally {
+    wr.busy = false;
+    clearTimeout(pollTimer);
+    tick();
+  }
+}
+
+function writeLive(st) {
+  const job = st.job;
+  if (!job || !job.source) return "";
+  const size = job.source.image_size;
+  const bar = (label, done) => meter(`${label} ${fmtBytes(done || 0)} of ${fmtBytes(size)}`, size ? (done || 0) / size * 100 : 0);
+  const eta = st.running && job.phase === "writing" && job.rate ? ` · about ${fmtDuration((size - (job.written || 0)) / job.rate)} left at ${fmtRate(job.rate)}` : "";
+  return `<div class="stz-phase"><b>${esc(job.image)}</b> → <span class="mono">${esc(job.disk?.path)}</span> <span class="muted">(${esc(job.mode)}) · started ${esc(fmtTime(job.started))}${eta}</span></div>
+    ${bar("Written", job.written)}${bar("Verified", job.verified)}
+    ${job.error ? `<div class="warn-box">${esc(job.error)}</div>` : ""}`;
+}
+
+async function renderWritePage(node) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / write image`);
+  ensureWriteLayout(node);
+  const [st, store, cluster] = await Promise.all([
+    apiSend("GET", `/api/nodes/${enc(node)}/image`),
+    api("/api/images"),
+    api("/api/cluster").catch(() => ({ groups: [] })),
+  ]);
+  const root = $("#wr-root");
+  if (!root || root.dataset.node !== node) return;
+  wr.status = st;
+  img.store = store;
+  if (!st.configured) {
+    root.querySelector(".wr-form").innerHTML = `<div class="warn-box">Image writing is turned off in this node's helper.yaml (<span class="mono">imaging: {enabled: false}</span>).</div>`;
+    return;
+  }
+  // Image and group choices: refill only when they change, keeping the pick.
+  const ready = store.images.filter((i) => i.status === "ready");
+  const sel = root.querySelector(".wr-image");
+  const key = ready.map((i) => i.id).join(",");
+  if (sel.dataset.key !== key) {
+    const was = sel.value;
+    sel.innerHTML = ready.length ? ready.map((i) => `<option value="${i.id}" ${String(i.id) === was ? "selected" : ""}>${esc(i.name)} · ${fmtBytes(i.image_size)}</option>`).join("")
+      : `<option value="">(no images ready: add one on the Images page)</option>`;
+    sel.dataset.key = key;
+  }
+  wr.images = ready;
+  const gsel = root.querySelector(".wr-group");
+  const gkey = (cluster.groups || []).join("\u0000");
+  if (gsel.dataset.key !== gkey) {
+    const was = gsel.value;
+    gsel.innerHTML = [`<option value="">(no group)</option>`, ...(cluster.groups || []).map((g) => `<option ${g === was ? "selected" : ""}>${esc(g)}</option>`)].join("");
+    gsel.dataset.key = gkey;
+  }
+  const job = st.job;
+  let statusBadge = badge("offline", "Idle");
+  if (st.running) statusBadge = badge("warning", `${WR_PHASE[job?.phase] || "Writing"} ${wrPercent(job)}%`);
+  else if (job?.status === "done") statusBadge = badge("good", "Last write done");
+  else if (job?.status) statusBadge = badge("critical", `Last write ${job.status}`);
+  root.querySelector(".wr-status").innerHTML = statusBadge;
+  root.querySelector(".wr-stop").hidden = !st.running;
+  root.querySelector(".wr-form").classList.toggle("dim", !!st.running);
+  root.querySelector(".wr-live").innerHTML = writeLive(st);
+  root.querySelector(".wr-log pre").textContent = st.log || "";
+  // Tell the person when a write they watched finishes.
+  const jobKey = job ? String(job.started) : "";
+  if (wr.lastJob === null) wr.lastJob = st.running ? "" : jobKey;
+  else if (job && !st.running && wr.lastJob !== jobKey) {
+    wr.lastJob = jobKey;
+    if (job.status === "done") {
+      setWrResult("good", `${job.image} is on ${job.disk.path}, verified. ${job.mode === "join" ? "Move it to the new Pi and power it up: it joins the cluster by itself within a few minutes of booting (see Cluster)." : "Move it to the Pi and power it up."}`);
+      loadDisks(node);
+    } else {
+      setWrResult("critical", job.error || `The write ${job.status}.`);
+    }
+  }
+  updateWriteForm(root);
 }
 
 loadMe().finally(route);

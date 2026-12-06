@@ -187,7 +187,7 @@ textarea.code {
   border-radius: 6px; padding: 8px 10px; resize: vertical; tab-size: 4;
 }
 .editor-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; font-size: 13px; }
-input[type="text"], input[type="number"], select {
+input[type="text"], input[type="password"], input[type="number"], select {
   font: inherit; font-size: 13px; padding: 3px 6px; border-radius: 5px;
   border: 1px solid var(--border); background: var(--surface-1); color: var(--text-primary);
 }
@@ -283,6 +283,21 @@ body.role-operator #upd-root .svc-actions, body.role-viewer #upd-root .svc-actio
 body.role-operator #os-root .svc-actions, body.role-viewer #os-root .svc-actions,
 body.role-operator #os-root .stale-actions, body.role-viewer #os-root .stale-actions,
 body.role-operator #stz-root .svc-actions, body.role-viewer #stz-root .svc-actions,
-body.role-operator #stz-root .stz-form, body.role-viewer #stz-root .stz-form { display: none; }
+body.role-operator #stz-root .stz-form, body.role-viewer #stz-root .stz-form,
+body:not(.role-admin):not(.role-none) .admin-only,
+body.role-operator #wr-root .wr-form, body.role-viewer #wr-root .wr-form,
+body.role-operator #wr-root .svc-actions, body.role-viewer #wr-root .svc-actions { display: none; }
 .stz-run-detail { margin-bottom: 18px; }
 .stz-history h3 { margin-top: 18px; }
+
+/* Disk images */
+.wr-form label { display: flex; flex-direction: column; gap: 2px; }
+.wr-form fieldset label, .wr-form label.wr-disk, .wr-join label:has(input[type=checkbox]) { flex-direction: row; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.wr-form input[type=text], .wr-form input[type=password], .wr-form select { width: min(100%, 22em); }
+.wr-form textarea { width: 100%; font-size: 12px; }
+.wr-disk { padding: 4px 0; }
+.wr-disk.dim, .wr-join.dim, .wr-form.dim { opacity: .55; }
+.wr-form h3 .btn, .wr-form h3 a { font-size: 12px; font-weight: normal; margin-left: 8px; }
+.wr-live .meter { margin: 4px 0; }
+.img-cat { margin-bottom: 14px; }
+.img-up-label { cursor: pointer; }

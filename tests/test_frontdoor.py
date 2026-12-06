@@ -65,6 +65,9 @@ def test_nginx_and_hub_config(staged: Path) -> None:
     assert "auth_request" not in join and "pimon-proxy-secret.conf" in join
     api = site.split("location /api/ {", 1)[1].split("}", 1)[0]
     assert "auth_request /internal/authelia/authz" in api and "error_page" not in api
+    up = site.split("location = /api/images/upload {", 1)[1].split("}", 1)[0]
+    assert "auth_request /internal/authelia/authz" in up
+    assert "client_max_body_size 0;" in up and "proxy_request_buffering off;" in up
     assert 'proxy_set_header Authorization "";' in site
     secret = (staged / "etc/pimon/proxy.secret").read_text().strip()
     assert secret in (staged / "etc/nginx/pimon-proxy-secret.conf").read_text()

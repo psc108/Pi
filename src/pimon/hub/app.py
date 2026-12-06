@@ -18,6 +18,7 @@ from pimon.hub.auth import AuthMiddleware
 from pimon.hub.cluster import Registry, create_cluster_router
 from pimon.hub.config import HubConfig
 from pimon.hub.control import AgentControl, create_router
+from pimon.hub.images import ImageStore, create_images_router
 from pimon.hub.poller import NodeState, Poller
 from pimon.hub.store import Store
 
@@ -89,12 +90,15 @@ def create_app(
     poller = Poller(cfg, store, transport=transport, extra_nodes=joined)
     control = AgentControl(cfg, poller)
     assessments = Assessments(cfg, store, poller, control)
+    images = ImageStore(cfg, store)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await poller.start()
         assessments.start()
+        images.start()
         yield
+        await images.stop()
         await assessments.stop()
         await poller.stop()
         store.close()
@@ -110,6 +114,7 @@ def create_app(
     app.state.store = store
     app.state.registry = registry
     app.state.assessments = assessments
+    app.state.images = images
     app.add_middleware(AuthMiddleware, cfg=cfg)
 
     def _node(name: str) -> NodeState:
@@ -176,5 +181,8 @@ def create_app(
     app.include_router(create_router(cfg, poller, store, control, assessments))
     app.include_router(create_cluster_router(cfg, poller, store, registry, assessments))
     app.include_router(create_assess_router(poller, assessments))
+    app.include_router(
+        create_images_router(cfg, store, images, control, poller, registry)
+    )
     app.mount("/", RevalidatingStaticFiles(directory=STATIC_DIR, html=True), name="ui")
     return app

@@ -18,6 +18,7 @@ from typing import Any
 
 from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, ServiceConfig
 from pimon.helper.deploy import Deployer
+from pimon.helper.imaging import ImageWriter
 from pimon.helper.osupdate import OsUpdater
 from pimon.helper.protocol import HelperError
 from pimon.helper.stress import StressTester
@@ -133,6 +134,7 @@ class Helper:
         deployer: Deployer | None = None,
         os_updater: OsUpdater | None = None,
         stress: StressTester | None = None,
+        imaging: ImageWriter | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -146,6 +148,9 @@ class Helper:
         if stress is None and cfg.stress.enabled:
             stress = StressTester(cfg.stress, runner, config_path)
         self.stress = stress
+        if imaging is None and cfg.imaging.enabled:
+            imaging = ImageWriter(cfg.imaging, runner, config_path)
+        self.imaging = imaging
 
     # ------------------------------------------------------------ dispatch
 
@@ -169,6 +174,10 @@ class Helper:
                 "stress_status": self._op_stress_status,
                 "stress_start": self._op_stress_start,
                 "stress_stop": self._op_stress_stop,
+                "image_disks": self._op_image_disks,
+                "image_status": self._op_image_status,
+                "image_start": self._op_image_start,
+                "image_stop": self._op_image_stop,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -523,6 +532,27 @@ class Helper:
 
     def _op_stress_stop(self, _: dict[str, Any]) -> dict[str, Any]:
         return self._stress().stop()
+
+    def _imaging(self) -> ImageWriter:
+        if self.imaging is None:
+            raise HelperError("forbidden", "image writing is disabled in helper.yaml")
+        return self.imaging
+
+    def _op_image_disks(self, _: dict[str, Any]) -> dict[str, Any]:
+        return {"disks": self._imaging().disks()}
+
+    def _op_image_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self.imaging is None:
+            return {"configured": False}
+        return self.imaging.status()
+
+    def _op_image_start(self, request: dict[str, Any]) -> dict[str, Any]:
+        writer = self._imaging()
+        with self._lock():
+            return writer.start(request)
+
+    def _op_image_stop(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._imaging().stop()
 
     # ------------------------------------------------------------ write path
 

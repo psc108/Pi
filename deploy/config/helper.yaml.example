@@ -49,3 +49,8 @@ services:
 #   hold_s: 300             # per area, once at target
 #   burnin_s: 1800          # all areas at once afterwards; 0 = skip
 #   peer: stourport         # iperf3 -s host for the network test
+
+# Writing disk images ("Write image" card). On by default; only disks with
+# nothing on them in use are ever offered.
+# imaging:
+#   enabled: true
