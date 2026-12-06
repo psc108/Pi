@@ -2336,9 +2336,11 @@ function renderClusterLists(d) {
         (q.last_error && !q.started ? ` <span class="muted" title="${esc(q.last_error)}">waiting</span>` : "") +
         (ro || q.started ? "" : ` <button type="button" class="btn small" data-act="unassess" data-name="${esc(n.name)}">Cancel</button>`);
     }
-    if (a.latest) return link(runBadge(a.latest)) + ` <span class="muted">${esc(fmtTime(a.latest.started))}</span>`;
-    return `<span class="muted">Not assessed</span>` +
-      (ro || !n.control ? "" : ` <button type="button" class="btn small" data-act="assess" data-name="${esc(n.name)}">Assess…</button>`);
+    // Always offer a (re-)assessment: after a failed run, a hardware change, or
+    // just to compare, a Pi needs assessing again.
+    const btn = ro || !n.control ? "" : ` <button type="button" class="btn small" data-act="assess" data-name="${esc(n.name)}">${a.latest ? "Assess again…" : "Assess…"}</button>`;
+    if (a.latest) return link(runBadge(a.latest)) + ` <span class="muted">${esc(fmtTime(a.latest.started))}</span>` + btn;
+    return `<span class="muted">Not assessed</span>` + btn;
   };
   root.querySelector(".cl-nodes").innerHTML = table(["Pi", "Group", "Added from", "Status", "Assessment", ""], d.nodes.map((n) => [
     `<a href="#/node/${enc(n.name)}"><b>${esc(n.name)}</b></a> <span class="muted mono">${esc(n.url.replace(/^https?:\/\//, ""))}</span>`,
