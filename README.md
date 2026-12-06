@@ -207,6 +207,19 @@ To manage another service, add it to `/etc/pimon/helper.yaml` with
 `kind: generic`, its unit, its config files and a `validate_command`. It gets
 start/stop/restart/reload and raw editing.
 
+### The node page's Management cards
+
+Each node page starts with a **Management** row: one card per controlled
+service (e.g. unbound) and, for admins, **OS updates**, **Stress test**,
+**Write image** and **pimon updates**. A card is left out only when the node
+doesn't have that feature (an older agent, or turned off in its helper.yaml).
+
+If a card's status can't be fetched on one refresh, the card stays, showing
+its last status with an orange **Couldn't refresh:** line giving the reason;
+a card that has never loaded shows **Status unavailable**. Both clear by
+themselves on the next good refresh (every 10 seconds). If they persist, see
+[Troubleshooting](#troubleshooting).
+
 ### Deploying updates from the dashboard
 
 The node page's **Management** row has a **pimon updates** card next to the
@@ -321,7 +334,9 @@ sudo ./deploy/frontdoor.sh --stage /tmp/fd     # preview: writes the files under
 
 It is safe to re-run: it keeps the CA, Authelia's secrets and users, and
 the proxy secret. It renews the certificate when 30 days or fewer remain,
-which needs no passphrase.
+which needs no passphrase. **Re-run it after deploying a pimon version that
+changes the NGINX site** (the commit message says so; disk image uploads
+were one), since a dashboard deploy doesn't touch NGINX.
 
 **Then, once:**
 
@@ -592,19 +607,79 @@ Current Raspberry Pi OS (Trixie) takes the settings through cloud-init
 writes both and the node uses whichever the image has. Images that are
 neither (other OSes) are written and verified, then reported as not set up.
 
-**Before the first join-mode write**, in hub.yaml:
+#### Setting up (once)
 
-```yaml
-pimon_repo: https://github.com/<you>/Pi.git     # where new Pis clone pimon from
-# Only if new Pis can't resolve the front door's name (e.g. DHCP hands out
-# a different DNS server): join over the LAN instead.
-# join_url: http://192.168.1.182:8080
+1. **Deploy** this version to the hub and to every Pi that will write disks
+   (node page → **pimon updates** → **Deploy**). The Write image card then
+   appears on each node page for admins.
+2. **Re-run the front door script** on the hub's Pi, so NGINX accepts
+   uploads larger than 2 MB (adding images from the Raspberry Pi OS list
+   works without this):
+
+   ```bash
+   sudo ./deploy/frontdoor.sh
+   ```
+3. **Tell the hub where new Pis get pimon**, so disks can join the cluster.
+   In `/etc/pimon/hub.yaml`:
+
+   ```yaml
+   pimon_repo: https://github.com/<you>/Pi.git     # where new Pis clone pimon from
+   # If new Pis get DNS from your router rather than the front door's
+   # Pi-hole, they can't resolve pimon.pi.home.arpa: let them join over the LAN.
+   join_url: http://192.168.1.182:8080
+   ```
+
+   Then `sudo systemctl restart pimon-hub`. Standalone writes need neither.
+4. **Optional: your own images.** Put `.img`, `.img.xz` or `.img.gz` files in
+   a folder **outside `/home`** (the hub can't see `/home`), e.g. `/srv/images`,
+   readable by the `pimon` user, and list it:
+   `image_dirs: [/srv/images]` in hub.yaml, then restart the hub.
+
+Nodes fetch images from the hub's port directly, so leave the hub's
+`listen_host` at `0.0.0.0` and its 8080 rule in ufw. The front door still
+blocks the dashboard on that port: only the ticketed download path and
+`/api/join` answer there without sign-in.
+
+#### Writing a card, step by step
+
+1. **Images** (top bar) → **Add from Raspberry Pi OS…** → **Add** next to
+   e.g. *Raspberry Pi OS Lite (64-bit)*. It downloads, then shows
+   *Checking*; wait for **Ready** (a few minutes).
+2. Plug an SD card reader (or USB SSD) into any Pi in pimon. Open that Pi's
+   page → **Write image** → **Refresh** under *Disk*. Your card appears with
+   its size and model; disks that can't be written say why.
+3. Pick the **disk**, the **image** and, if you want one, a **profile**
+   (below).
+4. Choose **Join the cluster** (pick a group; leave *Assess it* ticked for a
+   stress test once it joins) or **Standalone**.
+5. Fill in the **first-boot settings**: hostname (must not already be a
+   node), user, a password and/or SSH public keys, time zone, keyboard;
+   open **Wi-Fi** only if the Pi won't be on Ethernet. The user, keys, time
+   zone, keyboard, Wi-Fi name and profile are remembered in this browser for
+   next time; passwords never are.
+6. **Write…** → read the summary → **Erase and write**. Progress shows
+   *Writing*, then *Verifying* (the whole disk is read back), then
+   *First-boot setup*, then **Done**. You can leave the page; the write
+   carries on.
+7. Move the card to the new Pi and power it up.
+
+#### Checking a new Pi
+
+A **join** disk shows up on the **Cluster** page as a new node within a few
+minutes of the network coming up (longer with a profile that installs
+packages; a reboot at the end is normal). A **standalone** disk just needs
+SSH. On the new Pi:
+
+```bash
+ssh <user>@<hostname>                       # with the key or password you set
+sudo cat /var/log/pimon-firstboot.log       # profile and join steps, each with its result
+systemctl status pimon-firstboot pimon-profile   # gone once they've finished
+cat /proc/cmdline                           # kernel options a profile set
+sudo rpi-eeprom-config | grep BOOT_ORDER    # after an SSD/NVMe boot-order profile
 ```
 
-Then `systemctl restart pimon-hub`. Nodes fetch images from the hub's port
-directly, so leave `listen_host` at `0.0.0.0` and the hub's 8080 rule in ufw
-(the front door still blocks the dashboard on that port: only the ticketed
-download path and `/api/join` answer there without sign-in).
+Cloud-init images (current Raspberry Pi OS) also log to
+`/var/log/cloud-init-output.log`.
 
 **Profiles: kernel, boot and system settings.** A profile is a saved set of
 changes, kept on the hub (**Images → Profiles**) and picked on the Write image
@@ -618,14 +693,44 @@ written:
 | sysctl, modules to load or block, apt packages, files, commands | first boot, with the network up | `pimon-profile.service`, once, before pimon is installed; logged in `/var/log/pimon-firstboot.log` |
 | reboot | after all of the above | for modules and the EEPROM boot order; when joining, after joining |
 
-**New profile…** starts from ready-made sets that can be mixed: boot from a
-USB SSD first (Pi 4), NVMe and boot from it first (Pi 5), containers
-(k3s/Docker cgroups, modules, forwarding), a 2.0 GHz Pi 4 overclock, headless
-server, and a GPIO fan. The SSD and NVMe sets change the EEPROM boot order of
-**the Pi the disk first boots in**, falling back to the SD card. For a Pi 4
-that should run from a USB SSD, write the profile to an SD card, boot it once
-(the EEPROM is updated), then write the SSD. A failing first-boot command is
-logged and the rest still run.
+**Making a profile** (admins): **Images** → **Profiles** → **New
+profile…**.
+
+1. Click any of the **ready-made sets** to add their settings to the form;
+   they can be mixed (each button's tooltip says what it does): boot from a
+   USB SSD first (Pi 4), NVMe and boot from it first (Pi 5), containers
+   (k3s/Docker cgroups, modules, forwarding), a 2.0 GHz Pi 4 overclock,
+   headless server, and a GPIO fan.
+2. Add or change anything else:
+   - **config.txt lines**, one per line; start a block with `[pi4]` or
+     `[pi5]` for one board and end it with `[all]`.
+   - **Kernel options to add / remove**, space separated.
+   - **sysctl** as `key = value` lines; **modules** and **apt packages**
+     space separated.
+   - **Commands**, one per line, run as root by bash in order.
+   - **Files** (**Add a file**): a path under `/etc`, `/usr/local`, `/opt`,
+     `/srv`, `/home`, `/root` or `/var/lib`, its permissions and content.
+   - Tick **Reboot when done** for modules and boot-order changes.
+3. Give it a **name** and **Save**. It is now in the **Profile** list on
+   every node's Write image page; **Edit** changes it for later writes only.
+
+A failing first-boot command is logged and the rest still run, so check
+`/var/log/pimon-firstboot.log` on the new Pi.
+
+**Running a Pi 4 from a USB SSD.** The SSD and NVMe sets change the boot
+order kept in the EEPROM of **the Pi the disk first boots in** (falling back
+to the SD card); a Pi 4 that has never been told to boot from USB won't boot
+a fresh SSD. So:
+
+1. Write an SD card with a profile that includes *Boot from USB SSD first
+   (Pi 4)*, boot the Pi from it once and let it reboot (the EEPROM is
+   updated on that reboot). `sudo rpi-eeprom-config | grep BOOT_ORDER`
+   should show `0xf14`.
+2. Write the SSD (on any node, with the profile you want the Pi to run),
+   plug it into the Pi, take the SD card out, power up.
+
+A Pi 5 with an NVMe HAT works the same way with *NVMe SSD, boot from it
+first (Pi 5)*.
 
 Notes:
 - The join code sits in clear text on the card's boot partition until first
@@ -635,6 +740,21 @@ Notes:
   disk, write the other disk (e.g. a USB SSD), then boot from it.
 - Turn writing off on a node with `imaging: {enabled: false}` in its
   helper.yaml.
+
+### Troubleshooting
+
+| What you see | Likely cause | What to do |
+|---|---|---|
+| A management card keeps showing **Couldn't refresh** / **Status unavailable** | The node's root helper isn't answering | On the node: `systemctl status pimon-helper.socket`, `journalctl -u 'pimon-helper@*' -n 50`. `systemctl show pimon-helper.socket -p MaxConnections` should say `16`; if not, deploy again (or re-run `install.sh --role agent --enable-control`) |
+| *Upload failed: 413* on the Images page | The front door's NGINX predates uploads | `sudo ./deploy/frontdoor.sh` on the hub's Pi |
+| An image stays **Failed** with a SHA-256 mismatch | Corrupt or interrupted download | **Delete** it and add it again |
+| A disk is greyed out on the Write image page | It's in use: the node runs from it, or it's mounted, swap or LVM/RAID/encrypted | The reason is under the disk; unmount it (`sudo umount /dev/sdX*`) and **Refresh** |
+| *Join the cluster* is refused: needs `pimon_repo` | Not set in hub.yaml | See [Setting up](#setting-up-once) |
+| The write fails while *Verifying* | Bad card, reader or cable (the disk was wiped at the start so it won't boot) | Try another card or reader |
+| A join disk boots but never appears on the Cluster page | No network, can't reach the repo or hub, or the code expired (7 days) | On the new Pi: `sudo cat /var/log/pimon-firstboot.log`; it retries every minute for a while. Check `join_url` is reachable from it (`curl http://192.168.1.182:8080/healthz`). If the code expired, write the disk again |
+| A profile's settings didn't all apply | A first-boot command or package failed (the rest still ran) | `sudo cat /var/log/pimon-firstboot.log`; fix the profile and re-run the step by hand |
+| A Pi 4 won't boot its new SSD | The EEPROM still boots from SD first | See [Running a Pi 4 from a USB SSD](#disk-images-writing-sd-cards-and-ssds) |
+| `pimon.pi.home.arpa` doesn't resolve | That device isn't using the front door's DNS, or Pi-hole isn't forwarding the zone | Use the Pi-hole forward in [Front door](#front-door-https-and-sign-in), or add the names to that device's `/etc/hosts` |
 
 ### Development
 
