@@ -607,7 +607,8 @@ function nodePanels(info, m) {
 
 const SVC_REFRESH_MS = 10000;
 const svc = { node: null, only: null, lastFetch: 0, loading: false, items: new Map() };
-const svcCards = { node: null, lastFetch: 0, loading: false };
+// last: the last status each card got, per node, kept when a refresh fails.
+const svcCards = { node: null, lastFetch: 0, loading: false, last: new Map() };
 const enc = encodeURIComponent;
 
 const ACTION_LABEL = {
@@ -1175,6 +1176,21 @@ function reloadHistory(node, item) {
 
 // -------- node page cards and the per-service page
 
+function staleNote(html, err) {
+  if (!err) return html;
+  const note = `<div class="svc-card-stale warn-text" title="${esc(err.message)}">Couldn't refresh: ${esc(err.message)}</div>`;
+  return html.replace(/<\/a>\s*$/, `${note}</a>`);
+}
+
+function unavailableCard(title, href, err) {
+  return `<a class="card svc-card" href="${href}">
+    <div class="card-head"><span class="name">${esc(title)}</span></div>
+    <div class="svc-card-row">${badge("offline", "Status unavailable")}</div>
+    <div class="svc-card-stale warn-text" title="${esc(err?.message || "")}">${esc(err?.message || "")}</div>
+    <div class="svc-card-foot muted"><span>Retrying shortly</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
 function serviceCard(node, s) {
   const st = s.status;
   const since = st.active_state === "active" && st.active_since ? `started ${fmtAgo(st.active_since)}` : "";
@@ -1194,23 +1210,47 @@ async function renderServiceCards(node) {
   svcCards.node = node;
   svcCards.loading = true;
   svcCards.lastFetch = Date.now();
+  // One failed refresh must not make a card vanish: keep its last status (or
+  // show it as unavailable) and say why. Only an agent that lacks the API
+  // (404) or has the feature turned off leaves a card out.
+  const fetchCard = async (kind, path) => {
+    const key = `${node}\u0000${kind}`;
+    try {
+      const st = await apiSend("GET", `/api/nodes/${enc(node)}/${path}`);
+      svcCards.last.set(key, st);
+      return { st, err: null };
+    } catch (err) {
+      if (err.status === 404) {
+        svcCards.last.delete(key);
+        return { st: null, err: null };
+      }
+      return { st: svcCards.last.get(key) ?? null, err, unknown: !svcCards.last.has(key) };
+    }
+  };
+  const admin = isAdmin();
   try {
-    const [list, deploy, os, stressSt, imageSt] = await Promise.all([
-      apiSend("GET", `/api/nodes/${enc(node)}/services`),
-      // Older agents lack these APIs; just leave their cards out.
-      apiSend("GET", `/api/nodes/${enc(node)}/deploy`).catch(() => null),
-      apiSend("GET", `/api/nodes/${enc(node)}/os`).catch(() => null),
-      apiSend("GET", `/api/nodes/${enc(node)}/stress`).catch(() => null),
-      apiSend("GET", `/api/nodes/${enc(node)}/image`).catch(() => null),
+    const [list, os, stressSt, imageSt, deploy] = await Promise.all([
+      fetchCard("services", "services"),
+      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy")] : []),
     ]);
     if (current?.kind !== "node" || current.name !== node) return;
-    const cards = list.services.map((s) => serviceCard(node, s));
-    // Deploys, OS upgrades and stress tests are for admins only.
-    if (isAdmin() && os?.configured) cards.push(osCard(node, os));
-    if (isAdmin() && stressSt?.configured) cards.push(stressCard(node, stressSt));
-    if (isAdmin() && imageSt?.configured) cards.push(imageCard(node, imageSt));
-    if (isAdmin() && deploy?.configured) cards.push(updatesCard(node, deploy));
-    root.innerHTML = cards.length ? `<h3>Management</h3><div class="svc-cards">${cards.join("")}</div>` : "";
+    const cards = (list.st?.services || []).map((s) => serviceCard(node, s));
+    // Deploys, OS upgrades, stress tests and disk writes are for admins only.
+    const add = (r, render, title, href) => {
+      if (!r) return;
+      if (r.st?.configured) cards.push(staleNote(render(node, r.st), r.err));
+      else if (r.unknown) cards.push(unavailableCard(title, `#/node/${enc(node)}/${href}`, r.err));
+    };
+    if (admin) {
+      add(os, osCard, "OS updates", "os");
+      add(stressSt, stressCard, "Stress test", "stress");
+      add(imageSt, imageCard, "Write image", "image");
+      add(deploy, updatesCard, "pimon updates", "updates");
+    }
+    const listNote = !list.err ? "" : list.st
+      ? `<div class="muted">Couldn't refresh the services just now (${esc(list.err.message)}); showing the last status.</div>`
+      : `<div class="warn-box">Couldn't load the services: ${esc(list.err.message)}. Retrying shortly.</div>`;
+    root.innerHTML = cards.length || listNote ? `<h3>Management</h3>${listNote}<div class="svc-cards">${cards.join("")}</div>` : "";
   } catch (err) {
     if (current?.kind === "node" && current.name === node) {
       root.innerHTML = `<h3>Services</h3><div class="error-box">${esc(err.message)}</div>`;

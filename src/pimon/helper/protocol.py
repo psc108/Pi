@@ -34,7 +34,7 @@ READ_ONLY_OPS = frozenset(
 )
 # systemd closes connections past the socket's MaxConnections at once; a page
 # that asks for several statuses together can hit that. Back off and retry.
-RETRY_DELAYS = (0.1, 0.3, 0.6, 1.2)
+RETRY_DELAYS = (0.2, 0.5, 1.0, 2.0, 3.0)
 
 # Error codes, and the HTTP status the agent maps each one to.
 ERROR_STATUS = {

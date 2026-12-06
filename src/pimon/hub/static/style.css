@@ -151,6 +151,7 @@ td.k { color: var(--text-secondary); width: 38%; }
 #node-services > h3 { margin: 0 0 -6px; }
 .svc-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 340px)); gap: 12px; }
 .svc-card { padding: 12px 14px; }
+.svc-card-stale { font-size: 12px; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .svc-card-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; font-size: 13px; }
 .svc-card-foot { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
 .svc-card .go { color: var(--text-primary); font-weight: 600; white-space: nowrap; }
