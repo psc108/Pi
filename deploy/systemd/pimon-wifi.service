@@ -1,0 +1,18 @@
+[Unit]
+Description=pimon Wi-Fi roles (virtual interfaces, monitor mode, AP on the client's channel)
+Documentation=file:///opt/pimon/README.md
+# NetworkManager runs client and AP roles; this only adds what it cannot keep
+# across a reboot or replug. Started at boot, by udev when a radio appears,
+# and by pimon-wifi.timer.
+After=NetworkManager.service
+Wants=NetworkManager.service
+ConditionPathExists=/etc/pimon/wifi.json
+
+[Service]
+Type=oneshot
+ExecStart=/opt/pimon/venv/bin/python -m pimon.helper.wifi reconcile --config /etc/pimon/helper.yaml --wait-client 30
+SyslogIdentifier=pimon-wifi
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

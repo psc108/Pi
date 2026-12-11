@@ -18,3 +18,19 @@ def test_helper_can_list_interfaces() -> None:
         if line.startswith("RestrictAddressFamilies=")
     )
     assert "AF_NETLINK" in families
+
+
+def test_wifi_reconciler_is_installed_and_runnable() -> None:
+    """pimon-wifi.service rebuilds virtual interfaces at boot and on replug:
+    install.sh must ship it with its timer and udev rule, and the module it
+    runs must exist."""
+    import importlib
+
+    unit = (UNITS / "pimon-wifi.service").read_text()
+    assert "-m pimon.helper.wifi reconcile" in unit
+    assert importlib.import_module("pimon.helper.wifi").main
+    install = (UNITS.parent / "install.sh").read_text()
+    for name in ("pimon-wifi.service", "pimon-wifi.timer", "90-pimon-wifi.rules"):
+        assert name in install
+    rule = (UNITS.parent / "udev" / "90-pimon-wifi.rules").read_text()
+    assert 'SUBSYSTEM=="ieee80211"' in rule and "pimon-wifi.service" in rule

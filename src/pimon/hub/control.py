@@ -64,6 +64,31 @@ class RecordsBody(BaseModel):
     apply: ApplyMode = "reload"
 
 
+RadioId = Annotated[str, Path(pattern=r"^[0-9a-f]{12}$")]
+
+
+class WifiApplyBody(BaseModel):
+    roles: dict[Literal["client", "ap", "monitor"], dict[str, Any] | None]
+    force: bool = False
+
+
+class WifiCountryBody(BaseModel):
+    country: str = Field(pattern=r"^[A-Z]{2}$")
+
+
+def wifi_label(body: WifiApplyBody) -> str:
+    """Audit text for a Wi-Fi change: roles and networks, never passphrases."""
+    parts = []
+    for role, cfg in body.roles.items():
+        if cfg is None:
+            continue
+        if role == "monitor":
+            parts.append(f"monitor ch {cfg.get('channel')}")
+        else:
+            parts.append(f"{role} '{str(cfg.get('ssid', ''))[:32]}'")
+    return ("roles: " + ", ".join(parts) if parts else "all roles off")[:200]
+
+
 class DeployBody(BaseModel):
     target_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
@@ -369,6 +394,46 @@ def create_router(
         state = control.node(name)
         return await audited(
             request, name, "stress", "stop", state, "POST", "/stress/stop", None
+        )
+
+    @router.get("/nodes/{name}/wifi")
+    async def wifi_status(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/wifi")
+
+    @router.post("/nodes/{name}/wifi/radios/{radio}/scan", dependencies=mutating)
+    async def wifi_scan(name: str, radio: RadioId) -> Any:
+        return await control.call(
+            control.node(name), "POST", f"/wifi/radios/{radio}/scan"
+        )
+
+    @router.put("/nodes/{name}/wifi/radios/{radio}", dependencies=mutating)
+    async def wifi_apply(
+        request: Request, name: str, radio: RadioId, body: WifiApplyBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request,
+            name,
+            f"wifi {radio}",
+            wifi_label(body),
+            state,
+            "PUT",
+            f"/wifi/radios/{radio}",
+            body.model_dump(),
+        )
+
+    @router.put("/nodes/{name}/wifi/country", dependencies=mutating)
+    async def wifi_country(request: Request, name: str, body: WifiCountryBody) -> Any:
+        state = control.node(name)
+        return await audited(
+            request,
+            name,
+            "wifi",
+            f"country {body.country}",
+            state,
+            "PUT",
+            "/wifi/country",
+            body.model_dump(),
         )
 
     @router.get("/nodes/{name}/os")

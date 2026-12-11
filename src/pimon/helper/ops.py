@@ -22,6 +22,7 @@ from pimon.helper.imaging import ImageWriter
 from pimon.helper.osupdate import OsUpdater
 from pimon.helper.protocol import HelperError
 from pimon.helper.stress import StressTester
+from pimon.helper.wifi import Wifi
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +136,7 @@ class Helper:
         os_updater: OsUpdater | None = None,
         stress: StressTester | None = None,
         imaging: ImageWriter | None = None,
+        wifi: Wifi | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -151,6 +153,9 @@ class Helper:
         if imaging is None and cfg.imaging.enabled:
             imaging = ImageWriter(cfg.imaging, runner, config_path)
         self.imaging = imaging
+        if wifi is None and cfg.wifi.enabled:
+            wifi = Wifi(cfg.wifi, runner, sleep=sleep)
+        self.wifi = wifi
 
     # ------------------------------------------------------------ dispatch
 
@@ -178,6 +183,10 @@ class Helper:
                 "image_status": self._op_image_status,
                 "image_start": self._op_image_start,
                 "image_stop": self._op_image_stop,
+                "wifi_status": self._op_wifi_status,
+                "wifi_scan": self._op_wifi_scan,
+                "wifi_apply": self._op_wifi_apply,
+                "wifi_country": self._op_wifi_country,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -553,6 +562,33 @@ class Helper:
 
     def _op_image_stop(self, _: dict[str, Any]) -> dict[str, Any]:
         return self._imaging().stop()
+
+    # ------------------------------------------------------------ Wi-Fi
+
+    def _wifi(self) -> Wifi:
+        if self.wifi is None:
+            raise HelperError(
+                "forbidden", "Wi-Fi management is disabled in helper.yaml"
+            )
+        return self.wifi
+
+    def _op_wifi_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self.wifi is None:
+            return {"configured": False}
+        return self.wifi.status()
+
+    def _op_wifi_scan(self, request: dict[str, Any]) -> dict[str, Any]:
+        return self._wifi().scan(request.get("radio"))
+
+    def _op_wifi_apply(self, request: dict[str, Any]) -> dict[str, Any]:
+        wifi = self._wifi()
+        with self._lock():
+            return wifi.apply(request)
+
+    def _op_wifi_country(self, request: dict[str, Any]) -> dict[str, Any]:
+        wifi = self._wifi()
+        with self._lock():
+            return wifi.set_country(request.get("country"))
 
     # ------------------------------------------------------------ write path
 

@@ -153,6 +153,7 @@ function route() {
   const om = hash.match(/^#\/node\/([^/]+)\/os$/);
   const xm = hash.match(/^#\/node\/([^/]+)\/stress$/);
   const wm = hash.match(/^#\/node\/([^/]+)\/image$/);
+  const fm = hash.match(/^#\/node\/([^/]+)\/wifi$/);
   const cm = hash === "#/cluster";
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
@@ -160,6 +161,7 @@ function route() {
       : om ? { kind: "os", name: decodeURIComponent(om[1]) }
         : xm ? { kind: "stress", name: decodeURIComponent(xm[1]) }
           : wm ? { kind: "image", name: decodeURIComponent(wm[1]) }
+          : fm ? { kind: "wifi", name: decodeURIComponent(fm[1]) }
           : hash === "#/images" ? { kind: "images" }
           : cm ? { kind: "cluster" }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
@@ -183,6 +185,7 @@ async function tick() {
     else if (current.kind === "os") await renderOsPage(current.name);
     else if (current.kind === "stress") await renderStressPage(current.name);
     else if (current.kind === "image") await renderWritePage(current.name);
+    else if (current.kind === "wifi") await renderWifiPage(current.name);
     else if (current.kind === "images") await renderImagesPage();
     else if (current.kind === "cluster") await renderClusterPage();
     else await renderNode(current.name);
@@ -1247,13 +1250,13 @@ async function renderServiceCards(node) {
   };
   const admin = isAdmin();
   try {
-    const [list, os, stressSt, imageSt, deploy] = await Promise.all([
+    const [list, os, stressSt, imageSt, deploy, wifiSt] = await Promise.all([
       fetchCard("services", "services"),
-      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy")] : []),
+      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy"), fetchCard("wifi", "wifi")] : []),
     ]);
     if (current?.kind !== "node" || current.name !== node) return;
     const cards = (list.st?.services || []).map((s) => serviceCard(node, s));
-    // Deploys, OS upgrades, stress tests and disk writes are for admins only.
+    // Deploys, OS upgrades, stress tests, disk writes and Wi-Fi are for admins only.
     const add = (r, render, title, href) => {
       if (!r) return;
       if (r.st?.configured) cards.push(staleNote(render(node, r.st), r.err));
@@ -1264,6 +1267,7 @@ async function renderServiceCards(node) {
       add(stressSt, stressCard, "Stress test", "stress");
       add(imageSt, imageCard, "Write image", "image");
       add(deploy, updatesCard, "pimon updates", "updates");
+      add(wifiSt, wifiCard, "Wi-Fi", "wifi");
     }
     const listNote = !list.err ? "" : list.st
       ? `<div class="muted">Couldn't refresh the services just now (${esc(list.err.message)}); showing the last status.</div>`
@@ -3091,6 +3095,456 @@ async function renderWritePage(node) {
     }
   }
   updateWriteForm(root);
+}
+
+// ---------------------------------------------------------------- Wi-Fi
+
+const wf = { node: null, status: null, fetched: 0, busy: false, built: new Map(), scans: new Map() };
+const WF_ROLES = ["client", "ap", "monitor"];
+const WF_ROLE_NAME = { client: "Client", ap: "Access point", monitor: "Monitor" };
+const WF_SEC = { "wpa-psk": "WPA2/WPA3 personal", sae: "WPA3 only", open: "Open (no password)" };
+const WF_AP_SEC = { "wpa-psk": "WPA2 personal", sae: "WPA3 personal", open: "Open (no password)" };
+const wfRadioName = (r) => r.usb?.product || r.driver || r.phy;
+const wfSetName = (set) => set.map((x) => WF_ROLE_NAME[x]).join(" + ");
+const wfChanLabel = (c) => `${c.channel} (${c.freq} MHz)${c.radar ? " · radar" : c.no_ir ? " · listen only" : ""}`;
+const wfApChannels = (r, band) => r.channels.filter((c) => c.band === band && !c.disabled && !c.no_ir && !c.radar);
+
+function wifiState(st) {
+  const radios = st.radios || [];
+  if (!radios.length) return ["offline", "No radios"];
+  if (radios.some((r) => r.rfkill?.hard || r.rfkill?.soft)) return ["critical", "Radio blocked"];
+  if (!st.country || st.country === "00") return ["warning", "Country not set"];
+  const roles = radios.flatMap((r) => Object.entries(r.config || {}));
+  if (!roles.length) return ["offline", "Not configured"];
+  const down = roles.filter(([role, c]) => role !== "monitor" && !c.active).length;
+  if (down) return ["warning", `${plural(down, "role")} down`];
+  return ["good", `${plural(roles.length, "role")} up`];
+}
+
+function wifiCard(node, st) {
+  const [kind, label] = wifiState(st);
+  const radios = st.radios || [];
+  const line = radios.map((r) => {
+    const roles = Object.keys(r.config || {}).map((x) => WF_ROLE_NAME[x]).join(" + ");
+    return `${r.primary || r.phy}: ${roles || "idle"}`;
+  }).join(" · ");
+  return `<a class="card svc-card" href="#/node/${enc(node)}/wifi">
+    <div class="card-head"><span class="name">Wi-Fi</span><span class="muted">${esc(plural(radios.length, "radio"))}${st.country ? ` · ${esc(st.country)}` : ""}</span></div>
+    <div class="svc-card-row">${badge(kind, label)}</div>
+    <div class="svc-card-foot muted"><span>${esc(line || "client, access point, monitor")}</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
+function ensureWifiLayout(node) {
+  if ($("#wf-root")?.dataset.node === node) return;
+  view.innerHTML = `<div id="wf-root" data-node="${esc(node)}">
+    <section class="panel wide">
+      <div class="svc-head">
+        <h2>Wi-Fi</h2><span class="wf-status"></span><span class="spacer"></span>
+        <div class="svc-actions"><button type="button" class="btn wf-refresh">Refresh</button></div>
+      </div>
+      <div class="svc-result wf-result" role="status" aria-live="polite"></div>
+      <div class="wf-notes"></div>
+      <div class="wf-country"></div>
+    </section>
+    <div class="wf-radios"></div>
+  </div>`;
+  Object.assign(wf, { node, status: null, fetched: 0, busy: false, built: new Map(), scans: new Map() });
+  const root = $("#wf-root");
+  root.querySelector(".wf-refresh").addEventListener("click", () => { wf.fetched = 0; clearTimeout(pollTimer); tick(); });
+  root.querySelector(".wf-country").addEventListener("click", (ev) => {
+    if (!ev.target.closest(".wf-set-country")) return;
+    const code = root.querySelector(".wf-country-input").value.trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code)) { setWfResult("warning", "Enter a two-letter country code, e.g. GB."); return; }
+    wifiCall(node, "PUT", "wifi/country", { country: code }, `Wi-Fi country set to ${code}.`);
+  });
+  root.querySelector(".wf-radios").addEventListener("click", (ev) => onWifiClick(node, ev));
+  root.querySelector(".wf-radios").addEventListener("input", (ev) => {
+    const sec = ev.target.closest(".wf-radio");
+    if (sec) updateWifiForm(sec);
+  });
+}
+
+function setWfResult(kind, msg, extra) {
+  const el = $("#wf-root .wf-result");
+  if (!el) return;
+  const cls = { good: "ok-box", pending: "info-box", critical: "error-box", warning: "warn-box" }[kind];
+  const label = { good: "Done", critical: "Failed", warning: "Note" }[kind];
+  const blocks = [];
+  if (typeof extra === "string") blocks.push(extra);
+  else if (extra) {
+    if (extra.output) blocks.push(extra.output);
+    if (extra.recovery?.errors?.length) blocks.push(`Rollback problems:\n${extra.recovery.errors.join("\n")}`);
+  }
+  el.innerHTML = `<div class="${cls}">${label ? badge(kind, label) + " " : ""}<span class="msg">${esc(msg)}</span>${blocks.map((b) => `<details open><summary>Output</summary><pre class="mono out">${esc(b)}</pre></details>`).join("")}</div>`;
+}
+
+async function wifiCall(node, method, path, body, okMsg) {
+  wf.busy = true;
+  setWfResult("pending", method === "PUT" && path.startsWith("wifi/radios") ? "Applying… joining a network or starting an access point can take up to a minute." : "Working…");
+  try {
+    const r = await apiSend(method, `/api/nodes/${enc(node)}/${path}`, body);
+    const notes = r?.notes?.length ? ` ${r.notes.map((n) => n[0].toUpperCase() + n.slice(1)).join(". ")}.` : "";
+    setWfResult("good", okMsg + notes);
+    return r;
+  } catch (err) {
+    if (err.status === 409 && err.detail?.needs_force) {
+      setWfResult("warning", err.message);
+      askConfirm($("#wf-root .wf-confirm-" + path.split("/")[2]) || $("#wf-root .wf-notes"), {
+        title: "This radio carries the node's network connection",
+        body: "If the new settings fail to connect, the node drops off the network until it is fixed on site (pimon rolls back what it can). Go ahead?",
+        action: "Apply anyway",
+        danger: true,
+      }, () => wifiCall(node, method, path, { ...body, force: true }, okMsg));
+      return null;
+    }
+    setWfResult("critical", err.message, err.detail);
+    return null;
+  } finally {
+    wf.busy = false;
+    wf.fetched = 0;
+    clearTimeout(pollTimer);
+    tick();
+  }
+}
+
+function wifiCountryHtml(st) {
+  const c = st.country;
+  const notes = [];
+  if (!c || c === "00") notes.push(`<div class="warn-box">${badge("warning", "Not set")} No Wi-Fi country is set, so the radios use the restrictive world rules: most 5 GHz channels cannot host an access point. Raspberry Pi OS may also keep Wi-Fi blocked until a country is set.</div>`);
+  if (st.boot_country && st.saved_country && st.boot_country !== st.saved_country) {
+    notes.push(`<div class="warn-box">The kernel command line sets <b>${esc(st.boot_country)}</b> at boot, which overrides ${esc(st.saved_country)} after a reboot: change <span class="mono">cfg80211.ieee80211_regdom</span> in <span class="mono">/boot/firmware/cmdline.txt</span> (or run <span class="mono">raspi-config</span>).</div>`);
+  }
+  return `<div class="wf-country-row">
+      <span>Regulatory country: <b>${esc(c || "unknown")}</b>${st.boot_country ? ` <span class="muted">(boot: ${esc(st.boot_country)})</span>` : ""}</span>
+      <span class="admin-only wf-country-set"><input type="text" class="wf-country-input" maxlength="2" size="3" value="${esc(st.saved_country || st.boot_country || (c && c !== "00" ? c : ""))}" placeholder="GB" autocomplete="off" spellcheck="false">
+      <button type="button" class="btn wf-set-country">Set country</button></span>
+    </div>${notes.join("")}`;
+}
+
+function wifiCapsHtml(r) {
+  const bands = ["2.4", "5", "6"].map((b) => {
+    const all = r.channels.filter((c) => c.band === b && !c.disabled);
+    if (!all.length) return "";
+    const ap = all.filter((c) => !c.no_ir && !c.radar).length;
+    return `${b} GHz: ${all.length} channels (${ap} usable for an AP)`;
+  }).filter(Boolean);
+  const usb = r.usb;
+  const speed = usb?.speed_mbps;
+  const speedText = speed ? (speed >= 5000 ? `USB 3 (${speed / 1000} Gb/s)` : speed >= 480 ? "USB 2 (480 Mb/s)" : `${speed} Mb/s`) : "";
+  const rows = [
+    ["Hardware", `${esc(usb?.manufacturer ? `${usb.manufacturer} ` : "")}${esc(usb?.product || "")}${usb ? ` <span class="muted mono">${esc(usb.vendor_id)}:${esc(usb.product_id)}</span>` : esc(r.bus || "")}`],
+    ["Driver", `<span class="mono">${esc(r.driver || "?")}</span> · ${esc(r.phy)} · <span class="mono">${esc(r.mac)}</span>`],
+    ...(usb ? [["USB link", `${esc(speedText)}${speed && speed < 5000 && usb.usb_version && parseFloat(usb.usb_version) >= 3 ? ` <span class="warn-text">a USB 3 device running at USB 2 speed: try a blue (USB 3) port or another cable</span>` : ""}`]] : []),
+    ["Bands", esc(bands.join(" · ") || "none enabled")],
+    ["Modes", esc([...r.modes, ...r.software_modes.filter((m) => !r.modes.includes(m))].join(", "))],
+    ["Can run at once", esc(r.allowed.filter((s) => s.length > 1).map(wfSetName).join("; ") || "one role at a time")
+      + (r.multi_channel <= 1 && r.allowed.some((s) => s.length > 1) ? ' <span class="muted">(one channel shared by all roles)</span>' : "")],
+    ...(r.rfkill && (r.rfkill.soft || r.rfkill.hard) ? [["Blocked", `<span class="warn-text">${r.rfkill.hard ? "hardware switch" : "software (rfkill); setting the country unblocks it"}</span>`]] : []),
+  ];
+  return kv(rows.map(([k, v]) => [k, v]));
+}
+
+function wifiIfacesHtml(r) {
+  if (!r.interfaces.length) return `<div class="muted">No interfaces.</div>`;
+  const rows = r.interfaces.map((i) => {
+    const role = i.vif ? WF_ROLE_NAME[i.vif] : { managed: "Client", AP: "Access point", monitor: "Monitor" }[i.type] || i.type;
+    const chan = i.channel ? `${i.channel} · ${i.freq} MHz${i.width ? ` · ${i.width}` : ""}` : "";
+    let live = "";
+    if (i.link) live = `${i.link.signal_dbm ?? "?"} dBm${i.link.tx_bitrate_mbps ? ` · ${i.link.tx_bitrate_mbps} Mb/s` : ""}`;
+    else if (i.type === "AP") live = plural(i.stations || 0, "client");
+    else if (i.type === "managed") live = "not connected";
+    return [
+      `<span class="mono">${esc(i.name)}</span>${i.default_route ? ` ${badge("warning", "default route")}` : ""}`,
+      esc(role || ""),
+      esc(i.ssid || i.link?.ssid || ""),
+      esc(chan),
+      esc(live),
+      `<span class="mono">${esc((i.addresses || []).join(" "))}</span>`,
+      esc(i.nm_state || (i.type === "monitor" ? "unmanaged" : "")),
+    ];
+  });
+  return table(["Interface", "Role", "Network", "Channel", "Link", "Addresses", "NetworkManager"], rows);
+}
+
+function wfOpt(value, label, sel) { return `<option value="${esc(value)}"${String(value) === String(sel) ? " selected" : ""}>${esc(label)}</option>`; }
+
+function wifiFormHtml(r) {
+  const c = r.config?.client || {};
+  const a = r.config?.ap || {};
+  const m = r.config?.monitor || {};
+  const has = (x) => !!r.config?.[x];
+  const ip4 = c.ipv4 || {};
+  const apBand = a.band || (wfApChannels(r, "5").length ? "5" : "2.4");
+  const monChans = r.channels.filter((ch) => !ch.disabled);
+  return `<form class="wf-form" onsubmit="return false">
+    <fieldset class="wf-role" data-role="client">
+      <legend><label><input type="checkbox" class="wf-on" ${has("client") ? "checked" : ""}> <b>Client</b> <span class="muted">join a Wi-Fi network</span></label></legend>
+      <div class="wf-fields">
+        <label>Network (SSID) <input type="text" name="ssid" maxlength="32" value="${esc(c.ssid || "")}" list="wf-ssids-${esc(r.id)}" autocomplete="off" spellcheck="false"></label>
+        <datalist id="wf-ssids-${esc(r.id)}"></datalist>
+        <label>Security <select name="security">${Object.entries(WF_SEC).map(([k, v]) => wfOpt(k, v, c.security || "wpa-psk")).join("")}</select></label>
+        <label class="wf-psk">Passphrase <input type="password" name="psk" maxlength="64" autocomplete="new-password" placeholder="${c.has_psk ? "unchanged" : ""}"></label>
+        <label class="wf-inline"><input type="checkbox" name="hidden" ${c.hidden ? "checked" : ""}> Hidden network</label>
+        <label>Addressing <select name="ipmethod">${wfOpt("auto", "DHCP", ip4.method || "auto")}${wfOpt("manual", "Static", ip4.method)}</select></label>
+        <div class="wf-static">
+          <label>Address <input type="text" name="address" placeholder="192.168.1.60/24" value="${esc(ip4.address || "")}"></label>
+          <label>Gateway <input type="text" name="gateway" placeholder="192.168.1.1" value="${esc(ip4.gateway || "")}"></label>
+          <label>DNS <input type="text" name="dns" placeholder="192.168.1.182" value="${esc((ip4.dns || []).join(", "))}"></label>
+        </div>
+        <label>Route <select name="route">${wfOpt("backup", "Backup: Ethernet stays preferred", c.route || "backup")}${wfOpt("preferred", "Preferred over Ethernet", c.route)}</select></label>
+      </div>
+    </fieldset>
+    <fieldset class="wf-role" data-role="ap">
+      <legend><label><input type="checkbox" class="wf-on" ${has("ap") ? "checked" : ""}> <b>Access point</b> <span class="muted">serve a Wi-Fi network</span></label></legend>
+      <div class="wf-fields">
+        <label>Network (SSID) <input type="text" name="ssid" maxlength="32" value="${esc(a.ssid || "")}" autocomplete="off" spellcheck="false"></label>
+        <label>Security <select name="security">${Object.entries(WF_AP_SEC).map(([k, v]) => wfOpt(k, v, a.security || "wpa-psk")).join("")}</select></label>
+        <label class="wf-psk">Passphrase <input type="password" name="psk" maxlength="64" autocomplete="new-password" placeholder="${a.has_psk ? "unchanged" : "8-63 characters"}"></label>
+        <label class="wf-inline"><input type="checkbox" name="hidden" ${a.hidden ? "checked" : ""}> Hidden network</label>
+        <label>Band <select name="band">${["2.4", "5"].filter((b) => r.channels.some((ch) => ch.band === b)).map((b) => wfOpt(b, `${b} GHz${wfApChannels(r, b).length ? "" : " (no AP channels: set the country)"}`, apBand)).join("")}</select></label>
+        <label>Channel <select name="channel" data-sel="${esc(a.channel ?? 0)}"></select></label>
+        <div class="muted wf-follow" hidden>With the client on, the access point moves to the client's channel; this one is used only while the client is disconnected.</div>
+        <label>Addressing <select name="ipmethod">${wfOpt("shared", "Share this Pi's connection (DHCP + NAT)", a.ipv4?.method || "shared")}${wfOpt("manual", "Static address only", a.ipv4?.method)}</select></label>
+        <label>AP address <input type="text" name="address" value="${esc(a.ipv4?.address || "10.42.0.1/24")}"></label>
+      </div>
+    </fieldset>
+    <fieldset class="wf-role" data-role="monitor">
+      <legend><label><input type="checkbox" class="wf-on" ${has("monitor") ? "checked" : ""}> <b>Monitor</b> <span class="muted">capture all traffic on a channel (wmn${esc(r.id.slice(-6))})</span></label></legend>
+      <div class="wf-fields">
+        <label>Channel <select name="channel">${monChans.map((ch) => wfOpt(ch.channel, `${ch.band} GHz · ${wfChanLabel(ch)}`, m.channel ?? monChans[0]?.channel)).join("")}</select></label>
+        <label>Width <select name="width">${Object.entries({ 20: "20 MHz", "40+": "40 MHz (above)", "40-": "40 MHz (below)", 80: "80 MHz (5 GHz)" }).map(([k, v]) => wfOpt(k, v, m.width || "20")).join("")}</select></label>
+        <div class="muted wf-mon-shared" hidden>Next to other roles the monitor listens on their channel.</div>
+      </div>
+    </fieldset>
+    <div class="wf-allowed muted"></div>
+    <div class="wf-confirm wf-confirm-${esc(r.id)}"></div>
+    <div class="editor-bar admin-only">
+      <button type="button" class="btn primary wf-save">Save and apply</button>
+      <button type="button" class="btn wf-reset">Reset form</button>
+      <button type="button" class="btn wf-scan">Scan for networks</button>
+    </div>
+  </form>`;
+}
+
+function updateWifiForm(sec) {
+  const r = wf.status?.radios.find((x) => x.id === sec.dataset.radio);
+  if (!r) return;
+  const on = Object.fromEntries(WF_ROLES.map((x) => [x, sec.querySelector(`.wf-role[data-role=${x}] .wf-on`).checked]));
+  const key = (set) => JSON.stringify(set);
+  const allowed = new Set(r.allowed.map(key));
+  for (const role of WF_ROLES) {
+    const fs = sec.querySelector(`.wf-role[data-role=${role}]`);
+    const box = fs.querySelector(".wf-on");
+    const withIt = WF_ROLES.filter((x) => x === role || on[x]);
+    const ok = allowed.has(key(withIt));
+    box.disabled = !on[role] && !ok;
+    fs.title = box.disabled ? `This radio cannot add ${WF_ROLE_NAME[role]} to what is selected` : "";
+    fs.classList.toggle("off", !on[role]);
+    fs.querySelector(".wf-fields").hidden = !on[role];
+  }
+  const cfs = sec.querySelector(".wf-role[data-role=client]");
+  cfs.querySelector(".wf-static").hidden = cfs.querySelector("[name=ipmethod]").value !== "manual";
+  cfs.querySelector(".wf-psk").hidden = cfs.querySelector("[name=security]").value === "open";
+  const afs = sec.querySelector(".wf-role[data-role=ap]");
+  afs.querySelector(".wf-psk").hidden = afs.querySelector("[name=security]").value === "open";
+  const band = afs.querySelector("[name=band]").value;
+  const chSel = afs.querySelector("[name=channel]");
+  if (chSel.dataset.band !== band) {
+    const want = chSel.value || chSel.dataset.sel;
+    chSel.innerHTML = wfOpt(0, "Auto", want) + wfApChannels(r, band).map((ch) => wfOpt(ch.channel, wfChanLabel(ch), want)).join("");
+    chSel.dataset.band = band;
+  }
+  afs.querySelector(".wf-follow").hidden = !(on.ap && on.client);
+  sec.querySelector(".wf-mon-shared").hidden = !(on.monitor && (on.ap || on.client));
+  const set = WF_ROLES.filter((x) => on[x]);
+  sec.querySelector(".wf-allowed").textContent = set.length
+    ? `Will run: ${wfSetName(set)}.${set.length > 1 && r.multi_channel <= 1 ? " All share one channel." : ""}`
+    : "No roles: saving turns pimon's Wi-Fi settings for this radio off.";
+  sec.querySelector(".wf-save").disabled = wf.busy;
+}
+
+function wifiPayload(sec) {
+  const roles = {};
+  const val = (fs, n) => fs.querySelector(`[name=${n}]`)?.value.trim() ?? "";
+  for (const role of WF_ROLES) {
+    const fs = sec.querySelector(`.wf-role[data-role=${role}]`);
+    if (!fs.querySelector(".wf-on").checked) { roles[role] = null; continue; }
+    if (role === "monitor") {
+      roles.monitor = { channel: parseInt(val(fs, "channel"), 10), width: val(fs, "width") };
+      continue;
+    }
+    const cfg = {
+      ssid: fs.querySelector("[name=ssid]").value,
+      security: val(fs, "security"),
+      hidden: fs.querySelector("[name=hidden]").checked,
+    };
+    const psk = fs.querySelector("[name=psk]").value;
+    if (psk && cfg.security !== "open") cfg.psk = psk;
+    if (role === "client") {
+      const method = val(fs, "ipmethod");
+      cfg.ipv4 = method === "manual"
+        ? { method, address: val(fs, "address"), gateway: val(fs, "gateway") || null, dns: val(fs, "dns").split(/[\s,]+/).filter(Boolean) }
+        : { method };
+      cfg.route = val(fs, "route");
+    } else {
+      cfg.band = val(fs, "band");
+      cfg.channel = parseInt(val(fs, "channel"), 10) || 0;
+      cfg.ipv4 = { method: val(fs, "ipmethod"), address: val(fs, "address") };
+    }
+    roles[role] = cfg;
+  }
+  return roles;
+}
+
+function onWifiClick(node, ev) {
+  const sec = ev.target.closest(".wf-radio");
+  if (!sec) return;
+  const rid = sec.dataset.radio;
+  const r = wf.status?.radios.find((x) => x.id === rid);
+  if (ev.target.closest(".wf-reset")) {
+    wf.built.delete(rid);
+    renderWifiRadios();
+    return;
+  }
+  if (ev.target.closest(".wf-scan")) { wifiScan(node, sec, rid); return; }
+  const pick = ev.target.closest("tr[data-ssid]");
+  if (pick) {
+    const fs = sec.querySelector(".wf-role[data-role=client]");
+    const box = fs.querySelector(".wf-on");
+    if (!box.disabled) box.checked = true;
+    fs.querySelector("[name=ssid]").value = pick.dataset.ssid;
+    const s = pick.dataset.sec;
+    fs.querySelector("[name=security]").value = !s ? "open" : /SAE|WPA3/.test(s) && !/WPA2|WPA1/.test(s) ? "sae" : "wpa-psk";
+    updateWifiForm(sec);
+    fs.querySelector("[name=psk]").focus();
+    return;
+  }
+  if (!ev.target.closest(".wf-save") || !r) return;
+  const roles = wifiPayload(sec);
+  const set = WF_ROLES.filter((x) => roles[x]);
+  const lines = [];
+  if (roles.client) lines.push(`join <b>${esc(roles.client.ssid)}</b>${roles.client.route === "preferred" ? " and route traffic over it" : ""}`);
+  if (roles.ap) lines.push(`serve <b>${esc(roles.ap.ssid)}</b> on ${roles.ap.band} GHz${roles.ap.ipv4.method === "shared" ? `, sharing this Pi's connection from ${esc(roles.ap.ipv4.address)}` : ""}${roles.ap.security === "open" ? ' <span class="warn-text">with no password</span>' : ""}`);
+  if (roles.monitor) lines.push(`monitor channel ${roles.monitor.channel}${set.length > 1 ? " (or the shared channel)" : ""}`);
+  askConfirm(sec.querySelector(".wf-confirm"), {
+    title: set.length ? `${node}: ${wfSetName(set)} on ${r.primary || r.phy}?` : `Turn off pimon's Wi-Fi roles on ${r.primary || r.phy}?`,
+    body: set.length
+      ? `${r.primary || r.phy} will ${lines.join("; ")}. If anything fails to come up, the previous settings are restored.`
+      : "Its client and access point connections are removed and any monitor interface is deleted.",
+    action: set.length ? "Apply" : "Turn off",
+    danger: !set.length,
+  }, async () => {
+    const res = await wifiCall(node, "PUT", `wifi/radios/${rid}`, { roles }, set.length ? `${r.primary || r.phy} is now running ${wfSetName(set)}.` : "Wi-Fi roles turned off.");
+    if (res) { wf.built.delete(rid); }
+  });
+}
+
+async function wifiScan(node, sec, rid) {
+  const out = sec.querySelector(".wf-scan-out");
+  out.innerHTML = `<div class="info-box">Scanning… (a few seconds)</div>`;
+  try {
+    const res = await apiSend("POST", `/api/nodes/${enc(node)}/wifi/radios/${rid}/scan`);
+    wf.scans.set(rid, res);
+  } catch (err) {
+    out.innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+    return;
+  }
+  renderWifiScan(sec, rid);
+}
+
+function renderWifiScan(sec, rid) {
+  const res = wf.scans.get(rid);
+  const out = sec.querySelector(".wf-scan-out");
+  if (!res || !out) return;
+  const nets = res.networks || [];
+  sec.querySelector("datalist").innerHTML = [...new Set(nets.map((n) => n.ssid).filter(Boolean))].map((s) => `<option value="${esc(s)}">`).join("");
+  // Channel survey: how crowded each channel is, to pick one for an AP.
+  const byChan = new Map();
+  for (const n of nets) {
+    if (!n.channel) continue;
+    const e = byChan.get(n.channel) || { channel: n.channel, band: n.band, count: 0, strongest: 0 };
+    e.count += 1;
+    e.strongest = Math.max(e.strongest, n.signal || 0);
+    byChan.set(n.channel, e);
+  }
+  const survey = [...byChan.values()].sort((x, y) => x.channel - y.channel)
+    .map((e) => `<span class="wf-chan" title="${e.count} network(s), strongest ${e.strongest}%">${e.band} GHz ch ${e.channel}: <b>${e.count}</b></span>`).join("");
+  const bars = (s) => (s >= 75 ? "▂▄▆█" : s >= 50 ? "▂▄▆_" : s >= 25 ? "▂▄__" : "▂___");
+  const rows = nets.map((n) => `<tr data-ssid="${esc(n.ssid)}" data-sec="${esc(n.security)}" class="${n.ssid ? "wf-pick" : ""}" title="${n.ssid ? "Use this network for the client" : "hidden network"}">
+      <td>${n.in_use ? "● " : ""}${esc(n.ssid || "(hidden)")}</td><td class="mono">${esc(n.bssid)}</td><td>${esc(n.band || "")} GHz</td><td class="num">${esc(n.channel ?? "")}</td>
+      <td><span class="mono">${bars(n.signal || 0)}</span> ${esc(n.signal ?? "")}%</td><td>${esc(n.rate_mbps ?? "")} Mb/s</td><td>${esc(n.security || "open")}</td></tr>`).join("");
+  out.innerHTML = `<h3>Networks in range <span class="muted">· scanned ${fmtAgo(res.at)} on ${esc(res.interface)} · click one to join it</span></h3>
+    ${survey ? `<div class="wf-survey">${survey}</div>` : ""}
+    <div class="table-scroll"><table><thead><tr><th>Network</th><th>BSSID</th><th>Band</th><th class="num">Ch</th><th>Signal</th><th>Rate</th><th>Security</th></tr></thead><tbody>${rows || `<tr><td colspan="7" class="muted">Nothing found.</td></tr>`}</tbody></table></div>`;
+}
+
+function renderWifiRadios() {
+  const st = wf.status;
+  const host = $("#wf-root .wf-radios");
+  if (!st || !host) return;
+  const ids = st.radios.map((r) => r.id);
+  // Drop sections for radios that went away (unplugged).
+  host.querySelectorAll(".wf-radio").forEach((el) => { if (!ids.includes(el.dataset.radio)) { el.remove(); wf.built.delete(el.dataset.radio); } });
+  if (!st.radios.length) {
+    host.innerHTML = `<section class="panel wide"><div class="empty">No Wi-Fi radios found on this node.</div></section>`;
+    return;
+  }
+  host.querySelector(".empty")?.closest("section")?.remove();
+  for (const r of st.radios) {
+    let sec = host.querySelector(`.wf-radio[data-radio="${r.id}"]`);
+    if (!sec) {
+      sec = document.createElement("section");
+      sec.className = "panel wide wf-radio";
+      sec.dataset.radio = r.id;
+      host.appendChild(sec);
+    }
+    // Link state (active) changes on its own; only saved settings rebuild the form.
+    const cfgKey = JSON.stringify(r.config, (k, v) => (k === "active" ? undefined : v));
+    if (wf.built.get(r.id) !== cfgKey) {
+      // (Re)build the form only when its saved settings change, so a refresh
+      // never wipes what someone is typing.
+      sec.innerHTML = `<div class="svc-head"><h2>${esc(wfRadioName(r))}</h2><span class="muted mono">${esc(r.primary || r.phy)}</span><span class="wf-radio-status"></span></div>
+        <div class="wf-grid"><div><h3>Radio</h3><div class="wf-caps"></div></div><div><h3>Interfaces</h3><div class="wf-ifaces table-scroll"></div></div></div>
+        <h3>Roles</h3>${wifiFormHtml(r)}<div class="wf-scan-out"></div>`;
+      wf.built.set(r.id, cfgKey);
+      updateWifiForm(sec);
+      renderWifiScan(sec, r.id);
+    }
+    sec.querySelector(".wf-caps").innerHTML = wifiCapsHtml(r);
+    sec.querySelector(".wf-ifaces").innerHTML = wifiIfacesHtml(r);
+    const roles = Object.entries(r.config || {});
+    sec.querySelector(".wf-radio-status").innerHTML = roles.map(([role, c]) =>
+      badge(role === "monitor" || c.active ? "good" : "warning", `${WF_ROLE_NAME[role]}${role === "monitor" ? "" : c.active ? " up" : " down"}`)).join(" ");
+    sec.querySelector(".wf-save").disabled = wf.busy;
+  }
+}
+
+async function renderWifiPage(node) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / Wi-Fi`);
+  ensureWifiLayout(node);
+  // Status runs iw and nmcli on the node: refresh every 10 s, not every tick.
+  if (wf.status && Date.now() - wf.fetched < 10000) return;
+  const st = await apiSend("GET", `/api/nodes/${enc(node)}/wifi`);
+  if (wf.node !== node) return;
+  wf.status = st;
+  wf.fetched = Date.now();
+  const root = $("#wf-root");
+  if (!st.configured) {
+    root.querySelector(".wf-notes").innerHTML = `<div class="warn-box">Wi-Fi management is turned off in <span class="mono">/etc/pimon/helper.yaml</span> on ${esc(node)}.</div>`;
+    return;
+  }
+  const [kind, label] = wifiState(st);
+  root.querySelector(".wf-status").innerHTML = badge(kind, label);
+  const notes = [];
+  if (!st.tools.iw) notes.push(`<span class="mono">iw</span> is not installed on ${esc(node)}: <span class="mono">sudo apt-get install -y --no-install-recommends iw</span>`);
+  if (!st.networkmanager) notes.push("NetworkManager is not running, so only monitor mode is available.");
+  else if (!st.tools.dnsmasq) notes.push(`An access point that shares this Pi's connection needs dnsmasq: <span class="mono">sudo apt-get install -y --no-install-recommends dnsmasq-base</span>`);
+  root.querySelector(".wf-notes").innerHTML = notes.map((n) => `<div class="warn-box">${n}</div>`).join("");
+  const cbox = root.querySelector(".wf-country");
+  const typing = document.activeElement?.classList.contains("wf-country-input");
+  if (!typing) cbox.innerHTML = wifiCountryHtml(st);
+  renderWifiRadios();
 }
 
 loadMe().finally(route);

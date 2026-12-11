@@ -318,3 +318,26 @@ body.role-operator .prof-edit, body.role-viewer .prof-edit { display: none; }
 .prof-edit { margin-bottom: 14px; }
 
 #ui-update { position: sticky; top: 0; z-index: 50; display: flex; gap: 10px; align-items: center; justify-content: center; padding: 8px 12px; background: var(--surface-1); color: var(--text-primary); border-bottom: 2px solid var(--series-1); font-size: 14px; }
+
+/* Wi-Fi */
+.wf-country-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 8px; }
+.wf-country-set { display: inline-flex; gap: 6px; align-items: center; }
+.wf-notes .warn-box, .wf-country .warn-box { margin-bottom: 8px; }
+.wf-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; margin-bottom: 12px; }
+.wf-form { display: flex; flex-direction: column; gap: 10px; }
+.wf-role { border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px 10px; }
+.wf-role.off { opacity: .8; }
+.wf-role legend label { display: flex; gap: 6px; align-items: baseline; }
+.wf-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px 14px; margin-top: 6px; }
+.wf-fields label { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.wf-fields label.wf-inline { flex-direction: row; gap: 6px; align-items: center; }
+.wf-fields input[type=text], .wf-fields input[type=password], .wf-fields select { width: 100%; }
+.wf-static { display: contents; }
+.wf-static[hidden], .wf-psk[hidden], .wf-fields[hidden] { display: none; }
+.wf-follow, .wf-mon-shared { grid-column: 1 / -1; font-size: 12px; }
+.wf-scan-out { margin-top: 14px; }
+.wf-scan-out:empty { display: none; }
+.wf-survey { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; margin-bottom: 8px; }
+.wf-pick { cursor: pointer; }
+.wf-pick:hover td { background: var(--surface-0); }
+body.role-operator #wf-root .admin-only, body.role-viewer #wf-root .admin-only { display: none; }

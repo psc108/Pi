@@ -35,6 +35,7 @@ ordered groups, with sign-in through an Authelia front door.
 | Assessments | Every stress run kept on the hub by node and board serial; new Pis assessed automatically when they join | [Assessment records](#assessment-records) |
 | Cluster | Ordered groups; new Pis added with a one-time join code (`install.sh --join`) | [Groups and adding Pis](#groups-and-adding-pis) |
 | Disk images | Raspberry Pi OS (official list), uploads or your own folder of images, written to an SD card or SSD attached to any node; verified, then set up to join the cluster or to stand alone on first boot, with an optional profile of kernel, boot and system settings (SSD/NVMe boot, containers, overclock…) | [Disk images](#disk-images-writing-sd-cards-and-ssds) |
+| Wi-Fi | Each radio (onboard or USB) as a client, an access point and/or a monitor, in any combination its driver allows; network scan and channel survey; regulatory country | [Wi-Fi](#wi-fi-client-access-point-and-monitor) |
 | Front door | `deploy/frontdoor.sh`: HTTPS from the cluster's own CA, Authelia sign-in (password + TOTP), roles viewer/operator/admin; local-only password login as the fallback | [Front door](#front-door-https-and-sign-in) |
 
 Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
@@ -211,7 +212,7 @@ start/stop/restart/reload and raw editing.
 
 Each node page starts with a **Management** row: one card per controlled
 service (e.g. unbound) and, for admins, **OS updates**, **Stress test**,
-**Write image** and **pimon updates**. A card is left out only when the node
+**Write image**, **pimon updates** and **Wi-Fi**. A card is left out only when the node
 doesn't have that feature (an older agent, or turned off in its helper.yaml).
 
 If a card's status can't be fetched on one refresh, the card stays, showing
@@ -744,6 +745,57 @@ Notes:
 - Turn writing off on a node with `imaging: {enabled: false}` in its
   helper.yaml.
 
+### Wi-Fi: client, access point and monitor
+
+The **Wi-Fi** card (admins) shows every radio on the node: the onboard one
+and any USB adapter, e.g. an ALFA AWUS036ACM (MediaTek MT7612U, `mt76x2u`
+driver, in the kernel). The card shows each radio's hardware, USB link speed,
+bands and the channels its regulatory country allows. It also shows what the
+driver can run at once (from `iw phy <phy> info`: interface modes, "software"
+modes and valid interface combinations), plus the live interfaces. A radio
+can carry any of these roles that its driver allows together:
+
+| Role | What it does | How |
+|---|---|---|
+| Client | Joins a network (DHCP or static); a backup to Ethernet by default (route metric 700), or preferred (50) | NetworkManager keyfile `pimon-wifi-<mac>-client`, matched to the radio by MAC address |
+| Access point | Serves a network (WPA2, WPA3 or open) on 2.4 or 5 GHz; shares the Pi's connection (DHCP + NAT, needs `dnsmasq-base`) or just takes a static address | NetworkManager keyfile `pimon-wifi-<mac>-ap`; on the radio's own interface, or a virtual `wap<id>` next to a client |
+| Monitor | Captures everything on a channel (for `tcpdump`, Wireshark, Kismet) | Virtual `wmn<id>` interface, which NetworkManager leaves alone |
+
+The form only offers combinations the radio supports. For the AWUS036ACM
+that is all of them, but on **one channel**. With a client and an access
+point both on, the access point moves to the client's channel. If the
+client's network moves, the AP follows within two minutes. If the client is
+on a radar (DFS) channel, the AP stays down until the client moves off it.
+A monitor running beside other roles listens on their channel. The onboard
+radio (`brcmfmac`) can run client + AP but has no monitor mode.
+
+**Scan for networks** lists what the radio can hear, with a per-channel
+count to help pick a quiet channel for an AP. Click a network to join it.
+
+Saving applies the change at once. If the client can't join (for example,
+a wrong passphrase) or the AP won't start, the previous settings are put
+back. Passphrases go into the root-only keyfiles; they are never shown again,
+logged or written to the audit log. Leave the field empty to keep the saved
+one. Changing the client on a radio that carries the node's default route
+asks for confirmation first, because a bad setting can cut the node off.
+
+**Country**: radios follow the regulatory rules of the country that is set.
+With none (`00`) most 5 GHz channels can't host an AP, and Raspberry Pi OS
+may keep Wi-Fi blocked. **Set country** applies it now (`iw reg set`, rfkill
+unblock) and for later boots (`/etc/modprobe.d/pimon-wifi-country.conf`).
+A `cfg80211.ieee80211_regdom=` on the kernel command line wins at boot; the
+page warns if the two differ.
+
+Virtual interfaces and monitor mode don't survive a reboot or a replug.
+`pimon-wifi.service` rebuilds them from `/etc/pimon/wifi.json`: at boot,
+when udev sees a radio appear, and every two minutes (`pimon-wifi.timer`).
+`install.sh --enable-control` installs all three. Run it by hand with
+`sudo /opt/pimon/venv/bin/python -m pimon.helper.wifi reconcile`, or see
+what the helper sees with `… wifi status`.
+
+Needs `iw` (installed on Raspberry Pi OS). The client and AP roles also
+need NetworkManager (the default since Bookworm).
+
 ### Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -794,6 +846,8 @@ dashboard hides them.
 | hub | `GET /api/images`, `GET /api/images/catalogue`; `POST /api/images/fetch` (`{"url"}`), `POST /api/images/upload?name=…` (raw body), `DELETE /api/images/{id}`; `GET /api/nodes/{name}/disks`, `GET …/image`, `POST …/image/start`, `POST …/image/stop` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/profiles`; `POST /api/images/profiles`, `PUT /api/images/profiles/{id}`, `DELETE /api/images/profiles/{id}`; `profile_id` in `POST …/image/start` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/blob/{id}` | `X-Pimon-Image-Ticket` only (used by a node's helper) |
+| agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
+| hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
 
 ## Configuration reference
@@ -873,6 +927,11 @@ dashboard hides them.
 | `stress.work_dir` | `/var/tmp` | Scratch file for the storage test (must be on the disk under test) |
 | `imaging.enabled` | `true` | Show the Write image card and allow writing disk images to unused disks |
 | `imaging.state_dir` | `/var/lib/pimon-helper/image` | Job state and log |
+| `wifi.enabled` | `true` | Show the Wi-Fi card and allow Wi-Fi changes |
+| `wifi.state_file` | `/etc/pimon/wifi.json` | Roles per radio (no passphrases), read by `pimon-wifi.service` |
+| `wifi.nm_connections_dir` | `/etc/NetworkManager/system-connections` | Where the client/AP keyfiles go |
+| `wifi.nm_conf_file` | `/etc/NetworkManager/conf.d/90-pimon-wifi.conf` | Keeps NetworkManager off monitor interfaces |
+| `wifi.country_file` | `/etc/modprobe.d/pimon-wifi-country.conf` | Regulatory country for later boots |
 
 ## Security notes
 

@@ -347,6 +347,22 @@ add_deploy_config() {
     fi
 }
 
+# Wi-Fi card: the boot/replug/timer reconciler for virtual interfaces and
+# monitor mode. It does nothing until the dashboard saves Wi-Fi settings.
+install_wifi() {
+    local unit
+    for unit in pimon-wifi.service pimon-wifi.timer; do
+        run install -m 644 "${SCRIPT_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
+    done
+    run install -m 644 "${SCRIPT_DIR}/udev/90-pimon-wifi.rules" /etc/udev/rules.d/90-pimon-wifi.rules
+    if command -v udevadm >/dev/null 2>&1; then
+        run udevadm control --reload
+    fi
+    if ! command -v iw >/dev/null 2>&1; then
+        log "note: 'iw' is not installed; the Wi-Fi card needs it (apt-get install -y --no-install-recommends iw)"
+    fi
+}
+
 # Service control: a socket-activated root helper the agent talks to over
 # /run/pimon/helper.sock, plus a separate admin token. Never overwrites an
 # existing helper.yaml or token.
@@ -374,8 +390,11 @@ install_control() {
     for unit in pimon-helper.socket pimon-helper@.service; do
         run install -m 644 "${SCRIPT_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
     done
+    install_wifi
     run systemctl daemon-reload
     run systemctl enable --now pimon-helper.socket
+    run systemctl enable pimon-wifi.service pimon-wifi.timer
+    run systemctl start pimon-wifi.timer
     if ! command -v unbound-checkconf >/dev/null 2>&1; then
         log "note: unbound is not installed here; remove it from ${helper_cfg} or install it"
     fi

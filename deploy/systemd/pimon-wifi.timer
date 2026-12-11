@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep pimon Wi-Fi roles in place (AP follows its client's channel)
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

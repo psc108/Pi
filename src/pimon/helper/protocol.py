@@ -30,6 +30,9 @@ READ_ONLY_OPS = frozenset(
         "stress_status",
         "image_status",
         "image_disks",
+        "wifi_status",
+        # Scanning tunes the radio briefly but changes no settings.
+        "wifi_scan",
     }
 )
 # systemd closes connections past the socket's MaxConnections at once; a page

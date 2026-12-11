@@ -54,3 +54,13 @@ services:
 # nothing on them in use are ever offered.
 # imaging:
 #   enabled: true
+
+# Wi-Fi radios ("Wi-Fi" card): client, access point and monitor roles, in any
+# combination the radio's driver allows. On by default; needs iw, and
+# NetworkManager for client and AP roles (dnsmasq for a shared AP).
+# wifi:
+#   enabled: true
+#   state_file: /etc/pimon/wifi.json
+#   nm_connections_dir: /etc/NetworkManager/system-connections
+#   nm_conf_file: /etc/NetworkManager/conf.d/90-pimon-wifi.conf
+#   country_file: /etc/modprobe.d/pimon-wifi-country.conf

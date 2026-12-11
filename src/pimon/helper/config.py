@@ -184,6 +184,31 @@ class ImagingConfig(BaseModel):
         return v
 
 
+class WifiConfig(BaseModel):
+    """Wi-Fi radios ("Wi-Fi" card): client, access point and monitor roles.
+
+    Client and access-point roles are NetworkManager keyfiles the helper
+    writes; virtual interfaces and monitor mode are rebuilt at boot and on
+    replug by pimon-wifi.service from `state_file`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    state_file: Path = Path("/etc/pimon/wifi.json")
+    nm_connections_dir: Path = Path("/etc/NetworkManager/system-connections")
+    nm_conf_file: Path = Path("/etc/NetworkManager/conf.d/90-pimon-wifi.conf")
+    # Regulatory country, applied when cfg80211 loads (next boot).
+    country_file: Path = Path("/etc/modprobe.d/pimon-wifi-country.conf")
+
+    @field_validator("state_file", "nm_connections_dir", "nm_conf_file", "country_file")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+
 class HelperConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -197,6 +222,7 @@ class HelperConfig(BaseModel):
     os_updates: OsUpdateConfig = Field(default_factory=OsUpdateConfig)
     stress: StressConfig = Field(default_factory=StressConfig)
     imaging: ImagingConfig = Field(default_factory=ImagingConfig)
+    wifi: WifiConfig = Field(default_factory=WifiConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

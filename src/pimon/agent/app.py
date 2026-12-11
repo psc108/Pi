@@ -68,6 +68,19 @@ class ImageStartRequest(BaseModel):
     customise: dict[str, Any] | None = None
 
 
+RadioId = Annotated[str, Path(pattern=r"^[0-9a-f]{12}$")]
+
+
+class WifiApplyRequest(BaseModel):
+    # Role settings are checked in full by the helper, against the radio.
+    roles: dict[Literal["client", "ap", "monitor"], dict[str, Any] | None]
+    force: bool = False
+
+
+class WifiCountryRequest(BaseModel):
+    country: str = Field(pattern=r"^[A-Z]{2}$")
+
+
 class DeployRequest(BaseModel):
     target_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
@@ -255,6 +268,32 @@ def create_app(
     def image_stop() -> Any:
         log.info("image: stop requested")
         return call({"op": "image_stop"})
+
+    @app.get("/api/v1/wifi", dependencies=admin)
+    def wifi_status() -> Any:
+        return call({"op": "wifi_status"})
+
+    @app.post("/api/v1/wifi/radios/{radio}/scan", dependencies=admin)
+    def wifi_scan(radio: RadioId) -> Any:
+        return call({"op": "wifi_scan", "radio": radio})
+
+    @app.put("/api/v1/wifi/radios/{radio}", dependencies=admin)
+    def wifi_apply(radio: RadioId, body: WifiApplyRequest) -> Any:
+        roles = [r for r, v in body.roles.items() if v is not None]
+        log.info("wifi: radio %s roles %s requested", radio, ",".join(roles) or "none")
+        return call(
+            {
+                "op": "wifi_apply",
+                "radio": radio,
+                "roles": body.roles,
+                "force": body.force,
+            }
+        )
+
+    @app.put("/api/v1/wifi/country", dependencies=admin)
+    def wifi_country(body: WifiCountryRequest) -> Any:
+        log.info("wifi: country %s requested", body.country)
+        return call({"op": "wifi_country", "country": body.country})
 
     @app.get("/api/v1/os", dependencies=admin)
     def os_status() -> Any:

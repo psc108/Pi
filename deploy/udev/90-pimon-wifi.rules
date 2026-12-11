@@ -1,0 +1,4 @@
+# pimon: rebuild Wi-Fi virtual interfaces and monitor mode when a radio
+# appears (boot or USB plug-in). pimon-wifi.service does nothing for radios
+# it has no settings for.
+ACTION=="add", SUBSYSTEM=="ieee80211", TAG+="systemd", ENV{SYSTEMD_WANTS}+="pimon-wifi.service"

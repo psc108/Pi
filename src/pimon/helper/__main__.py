@@ -98,13 +98,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if isinstance(request, dict) and request.get("op") not in READ_ONLY_OPS:
         log.info(
-            "request from uid %s: op=%s service=%s action=%s file=%s apply=%s",
+            "request from uid %s: op=%s service=%s action=%s file=%s apply=%s "
+            "radio=%s",
             peer,
             request.get("op"),
             request.get("service"),
             request.get("action"),
             request.get("file"),
             request.get("apply"),
+            request.get("radio"),
         )
     resp = Helper(cfg, config_path=args.config).handle(request)
     if not resp["ok"]:
