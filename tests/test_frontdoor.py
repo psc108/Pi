@@ -117,3 +117,32 @@ def test_no_second_default_server(tmp_path: Path) -> None:
     site = (tmp_path / "etc/nginx/sites-available/pimon-frontdoor.conf").read_text()
     assert "default_server" not in site
     assert "another site is the default server" in r.stderr
+
+
+def test_kismet_proxy_behind_authelia(staged: Path) -> None:
+    site = (staged / "etc/nginx/sites-available/pimon-frontdoor.conf").read_text()
+    km = site.split("location /kismet/ {", 1)[1].split("    }", 1)[0]
+    assert "auth_request /internal/authelia/authz" in km
+    assert "proxy_pass http://127.0.0.1:2501" in km
+    # WebSocket upgrade (Kismet's event bus) and iframe framing on our origin.
+    assert "proxy_set_header Connection $pimon_connection_upgrade" in km
+    assert "proxy_set_header Upgrade $http_upgrade" in km
+    assert "proxy_hide_header X-Frame-Options" in km
+    assert "frame-ancestors https://pimon.pi.home.arpa" in km
+    assert "map $http_upgrade $pimon_connection_upgrade {" in site
+    cfg = (staged / "etc/authelia/configuration.yml").read_text()
+    # Admins-only rule for /kismet comes before the catch-all app rule.
+    kismet_rule = cfg.index("^/kismet")
+    assert "group:admins" in cfg[kismet_rule : kismet_rule + 120]
+
+
+def test_kismet_can_point_elsewhere(tmp_path: Path) -> None:
+    (tmp_path / "etc" / "pimon").mkdir(parents=True)
+    (tmp_path / "etc/pimon/hub.yaml").write_text("nodes: []\n")
+    r = _run(tmp_path, "--kismet", "10.0.0.5:2501", "--kismet-group", "wifiadmins",
+             stdin=f"{PASS}\n{PASS}\n")  # fmt: skip
+    assert r.returncode == 0, r.stderr
+    site = (tmp_path / "etc/nginx/sites-available/pimon-frontdoor.conf").read_text()
+    assert "proxy_pass http://10.0.0.5:2501" in site
+    cfg = (tmp_path / "etc/authelia/configuration.yml").read_text()
+    assert "group:wifiadmins" in cfg

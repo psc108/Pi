@@ -515,6 +515,9 @@ class Wifi:
         path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         self._which = which or (lambda name: shutil.which(name, path=path))
         self._sleep = sleep
+        # Set by the Helper to Kismet's claim lookup: the radio id Kismet has
+        # taken over for capture, or None. The Wi-Fi card leaves it alone.
+        self.capture_claim: Callable[[], str | None] = lambda: None
 
     # ------------------------------------------------------------ commands
 
@@ -777,9 +780,11 @@ class Wifi:
         devstates = self._nm_devices() if nm else {}
         addrs = self._addresses()
         route_dev = self._default_route_dev()
+        claimed = self.capture_claim()
         for radio in radios:
             entry = state["radios"].get(radio["id"])
             radio["config"] = self._public_config(entry)
+            radio["captured_by"] = "kismet" if radio["id"] == claimed else None
             for role in ("client", "ap"):
                 if role in radio["config"]:
                     cid = conn_id(radio["id"], role)
@@ -1096,6 +1101,14 @@ class Wifi:
         return out
 
     def apply(self, request: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(request.get("radio"), str) and (
+            self.capture_claim() == request["radio"]
+        ):
+            raise HelperError(
+                "conflict",
+                "Kismet is capturing on this radio; stop the capture before "
+                "changing its Wi-Fi roles",
+            )
         radios = self.inventory()
         radio = self._radio(radios, request.get("radio"))
         rid = radio["id"]
@@ -1284,6 +1297,52 @@ class Wifi:
         except HelperError as exc:
             errors.append(exc.message)
         return {"ok": not errors, "errors": errors}
+
+    # ------------------------------------------------- capture (Kismet) claim
+
+    def claim_for_capture(self, rid: str) -> dict[str, Any]:
+        """Free a radio for a capture tool (Kismet) to own: take down its
+        pimon connections and virtual interfaces and stop NetworkManager from
+        touching it, without deleting its saved roles or keyfiles. The capture
+        tool puts the interface into monitor mode and hops channels itself.
+        Returns the base interface it should capture from."""
+        radio = self._radio(self.inventory(), rid)
+        prim = radio["primary"]
+        if prim is None:
+            raise HelperError("failed", f"{radio['phy']} has no network interface")
+        short = rid[-6:]
+        for name in (AP_VIF + short, MON_VIF + short):
+            if any(i["name"] == name for i in radio["interfaces"]):
+                self._try(["iw", "dev", name, "del"])
+        nm = self._nm_running()
+        if nm:
+            for role in ("client", "ap"):
+                self._try(["nmcli", "connection", "down", "id", conn_id(rid, role)])
+            self._try(["nmcli", "device", "set", prim, "managed", "no"])
+        self._try(["ip", "link", "set", prim, "up"])
+        return {"phy": radio["phy"], "interface": prim, "mac": radio["mac"]}
+
+    def release_capture(self, rid: str) -> list[str]:
+        """Give a radio back after a capture tool has let it go: hand it to
+        NetworkManager again and restore its saved roles."""
+        notes: list[str] = []
+        radio = next((r for r in self.inventory() if r["id"] == rid), None)
+        if radio is None:
+            return ["the radio is no longer present"]
+        if radio["primary"] and self._nm_running():
+            self._try(["nmcli", "device", "set", radio["primary"], "managed", "yes"])
+        entry = self._state()["radios"].get(rid) or {}
+        try:
+            self._reconcile_radio(radio, entry, notes, follow=False)
+            for role in ("client", "ap"):
+                if role in entry:
+                    with contextlib.suppress(HelperError):
+                        self._up(conn_id(rid, role))
+            if "ap" in entry and "client" in entry:
+                self._follow(radio, entry, notes)
+        except HelperError as exc:
+            notes.append(exc.message)
+        return notes
 
     # ------------------------------------------------------------ reconcile
 

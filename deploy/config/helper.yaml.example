@@ -64,3 +64,15 @@ services:
 #   nm_connections_dir: /etc/NetworkManager/system-connections
 #   nm_conf_file: /etc/NetworkManager/conf.d/90-pimon-wifi.conf
 #   country_file: /etc/modprobe.d/pimon-wifi-country.conf
+
+# Kismet wireless capture ("Kismet" card). On by default; needs kismet
+# installed (install.sh --with-kismet) and the Wi-Fi feature. Kismet binds to
+# loopback and the hub's front door proxies it under /kismet behind Authelia
+# (admins only); pimon hands it a radio and releases it on stop.
+# kismet:
+#   enabled: true
+#   config_file: /etc/kismet/kismet_site.conf
+#   log_dir: /var/lib/pimon-helper/kismet/logs
+#   bind: 127.0.0.1:2501
+#   httpd_prefix: /kismet
+#   user: kismet            # Unix user Kismet drops to (null = run as root)

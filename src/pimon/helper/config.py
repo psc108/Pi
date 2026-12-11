@@ -209,6 +209,58 @@ class WifiConfig(BaseModel):
         return v
 
 
+class KismetConfig(BaseModel):
+    """Kismet wireless capture ("Kismet" card), reached through the front door.
+
+    Kismet binds to loopback; the hub's NGINX front door proxies the path
+    prefix to it behind Authelia (admins only). pimon starts and stops it and
+    hands it a radio to capture from, releasing the radio when it stops.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    # Rewritten by pimon on each start (source line and httpd settings).
+    config_file: Path = Path("/etc/kismet/kismet_site.conf")
+    log_dir: Path = Path("/var/lib/pimon-helper/kismet/logs")
+    state_dir: Path = Path("/var/lib/pimon-helper/kismet")
+    # Loopback only: the front door is the sole way in.
+    bind: str = "127.0.0.1:2501"
+    # Served under this path by NGINX; Kismet builds its URLs with it.
+    httpd_prefix: str = "/kismet"
+    # Unix user Kismet drops to (in the `kismet` group); root if unset.
+    user: str | None = "kismet"
+
+    @field_validator("config_file", "log_dir", "state_dir")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+    @field_validator("bind")
+    @classmethod
+    def _bind(cls, v: str) -> str:
+        host, _, port = v.rpartition(":")
+        if not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise ValueError("bind must be host:port")
+        return v
+
+    @field_validator("httpd_prefix")
+    @classmethod
+    def _prefix(cls, v: str) -> str:
+        if not re.fullmatch(r"/[A-Za-z0-9_-]{1,32}", v):
+            raise ValueError("httpd_prefix must be like /kismet")
+        return v
+
+    @field_validator("user")
+    @classmethod
+    def _user(cls, v: str | None) -> str | None:
+        if v is not None and not _USER_RE.match(v):
+            raise ValueError("user must be a valid Unix user name")
+        return v
+
+
 class HelperConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -223,6 +275,7 @@ class HelperConfig(BaseModel):
     stress: StressConfig = Field(default_factory=StressConfig)
     imaging: ImagingConfig = Field(default_factory=ImagingConfig)
     wifi: WifiConfig = Field(default_factory=WifiConfig)
+    kismet: KismetConfig = Field(default_factory=KismetConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

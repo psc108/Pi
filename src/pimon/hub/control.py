@@ -76,6 +76,13 @@ class WifiCountryBody(BaseModel):
     country: str = Field(pattern=r"^[A-Z]{2}$")
 
 
+class KismetStartBody(BaseModel):
+    radio: str = Field(pattern=r"^[0-9a-f]{12}$")
+    mode: Literal["hop", "band", "lock"] = "hop"
+    band: Literal["2.4", "5"] | None = None
+    channel: int | None = Field(default=None, ge=1, le=233)
+
+
 def wifi_label(body: WifiApplyBody) -> str:
     """Audit text for a Wi-Fi change: roles and networks, never passphrases."""
     parts = []
@@ -442,6 +449,32 @@ def create_router(
             "PUT",
             "/wifi/country",
             body.model_dump(),
+        )
+
+    @router.get("/nodes/{name}/kismet")
+    async def kismet_status(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/kismet")
+
+    @router.post("/nodes/{name}/kismet/start", dependencies=mutating)
+    async def kismet_start(request: Request, name: str, body: KismetStartBody) -> Any:
+        state = control.node(name)
+        label = f"start {body.mode} on {body.radio}"
+        return await audited(
+            request,
+            name,
+            "kismet",
+            label,
+            state,
+            "POST",
+            "/kismet/start",
+            body.model_dump(exclude_none=True),
+        )
+
+    @router.post("/nodes/{name}/kismet/stop", dependencies=mutating)
+    async def kismet_stop(request: Request, name: str) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "kismet", "stop", state, "POST", "/kismet/stop", None
         )
 
     @router.get("/nodes/{name}/os")

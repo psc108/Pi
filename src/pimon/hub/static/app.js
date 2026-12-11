@@ -154,6 +154,7 @@ function route() {
   const xm = hash.match(/^#\/node\/([^/]+)\/stress$/);
   const wm = hash.match(/^#\/node\/([^/]+)\/image$/);
   const fm = hash.match(/^#\/node\/([^/]+)\/wifi$/);
+  const km_ = hash.match(/^#\/node\/([^/]+)\/kismet$/);
   const cm = hash === "#/cluster";
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
@@ -162,6 +163,7 @@ function route() {
         : xm ? { kind: "stress", name: decodeURIComponent(xm[1]) }
           : wm ? { kind: "image", name: decodeURIComponent(wm[1]) }
           : fm ? { kind: "wifi", name: decodeURIComponent(fm[1]) }
+          : km_ ? { kind: "kismet", name: decodeURIComponent(km_[1]) }
           : hash === "#/images" ? { kind: "images" }
           : cm ? { kind: "cluster" }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
@@ -186,6 +188,7 @@ async function tick() {
     else if (current.kind === "stress") await renderStressPage(current.name);
     else if (current.kind === "image") await renderWritePage(current.name);
     else if (current.kind === "wifi") await renderWifiPage(current.name);
+    else if (current.kind === "kismet") await renderKismetPage(current.name);
     else if (current.kind === "images") await renderImagesPage();
     else if (current.kind === "cluster") await renderClusterPage();
     else await renderNode(current.name);
@@ -1250,9 +1253,9 @@ async function renderServiceCards(node) {
   };
   const admin = isAdmin();
   try {
-    const [list, os, stressSt, imageSt, deploy, wifiSt] = await Promise.all([
+    const [list, os, stressSt, imageSt, deploy, wifiSt, kismetSt] = await Promise.all([
       fetchCard("services", "services"),
-      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy"), fetchCard("wifi", "wifi")] : []),
+      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy"), fetchCard("wifi", "wifi"), fetchCard("kismet", "kismet")] : []),
     ]);
     if (current?.kind !== "node" || current.name !== node) return;
     const cards = (list.st?.services || []).map((s) => serviceCard(node, s));
@@ -1268,6 +1271,7 @@ async function renderServiceCards(node) {
       add(imageSt, imageCard, "Write image", "image");
       add(deploy, updatesCard, "pimon updates", "updates");
       add(wifiSt, wifiCard, "Wi-Fi", "wifi");
+      add(kismetSt, kismetCard, "Kismet", "kismet");
     }
     const listNote = !list.err ? "" : list.st
       ? `<div class="muted">Couldn't refresh the services just now (${esc(list.err.message)}); showing the last status.</div>`
@@ -3615,6 +3619,176 @@ async function renderWifiPage(node) {
   const typing = document.activeElement?.classList.contains("wf-country-input");
   if (!typing) cbox.innerHTML = wifiCountryHtml(st);
   renderWifiRadios();
+}
+
+// ---------------------------------------------------------------- Kismet
+
+const km = { node: null, status: null, fetched: 0, busy: false, radios: null };
+const KM_MODE = { hop: "Hop every channel", band: "Hop one band", lock: "Lock to one channel" };
+
+function kismetState(st) {
+  if (!st.configured) return ["offline", "Off"];
+  if (!st.installed) return ["warning", "Not installed"];
+  if (st.running) return ["good", "Capturing"];
+  if (st.error) return ["critical", "Stopped (failed)"];
+  return ["offline", "Idle"];
+}
+
+function kismetCard(node, st) {
+  const [kind, label] = kismetState(st);
+  const cap = st.capture;
+  return `<a class="card svc-card" href="#/node/${enc(node)}/kismet">
+    <div class="card-head"><span class="name">Kismet</span><span class="muted">${esc(st.version || "wireless capture")}</span></div>
+    <div class="svc-card-row">${badge(kind, label)}${cap ? `<span class="muted">${esc(cap.interface)} · ${esc(KM_MODE[cap.mode] || cap.mode)}</span>` : ""}</div>
+    <div class="svc-card-foot muted"><span>${esc(st.running ? "live Wi-Fi / Bluetooth survey" : "monitor-mode capture dashboard")}</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
+function ensureKismetLayout(node) {
+  if ($("#km-root")?.dataset.node === node) return;
+  view.innerHTML = `<div id="km-root" data-node="${esc(node)}">
+    <section class="panel wide">
+      <div class="svc-head">
+        <h2>Kismet</h2><span class="km-status"></span><span class="spacer"></span>
+        <div class="svc-actions admin-only">
+          <button type="button" class="btn primary km-start">Start capture…</button>
+          <button type="button" class="btn danger km-stop" hidden>Stop capture</button>
+        </div>
+      </div>
+      <div class="km-confirm"></div>
+      <div class="svc-result km-result" role="status" aria-live="polite"></div>
+      <div class="km-notes"></div>
+      <form class="km-form admin-only" onsubmit="return false" hidden>
+        <h3>Capture</h3>
+        <label>Radio <select name="radio"></select></label>
+        <label>Channels <select name="mode">${Object.entries(KM_MODE).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select></label>
+        <label class="km-band" hidden>Band <select name="band"><option value="2.4">2.4 GHz</option><option value="5">5 GHz</option></select></label>
+        <label class="km-channel" hidden>Channel <select name="channel"></select></label>
+        <div class="muted km-adapter-note"></div>
+      </form>
+      <div class="km-frame-wrap"></div>
+    </section>
+  </div>`;
+  Object.assign(km, { node, status: null, fetched: 0, busy: false, radios: null });
+  const root = $("#km-root");
+  root.querySelector(".km-start").addEventListener("click", () => confirmKismet(root, node));
+  root.querySelector(".km-stop").addEventListener("click", () => {
+    askConfirm(root.querySelector(".km-confirm"), {
+      title: "Stop the Kismet capture?",
+      body: "Kismet stops and the adapter is handed back to its Wi-Fi roles. The capture log is kept.",
+      action: "Stop capture",
+      danger: true,
+    }, () => kismetCall(node, "stop"));
+  });
+  root.querySelector(".km-form").addEventListener("input", (ev) => { if (ev.target.name === "mode" || ev.target.name === "radio" || ev.target.name === "band") updateKismetForm(root); });
+}
+
+function setKmResult(kind, msg, extra) {
+  const el = $("#km-root .km-result");
+  if (!el) return;
+  const cls = { good: "ok-box", pending: "info-box", critical: "error-box", warning: "warn-box" }[kind];
+  const label = { good: "Done", critical: "Failed", warning: "Note" }[kind];
+  const out = typeof extra === "string" ? extra : extra?.output;
+  el.innerHTML = `<div class="${cls}">${label ? badge(kind, label) + " " : ""}<span class="msg">${esc(msg)}</span>${out ? `<details open><summary>Output</summary><pre class="mono out">${esc(out)}</pre></details>` : ""}</div>`;
+}
+
+function kmMonitorRadios() {
+  // Radios whose driver can do monitor mode (Kismet needs it).
+  return (km.radios || []).filter((r) => (r.allowed || []).some((set) => set.includes("monitor")));
+}
+
+function updateKismetForm(root) {
+  const radios = kmMonitorRadios();
+  const rsel = root.querySelector("[name=radio]");
+  if (rsel.dataset.n !== String(radios.length)) {
+    rsel.innerHTML = radios.map((r) => `<option value="${esc(r.id)}">${esc(r.usb?.product || r.driver || r.phy)} (${esc(r.primary || r.phy)})</option>`).join("");
+    rsel.dataset.n = String(radios.length);
+  }
+  const mode = root.querySelector("[name=mode]").value;
+  root.querySelector(".km-band").hidden = mode !== "band";
+  root.querySelector(".km-channel").hidden = mode !== "lock";
+  const r = radios.find((x) => x.id === rsel.value) || radios[0];
+  if (mode === "lock" && r) {
+    const csel = root.querySelector("[name=channel]");
+    const want = csel.value;
+    csel.innerHTML = (r.channels || []).filter((c) => !c.disabled).map((c) => `<option value="${c.channel}"${String(c.channel) === want ? " selected" : ""}>${c.band} GHz · ch ${c.channel}</option>`).join("");
+  }
+  const defRoute = r && (r.interfaces || []).some((i) => i.default_route);
+  root.querySelector(".km-adapter-note").innerHTML = r
+    ? `Kismet takes over <b>${esc(r.primary || r.phy)}</b> for the capture and hands it back when you stop.${defRoute ? ' <span class="warn-text">This radio carries the node\'s default route: capturing will cut its network connection until you stop.</span>' : ""}`
+    : "No radio on this node can do monitor mode.";
+  root.querySelector(".km-start").disabled = km.busy || !r;
+}
+
+function confirmKismet(root, node) {
+  const r = kmMonitorRadios().find((x) => x.id === root.querySelector("[name=radio]").value);
+  if (!r) { setKmResult("warning", "No radio here can do monitor mode."); return; }
+  const mode = root.querySelector("[name=mode]").value;
+  const body = { radio: r.id, mode };
+  if (mode === "band") body.band = root.querySelector("[name=band]").value;
+  if (mode === "lock") body.channel = parseInt(root.querySelector("[name=channel]").value, 10);
+  const where = mode === "band" ? `across the ${body.band} GHz band` : mode === "lock" ? `on channel ${body.channel}` : "across every channel";
+  askConfirm(root.querySelector(".km-confirm"), {
+    title: `Start Kismet on ${r.primary || r.phy}?`,
+    body: `Kismet takes over the adapter and captures ${where}. Its Wi-Fi roles are paused until you stop, and the capture UI opens below (admins only, through the front door).`,
+    action: "Start capture",
+  }, () => kismetCall(node, "start", body));
+}
+
+async function kismetCall(node, what, body) {
+  km.busy = true;
+  setKmResult("pending", what === "start" ? "Starting Kismet and taking over the adapter…" : "Stopping Kismet and releasing the adapter…");
+  try {
+    const r = await apiSend("POST", `/api/nodes/${enc(node)}/kismet/${what}`, body);
+    const notes = r?.notes?.length ? ` ${r.notes.join(". ")}.` : "";
+    setKmResult("good", what === "start" ? "Kismet is starting. The dashboard appears below in a few seconds; set its login on first use." : `Kismet stopped; the adapter is back on its Wi-Fi roles.${notes}`);
+  } catch (err) {
+    setKmResult("critical", err.message, err.detail);
+  } finally {
+    km.busy = false;
+    km.fetched = 0;
+    clearTimeout(pollTimer);
+    tick();
+  }
+}
+
+async function renderKismetPage(node) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / Kismet`);
+  ensureKismetLayout(node);
+  if (km.status && Date.now() - km.fetched < 8000) return;
+  const [st, wifi] = await Promise.all([
+    apiSend("GET", `/api/nodes/${enc(node)}/kismet`),
+    apiSend("GET", `/api/nodes/${enc(node)}/wifi`).catch(() => null),
+  ]);
+  if (km.node !== node) return;
+  km.status = st;
+  km.radios = wifi?.radios || [];
+  km.fetched = Date.now();
+  const root = $("#km-root");
+  const [kind, label] = kismetState(st);
+  root.querySelector(".km-status").innerHTML = badge(kind, label);
+  const notes = [];
+  if (!st.configured) notes.push(`Kismet is turned off in <span class="mono">/etc/pimon/helper.yaml</span> on ${esc(node)}.`);
+  else if (!st.installed) notes.push(`Kismet is not installed on ${esc(node)}: <span class="mono">sudo apt install kismet</span> from the kismetwireless.net repo (or re-run <span class="mono">install.sh --with-kismet</span>), then start it here.`);
+  root.querySelector(".km-notes").innerHTML = notes.map((n) => `<div class="warn-box">${n}</div>`).join("");
+  if (st.error && !st.running) setKmResult("critical", "Kismet stopped unexpectedly. Its last log:", st.error);
+
+  root.querySelector(".km-stop").hidden = !st.running;
+  const form = root.querySelector(".km-form");
+  form.hidden = !st.configured || !st.installed || st.running;
+  root.querySelector(".km-start").hidden = st.running;
+  if (!form.hidden) updateKismetForm(root);
+
+  // The capture UI, embedded through the front door (same origin).
+  const wrap = root.querySelector(".km-frame-wrap");
+  if (st.running) {
+    if (!wrap.querySelector("iframe")) {
+      wrap.innerHTML = `<h3>Capture dashboard <span class="muted">· served at <a href="${esc(st.url)}" target="_blank" rel="noopener">${esc(st.url)}</a> · set the Kismet login on first use</span></h3>
+        <iframe class="km-frame" src="${esc(st.url)}" title="Kismet"></iframe>`;
+    }
+  } else {
+    wrap.innerHTML = "";
+  }
 }
 
 loadMe().finally(route);

@@ -24,6 +24,8 @@ DOMAIN="pi.home.arpa"
 APP_HOST=""
 AUTH_HOST=""
 HUB="127.0.0.1:8080"
+KISMET="127.0.0.1:2501"
+KISMET_GROUP="admins"
 LAN=""
 FIREWALL=1
 RENEW=0
@@ -41,6 +43,9 @@ Usage: sudo $(basename "$0") [--domain DOMAIN] [--app-host FQDN] [--auth-host FQ
   --app-host FQDN       the dashboard's name (default pimon.DOMAIN)
   --auth-host FQDN      the sign-in portal's name (default auth.DOMAIN)
   --hub HOST:PORT       where the pimon hub listens (default ${HUB})
+  --kismet HOST:PORT    where Kismet listens on this host (default ${KISMET});
+                        proxied at https://APP_HOST/kismet/ for the Kismet card
+  --kismet-group NAME   Authelia group allowed into Kismet (default ${KISMET_GROUP})
   --allow-from CIDR     who may reach 80/443 through ufw (default: this host's
                         LAN subnet, e.g. 192.168.1.0/24)
   --no-firewall         do not touch ufw
@@ -66,6 +71,8 @@ while [[ $# -gt 0 ]]; do
         --app-host) APP_HOST="${2:-}"; shift 2 ;;
         --auth-host) AUTH_HOST="${2:-}"; shift 2 ;;
         --hub) HUB="${2:-}"; shift 2 ;;
+        --kismet) KISMET="${2:-}"; shift 2 ;;
+        --kismet-group) KISMET_GROUP="${2:-}"; shift 2 ;;
         --allow-from) LAN="${2:-}"; shift 2 ;;
         --no-firewall) FIREWALL=0; shift ;;
         --renew-cert) RENEW=1; shift ;;
@@ -87,6 +94,8 @@ done
 [[ "${APP_HOST}" != "${AUTH_HOST}" ]] || die "--app-host and --auth-host must differ"
 HUB_RE='^[][A-Za-z0-9.:-]+:[0-9]{1,5}$'
 [[ "${HUB}" =~ ${HUB_RE} ]] || die "--hub must be HOST:PORT"
+[[ "${KISMET}" =~ ${HUB_RE} ]] || die "--kismet must be HOST:PORT"
+[[ "${KISMET_GROUP}" =~ ^[a-zA-Z0-9_-]+$ ]] || die "--kismet-group must be a group name"
 if [[ -n "${STAGE}" ]]; then
     mkdir -p "${STAGE}"
     STAGE="$(cd "${STAGE}" && pwd)"
@@ -400,6 +409,12 @@ authentication_backend:
 access_control:
   default_policy: deny
   rules:
+    # Kismet (the capture UI) is for admins only; everything else on the
+    # dashboard is decided by pimon's own role mapping.
+    - domain: '${APP_HOST}'
+      resources: ['^/kismet(/.*)?$']
+      subject: ['group:${KISMET_GROUP}']
+      policy: two_factor
     - domain: '${APP_HOST}'
       policy: two_factor
 session:
@@ -586,6 +601,12 @@ render_site() {
     cat <<EOF
 # Written by pimon deploy/frontdoor.sh; re-running it rewrites this file.
 
+# Kismet's web UI is WebSocket-driven; let the Upgrade header through.
+map \$http_upgrade \$pimon_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 server {
     listen 80;
     listen [::]:80;
@@ -677,6 +698,28 @@ $(upstream_headers)
         proxy_request_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
+    }
+
+    # Kismet capture UI, proxied straight to Kismet (not the hub). Authelia
+    # allows only the ${KISMET_GROUP} group here (see access_control). Kismet
+    # is on loopback and serves itself under /kismet/ (httpd_uri_prefix); the
+    # dashboard shows it in a frame, so its X-Frame-Options is dropped and
+    # framing is confined to this origin.
+    location /kismet/ {
+        auth_request /internal/authelia/authz;
+        auth_request_set \$pimon_redirect \$upstream_http_location;
+        error_page 401 =302 \$pimon_redirect;
+        proxy_pass http://${KISMET};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$pimon_connection_upgrade;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+        proxy_hide_header X-Frame-Options;
+        add_header Content-Security-Policy "frame-ancestors https://${APP_HOST}" always;
     }
 
     location / {

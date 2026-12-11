@@ -36,6 +36,7 @@ ordered groups, with sign-in through an Authelia front door.
 | Cluster | Ordered groups; new Pis added with a one-time join code (`install.sh --join`) | [Groups and adding Pis](#groups-and-adding-pis) |
 | Disk images | Raspberry Pi OS (official list), uploads or your own folder of images, written to an SD card or SSD attached to any node; verified, then set up to join the cluster or to stand alone on first boot, with an optional profile of kernel, boot and system settings (SSD/NVMe boot, containers, overclock…) | [Disk images](#disk-images-writing-sd-cards-and-ssds) |
 | Wi-Fi | Each radio (onboard or USB) as a client, an access point and/or a monitor, in any combination its driver allows; network scan and channel survey; regulatory country | [Wi-Fi](#wi-fi-client-access-point-and-monitor) |
+| Kismet | Wireless capture (Wi-Fi/Bluetooth) on a node's radio, started/stopped from the dashboard and shown in a frame through the front door; Kismet owns the adapter while it runs and hands it back after | [Kismet](#kismet-wireless-capture) |
 | Front door | `deploy/frontdoor.sh`: HTTPS from the cluster's own CA, Authelia sign-in (password + TOTP), roles viewer/operator/admin; local-only password login as the fallback | [Front door](#front-door-https-and-sign-in) |
 
 Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
@@ -212,7 +213,7 @@ start/stop/restart/reload and raw editing.
 
 Each node page starts with a **Management** row: one card per controlled
 service (e.g. unbound) and, for admins, **OS updates**, **Stress test**,
-**Write image**, **pimon updates** and **Wi-Fi**. A card is left out only when the node
+**Write image**, **pimon updates**, **Wi-Fi** and **Kismet**. A card is left out only when the node
 doesn't have that feature (an older agent, or turned off in its helper.yaml).
 
 If a card's status can't be fetched on one refresh, the card stays, showing
@@ -815,6 +816,49 @@ what the helper sees with `… wifi status`.
 Needs `iw` (installed on Raspberry Pi OS). The client and AP roles also
 need NetworkManager (the default since Bookworm).
 
+### Kismet: wireless capture
+
+The **Kismet** card (admins) runs [Kismet](https://www.kismetwireless.net/) on
+a node to capture Wi-Fi (and, with the right hardware, Bluetooth and SDR) and
+shows its live dashboard inside pimon. Install it with
+`deploy/install.sh --with-kismet` (it adds the official kismetwireless.net apt
+repo — the distro's build is older — and turns on service control), or by hand
+from that repo; then the card drives it.
+
+**Starting a capture.** Pick a radio that can do monitor mode and how it
+should tune:
+
+- **Hop every channel** (the default): Kismet cycles through every channel the
+  country allows — the most to see.
+- **Hop one band**: stay on 2.4 or 5 GHz.
+- **Lock to one channel**: watch a single channel (e.g. to follow one network).
+
+When it starts, **Kismet takes over the adapter**: pimon pauses that radio's
+Wi-Fi roles (client/AP), hands Kismet the interface, and Kismet puts it into
+monitor mode and hops. While it runs, the Wi-Fi card shows the radio as *in
+use by Kismet* and won't change it. **Stop** hands the adapter back and the
+radio returns to its saved Wi-Fi roles. If the radio you choose carries the
+node's own network link, the page warns you first — capturing will drop that
+link until you stop.
+
+**Reaching the UI.** Kismet binds to loopback on the node; nothing is exposed
+on the LAN. The hub's front door (`frontdoor.sh`) proxies `https://<app-host>/kismet/`
+to it — WebSockets and all — behind Authelia, and **only the `admins` group**
+may reach it (an Authelia `access_control` rule, separate from pimon's own
+role mapping). The card embeds that URL in a frame so it looks like part of
+pimon. The first time you open it, Kismet asks you to set its own admin login
+(stored on the node); that is Kismet's own first-run, not a pimon credential.
+
+If Kismet runs on a Pi that is *not* the hub, point the front door at it with
+`frontdoor.sh --kismet <node-ip>:2501` and allow that port from the hub; by
+default it proxies `127.0.0.1:2501` (the adapter is on the hub Pi today).
+Change the allowed group with `--kismet-group`.
+
+Captures are logged under the helper's `kismet.log_dir`
+(`/var/lib/pimon-helper/kismet/logs`). Kismet is run as a transient unit
+(`pimon-kismet.service`), so there is no always-on daemon; it is dropped to the
+`kismet` user with just the capture capabilities.
+
 ### Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -865,6 +909,8 @@ dashboard hides them.
 | hub | `GET /api/images`, `GET /api/images/catalogue`; `POST /api/images/fetch` (`{"url"}`), `POST /api/images/upload?name=…` (raw body), `DELETE /api/images/{id}`; `GET /api/nodes/{name}/disks`, `GET …/image`, `POST …/image/start`, `POST …/image/stop` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/profiles`; `POST /api/images/profiles`, `PUT /api/images/profiles/{id}`, `DELETE /api/images/profiles/{id}`; `profile_id` in `POST …/image/start` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/blob/{id}` | `X-Pimon-Image-Ticket` only (used by a node's helper) |
+| agent | `GET /api/v1/kismet`, `POST /api/v1/kismet/start` (`{"radio","mode","band","channel"}`), `POST /api/v1/kismet/stop` | admin token |
+| hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
@@ -951,6 +997,12 @@ dashboard hides them.
 | `wifi.nm_connections_dir` | `/etc/NetworkManager/system-connections` | Where the client/AP keyfiles go |
 | `wifi.nm_conf_file` | `/etc/NetworkManager/conf.d/90-pimon-wifi.conf` | Keeps NetworkManager off monitor interfaces |
 | `wifi.country_file` | `/etc/modprobe.d/pimon-wifi-country.conf` | Regulatory country for later boots |
+| `kismet.enabled` | `true` | Show the Kismet card and allow captures |
+| `kismet.config_file` | `/etc/kismet/kismet_site.conf` | Rewritten on each start (source + httpd settings) |
+| `kismet.log_dir` | `/var/lib/pimon-helper/kismet/logs` | Where Kismet writes capture logs |
+| `kismet.bind` | `127.0.0.1:2501` | Where Kismet listens (loopback; the front door proxies it) |
+| `kismet.httpd_prefix` | `/kismet` | Path the front door serves Kismet under |
+| `kismet.user` | `kismet` | Unix user Kismet runs as (null = root) |
 
 ## Security notes
 

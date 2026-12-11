@@ -81,6 +81,13 @@ class WifiCountryRequest(BaseModel):
     country: str = Field(pattern=r"^[A-Z]{2}$")
 
 
+class KismetStartRequest(BaseModel):
+    radio: str = Field(pattern=r"^[0-9a-f]{12}$")
+    mode: Literal["hop", "band", "lock"] = "hop"
+    band: Literal["2.4", "5"] | None = None
+    channel: int | None = Field(default=None, ge=1, le=233)
+
+
 class DeployRequest(BaseModel):
     target_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
@@ -299,6 +306,20 @@ def create_app(
     def wifi_country(body: WifiCountryRequest) -> Any:
         log.info("wifi: country %s requested", body.country)
         return call({"op": "wifi_country", "country": body.country})
+
+    @app.get("/api/v1/kismet", dependencies=admin)
+    def kismet_status() -> Any:
+        return call({"op": "kismet_status"})
+
+    @app.post("/api/v1/kismet/start", dependencies=admin)
+    def kismet_start(body: KismetStartRequest) -> Any:
+        log.info("kismet: start on radio %s (%s) requested", body.radio, body.mode)
+        return call({"op": "kismet_start", **body.model_dump(exclude_none=True)})
+
+    @app.post("/api/v1/kismet/stop", dependencies=admin)
+    def kismet_stop() -> Any:
+        log.info("kismet: stop requested")
+        return call({"op": "kismet_stop"})
 
     @app.get("/api/v1/os", dependencies=admin)
     def os_status() -> Any:

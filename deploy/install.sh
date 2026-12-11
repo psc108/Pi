@@ -15,6 +15,7 @@ WHEELHOUSE=""
 ALLOW_FROM=""
 FIREWALL=1
 ENABLE_CONTROL=0
+WITH_KISMET=0
 JOIN_URL=""
 JOIN_CODE=""
 JOIN_NAME=""
@@ -39,6 +40,8 @@ Usage: sudo $(basename "$0") --role agent|hub [--allow-from ADDR] [--no-firewall
   --enable-control   agent only: install the root helper (pimon-helper.socket)
                      and an admin token so the hub can manage the services in
                      /etc/pimon/helper.yaml (e.g. unbound)
+  --with-kismet      also install Kismet from the kismetwireless.net apt repo
+                     for the Kismet card (implies --enable-control)
   --join HUB-URL     add this Pi to a hub, e.g. --join http://192.168.1.182:8080
   --code CODE        the join code from the dashboard (Cluster > Add Pis);
                      implies --role agent --enable-control and opens the
@@ -77,6 +80,7 @@ parse_args() {
             --allow-from) ALLOW_FROM="${2:-}"; shift 2 ;;
             --no-firewall) FIREWALL=0; shift ;;
             --enable-control) ENABLE_CONTROL=1; shift ;;
+            --with-kismet) WITH_KISMET=1; shift ;;
             --join) JOIN_URL="${2:-}"; shift 2 ;;
             --code) JOIN_CODE="${2:-}"; shift 2 ;;
             --name) JOIN_NAME="${2:-}"; shift 2 ;;
@@ -93,6 +97,9 @@ parse_args() {
         log "--role must be 'agent' or 'hub'"
         usage
         exit 64
+    fi
+    if [[ "${WITH_KISMET}" -eq 1 ]]; then
+        ENABLE_CONTROL=1
     fi
     if [[ "${ENABLE_CONTROL}" -eq 1 && "${ROLE}" != "agent" ]]; then
         log "--enable-control applies to --role agent only"
@@ -347,6 +354,44 @@ add_deploy_config() {
     fi
 }
 
+# Kismet card: install Kismet from its own apt repo (the distro's is older),
+# and put the agent's service user in the kismet group so captures it starts
+# need no extra privilege. Never fails the whole install if the repo is down.
+install_kismet() {
+    [[ "${WITH_KISMET}" -eq 1 ]] || return 0
+    if command -v kismet >/dev/null 2>&1; then
+        log "kismet: already installed ($(kismet --version 2>/dev/null | head -1))"
+    else
+        log "kismet: adding the kismetwireless.net apt repo and installing"
+        if [[ "${DRY_RUN}" -eq 0 ]]; then
+            local codename
+            codename="$(. /etc/os-release && echo "${VERSION_CODENAME:-}")"
+            if [[ -z "${codename}" ]]; then
+                log "kismet: cannot read the OS codename; skipping (install kismet by hand)"
+                return 0
+            fi
+            install -d -m 0755 /etc/apt/keyrings
+            if curl -fsSL --proto '=https' https://www.kismetwireless.net/repos/kismet-release.gpg.key                 | gpg --dearmor -o /etc/apt/keyrings/kismet.gpg 2>/dev/null; then
+                chmod 0644 /etc/apt/keyrings/kismet.gpg
+                printf 'deb [signed-by=/etc/apt/keyrings/kismet.gpg] https://www.kismetwireless.net/repos/apt/release/%s %s main\n' \
+                    "${codename}" "${codename}" >/etc/apt/sources.list.d/kismet.list
+                apt-get update -y || true
+                # Non-interactive: don't prompt about suid helper capture perms.
+                echo "kismet-core kismet-core/install-setuid boolean true" | debconf-set-selections || true
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends kismet \
+                    || log "kismet: apt install failed; install it by hand, then use the card"
+            else
+                log "kismet: could not fetch the repo key; install kismet by hand"
+            fi
+        fi
+    fi
+    # The capture user (the kismet helper runs it as 'kismet' if that user
+    # exists; kismet's package creates the kismet group).
+    if getent group kismet >/dev/null 2>&1 && [[ "${DRY_RUN}" -eq 0 ]]; then
+        run usermod -aG kismet "${SERVICE_USER}" || true
+    fi
+}
+
 # Wi-Fi card: the boot/replug/timer reconciler for virtual interfaces and
 # monitor mode. It does nothing until the dashboard saves Wi-Fi settings.
 install_wifi() {
@@ -391,6 +436,7 @@ install_control() {
         run install -m 644 "${SCRIPT_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
     done
     install_wifi
+    install_kismet
     run systemctl daemon-reload
     run systemctl enable --now pimon-helper.socket
     run systemctl enable pimon-wifi.service pimon-wifi.timer

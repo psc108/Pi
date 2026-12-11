@@ -34,6 +34,7 @@ READ_ONLY_OPS = frozenset(
         # Scanning tunes the radio briefly but changes no settings.
         "wifi_scan",
         "wifi_survey",
+        "kismet_status",
     }
 )
 # systemd closes connections past the socket's MaxConnections at once; a page

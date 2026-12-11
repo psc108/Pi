@@ -34,3 +34,13 @@ def test_wifi_reconciler_is_installed_and_runnable() -> None:
         assert name in install
     rule = (UNITS.parent / "udev" / "90-pimon-wifi.rules").read_text()
     assert 'SUBSYSTEM=="ieee80211"' in rule and "pimon-wifi.service" in rule
+
+
+def test_install_offers_kismet() -> None:
+    """--with-kismet adds the Kismet apt repo and implies --enable-control."""
+    install = (UNITS.parent / "install.sh").read_text()
+    assert "--with-kismet" in install and "kismetwireless.net/repos" in install
+    assert "WITH_KISMET" in install
+    # It must turn on service control (Kismet is driven through the helper).
+    block = install.split("WITH_KISMET", 1)[1]
+    assert "ENABLE_CONTROL=1" in block

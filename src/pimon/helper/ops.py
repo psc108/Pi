@@ -19,6 +19,7 @@ from typing import Any
 from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, ServiceConfig
 from pimon.helper.deploy import Deployer
 from pimon.helper.imaging import ImageWriter
+from pimon.helper.kismet import KismetController
 from pimon.helper.osupdate import OsUpdater
 from pimon.helper.protocol import HelperError
 from pimon.helper.stress import StressTester
@@ -137,6 +138,7 @@ class Helper:
         stress: StressTester | None = None,
         imaging: ImageWriter | None = None,
         wifi: Wifi | None = None,
+        kismet: KismetController | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -156,6 +158,12 @@ class Helper:
         if wifi is None and cfg.wifi.enabled:
             wifi = Wifi(cfg.wifi, runner, sleep=sleep)
         self.wifi = wifi
+        if kismet is None and cfg.kismet.enabled:
+            kismet = KismetController(cfg.kismet, runner, config_path, wifi=wifi)
+        self.kismet = kismet
+        # The Wi-Fi card leaves a radio Kismet has claimed alone.
+        if wifi is not None and kismet is not None:
+            wifi.capture_claim = kismet.claimed_radio
 
     # ------------------------------------------------------------ dispatch
 
@@ -188,6 +196,9 @@ class Helper:
                 "wifi_survey": self._op_wifi_survey,
                 "wifi_apply": self._op_wifi_apply,
                 "wifi_country": self._op_wifi_country,
+                "kismet_status": self._op_kismet_status,
+                "kismet_start": self._op_kismet_start,
+                "kismet_stop": self._op_kismet_stop,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -593,6 +604,28 @@ class Helper:
         wifi = self._wifi()
         with self._lock():
             return wifi.set_country(request.get("country"))
+
+    # ------------------------------------------------------------ Kismet
+
+    def _kismet(self) -> KismetController:
+        if self.kismet is None:
+            raise HelperError("forbidden", "Kismet is disabled in helper.yaml")
+        return self.kismet
+
+    def _op_kismet_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self.kismet is None:
+            return {"configured": False}
+        return self.kismet.status()
+
+    def _op_kismet_start(self, request: dict[str, Any]) -> dict[str, Any]:
+        kismet = self._kismet()
+        with self._lock():
+            return kismet.start(request)
+
+    def _op_kismet_stop(self, _: dict[str, Any]) -> dict[str, Any]:
+        kismet = self._kismet()
+        with self._lock():
+            return kismet.stop()
 
     # ------------------------------------------------------------ write path
 
