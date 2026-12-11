@@ -25,6 +25,7 @@ import logging
 import pwd
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -62,6 +63,14 @@ def _now() -> float:
     return time.time()
 
 
+def _port_open(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host or "127.0.0.1", port), timeout=1.5):
+            return True
+    except OSError:
+        return False
+
+
 def _os_codename(path: Path | None = None) -> str | None:
     try:
         text = (path or OS_RELEASE).read_text()
@@ -88,6 +97,9 @@ class KismetController:
         self.wifi = wifi
         self._which = which or (lambda name: shutil.which(name, path=_PATH))
         self.claim_file = cfg.state_dir / "claim.json"
+        # Injectable so tests need not sleep or open real sockets.
+        self._sleep: Callable[[float], None] = time.sleep
+        self._probe: Callable[[str, int], bool] = _port_open
 
     # ------------------------------------------------------------ claim
 
@@ -455,6 +467,18 @@ class KismetController:
                 "could not start Kismet",
                 {"output": (proc.stderr or proc.stdout).strip()},
             )
+
+        # systemd-run returns as soon as the unit is launched, not when Kismet
+        # is up. Settle, and if it exited straight away surface its log rather
+        # than reporting a success that shows nothing in the dashboard.
+        ready = self._await_ready()
+        if ready == "died":
+            self.wifi.release_capture(rid)
+            raise HelperError(
+                "failed",
+                "Kismet started but exited right away. Its log:",
+                {"output": self._journal() or "(no log captured)"},
+            )
         self._write_claim(
             {
                 "radio": rid,
@@ -467,7 +491,31 @@ class KismetController:
             }
         )
         log.info("Kismet started on %s (radio %s, %s)", iface, rid, mode)
-        return self.status()
+        result = self.status()
+        if ready == "slow":
+            result["notes"] = [
+                "Kismet is running but its web server has not answered yet; "
+                "give it a moment and reload"
+            ]
+        return result
+
+    def _await_ready(self, tries: int = 10, delay: float = 0.8) -> str:
+        """After launch, has Kismet stayed up and opened its web port?
+
+        Returns 'ready' (web port answered), 'died' (the unit is gone) or
+        'slow' (still up but the port has not answered within the budget)."""
+        host, _, port = self.cfg.bind.rpartition(":")
+        try:
+            portnum = int(port)
+        except ValueError:
+            portnum = 2501
+        for _ in range(max(1, tries)):
+            if not self._active(UNIT):
+                return "died"
+            if self._probe(host, portnum):
+                return "ready"
+            self._sleep(delay)
+        return "slow"
 
     def _run_user(self) -> str | None:
         """The Unix user to run Kismet as, or None to run as root.

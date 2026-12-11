@@ -82,6 +82,9 @@ def ctl(tmp_path: Path) -> tuple[KismetController, FakeWifi, FakeSystemd, Path]:
         cfg, fake, config_path=etc / "helper.yaml", wifi=wifi,
         which=lambda n: which.get(n),
     )  # fmt: skip
+    # Don't sleep or open real sockets; default to "web port is up".
+    c._sleep = lambda _d: None
+    c._probe = lambda _h, _p: True
     return c, wifi, fake, etc
 
 
@@ -362,3 +365,30 @@ def test_configured_user_that_exists_is_used(
     c.start({"radio": RID, "mode": "hop"})
     launch = next(x for x in fake.calls if x and x[0] == "systemd-run")
     assert f"--property=User={c.cfg.user}" in launch
+
+
+def test_start_surfaces_log_when_kismet_exits_immediately(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    c, wifi, _fake, _etc = ctl
+    # The unit is gone by the time we poll: Kismet crashed on launch.
+    c._active = lambda _unit: False
+    with pytest.raises(HelperError) as e:
+        c.start({"radio": RID, "mode": "hop"})
+    assert e.value.code == "failed"
+    assert "exited right away" in e.value.message
+    assert "Could not open interface" in (e.value.detail or {}).get("output", "")
+    # The adapter was handed back, and no claim was left behind.
+    assert wifi.released == [RID]
+    assert not c.claim_file.exists()
+
+
+def test_start_notes_when_web_port_is_slow(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    c, _wifi, _fake, _etc = ctl
+    c._probe = lambda _h, _p: False  # unit stays active but port never answers
+    st = c.start({"radio": RID, "mode": "hop"})
+    assert st["running"] is True
+    assert any("has not answered yet" in n for n in st.get("notes", []))
+    assert c.claim_file.exists()

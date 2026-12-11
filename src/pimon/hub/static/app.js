@@ -3757,7 +3757,7 @@ async function kismetCall(node, what, body) {
     const r = await apiSend("POST", `/api/nodes/${enc(node)}/kismet/${what}`, body);
     const notes = r?.notes?.length ? ` ${r.notes.join(". ")}.` : "";
     const msg = {
-      start: "Kismet is starting. The dashboard appears below in a few seconds; set its login on first use.",
+      start: "Kismet is up. The dashboard appears below; set its login on first use.",
       stop: `Kismet stopped; the adapter is back on its Wi-Fi roles.${notes}`,
       install: "Installing Kismet. This takes a few minutes; the log below updates as it runs.",
     }[what];
@@ -3830,6 +3830,7 @@ async function renderKismetPage(node) {
   if (st.running) {
     if (!wrap.querySelector("iframe")) {
       wrap.innerHTML = `<h3>Capture dashboard <span class="muted">· served at <a href="${esc(st.url)}" target="_blank" rel="noopener">${esc(st.url)}</a> · set the Kismet login on first use</span></h3>
+        <div class="muted km-frame-hint">If the panel below stays blank, the front door isn't proxying <span class="mono">${esc(st.url)}</span> yet — run <span class="mono">deploy/frontdoor.sh … --kismet</span> on the host, then reload. Opening the link above in a new tab confirms Kismet itself is up.</div>
         <iframe class="km-frame" src="${esc(st.url)}" title="Kismet"></iframe>`;
     }
   } else {
