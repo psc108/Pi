@@ -865,8 +865,12 @@ Change the allowed group with `--kismet-group`.
 
 Captures are logged under the helper's `kismet.log_dir`
 (`/var/lib/pimon-helper/kismet/logs`). Kismet is run as a transient unit
-(`pimon-kismet.service`), so there is no always-on daemon; it is dropped to the
-`kismet` user with just the capture capabilities.
+(`pimon-kismet.service`), so there is no always-on daemon. It runs as root by
+default (reliable on a dedicated Pi); set `kismet.user` in `helper.yaml` to a
+Unix user that exists to drop it to that user instead (the unit grants the
+capture capabilities either way). The Kismet package creates a `kismet`
+*group*, not a `kismet` user, so do not set `kismet.user: kismet` unless you
+have created that user.
 
 ### Troubleshooting
 

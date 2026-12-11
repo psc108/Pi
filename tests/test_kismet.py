@@ -329,3 +329,36 @@ def test_run_install_job_fails_without_key(
     )  # fmt: skip
     assert c.run_install_job() == 1
     assert c._install_status()["status"] == "failed"
+
+
+def test_runs_as_root_by_default_no_user_property(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    c, _wifi, fake, _etc = ctl  # fixture sets user=None
+    c.start({"radio": RID, "mode": "hop"})
+    launch = next(x for x in fake.calls if x and x[0] == "systemd-run")
+    assert not any(a.startswith("--property=User=") for a in launch)
+
+
+def test_missing_configured_user_is_a_clear_error_not_a_crash(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    c, wifi, _fake, _etc = ctl
+    c.cfg.user = "ghost-user-that-does-not-exist"
+    with pytest.raises(HelperError) as e:
+        c.start({"radio": RID, "mode": "hop"})
+    assert e.value.code == "failed" and "does not exist" in e.value.message
+    # The adapter is never claimed when the user is invalid (checked first).
+    assert wifi.claimed == []
+
+
+def test_configured_user_that_exists_is_used(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    import getpass
+
+    c, _wifi, fake, _etc = ctl
+    c.cfg.user = getpass.getuser()  # the test runner's own user certainly exists
+    c.start({"radio": RID, "mode": "hop"})
+    launch = next(x for x in fake.calls if x and x[0] == "systemd-run")
+    assert f"--property=User={c.cfg.user}" in launch

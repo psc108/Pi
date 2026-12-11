@@ -228,8 +228,10 @@ class KismetConfig(BaseModel):
     bind: str = "127.0.0.1:2501"
     # Served under this path by NGINX; Kismet builds its URLs with it.
     httpd_prefix: str = "/kismet"
-    # Unix user Kismet drops to (in the `kismet` group); root if unset.
-    user: str | None = "kismet"
+    # Unix user to run Kismet as; null (the default) runs it as root, which
+    # is reliable on a dedicated Pi. The kismet package makes a `kismet`
+    # group, not a user, so do not default to a `kismet` user.
+    user: str | None = None
 
     @field_validator("config_file", "log_dir", "state_dir")
     @classmethod

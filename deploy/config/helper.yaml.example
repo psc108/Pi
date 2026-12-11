@@ -75,4 +75,4 @@ services:
 #   log_dir: /var/lib/pimon-helper/kismet/logs
 #   bind: 127.0.0.1:2501
 #   httpd_prefix: /kismet
-#   user: kismet            # Unix user Kismet drops to (null = run as root)
+#   user: null              # run as root (default); or a user that exists

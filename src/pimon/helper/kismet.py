@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import json
 import logging
+import pwd
 import re
 import shutil
 import subprocess
@@ -428,19 +429,20 @@ class KismetController:
         if mode not in ("hop", "band", "lock"):
             raise HelperError("invalid", "mode must be hop, band or lock")
 
+        run_user = self._run_user()  # validated before we touch the adapter
         claimed = self.wifi.claim_for_capture(rid)
         iface = claimed["interface"]
         source = self._source_line(iface, request)
         try:
             self._write_config(source)
             self.cfg.log_dir.mkdir(parents=True, exist_ok=True)
-            if self.cfg.user:
-                shutil.chown(self.cfg.log_dir, user=self.cfg.user)
+            if run_user:
+                shutil.chown(self.cfg.log_dir, user=run_user)
         except (OSError, LookupError) as exc:
             self.wifi.release_capture(rid)
             raise HelperError("failed", f"preparing Kismet failed: {exc}") from exc
 
-        cmd = self._launch_cmd(kismet)
+        cmd = self._launch_cmd(kismet, run_user)
         try:
             proc = self._run(cmd, 30.0)
         except (FileNotFoundError, subprocess.SubprocessError) as exc:
@@ -467,7 +469,26 @@ class KismetController:
         log.info("Kismet started on %s (radio %s, %s)", iface, rid, mode)
         return self.status()
 
-    def _launch_cmd(self, kismet: str) -> list[str]:
+    def _run_user(self) -> str | None:
+        """The Unix user to run Kismet as, or None to run as root.
+
+        The Kismet package creates a `kismet` *group*, not a user, so the old
+        default of running as user `kismet` failed with 'no such user'. If a
+        user is named in helper.yaml it must exist; with none set, run as root
+        (reliable on a dedicated Pi — the suid capture helpers are not needed)."""
+        if not self.cfg.user:
+            return None
+        try:
+            pwd.getpwnam(self.cfg.user)
+        except KeyError as exc:
+            raise HelperError(
+                "failed",
+                f"the Kismet user '{self.cfg.user}' does not exist on this node; "
+                "create it, or set kismet.user: null in helper.yaml to run as root",
+            ) from exc
+        return self.cfg.user
+
+    def _launch_cmd(self, kismet: str, run_user: str | None) -> list[str]:
         """A transient systemd unit that runs Kismet until it is stopped.
 
         Kismet reads /etc/kismet/kismet_site.conf (its default site override),
@@ -481,11 +502,11 @@ class KismetController:
             "--quiet",
             "--description=pimon Kismet capture",
             "--property=Restart=no",
-            # Capture needs these even when Kismet drops to the kismet user.
+            # Capture needs these when Kismet is dropped to a non-root user.
             "--property=AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW",
         ]
-        if self.cfg.user:
-            unit.append(f"--property=User={self.cfg.user}")
+        if run_user:
+            unit.append(f"--property=User={run_user}")
         return [
             *unit,
             "--",
