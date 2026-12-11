@@ -185,6 +185,7 @@ class Helper:
                 "image_stop": self._op_image_stop,
                 "wifi_status": self._op_wifi_status,
                 "wifi_scan": self._op_wifi_scan,
+                "wifi_survey": self._op_wifi_survey,
                 "wifi_apply": self._op_wifi_apply,
                 "wifi_country": self._op_wifi_country,
             }.get(op if isinstance(op, str) else "")
@@ -579,6 +580,9 @@ class Helper:
 
     def _op_wifi_scan(self, request: dict[str, Any]) -> dict[str, Any]:
         return self._wifi().scan(request.get("radio"))
+
+    def _op_wifi_survey(self, request: dict[str, Any]) -> dict[str, Any]:
+        return self._wifi().survey(request.get("radio"), request.get("passes", 3))
 
     def _op_wifi_apply(self, request: dict[str, Any]) -> dict[str, Any]:
         wifi = self._wifi()

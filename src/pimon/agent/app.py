@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal, Protocol
 
-from fastapi import Depends, FastAPI, HTTPException, Path, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -276,6 +276,11 @@ def create_app(
     @app.post("/api/v1/wifi/radios/{radio}/scan", dependencies=admin)
     def wifi_scan(radio: RadioId) -> Any:
         return call({"op": "wifi_scan", "radio": radio})
+
+    @app.post("/api/v1/wifi/radios/{radio}/survey", dependencies=admin)
+    def wifi_survey(radio: RadioId, passes: int = Query(3, ge=1, le=6)) -> Any:
+        log.info("wifi: survey on %s (%d passes) requested", radio, passes)
+        return call({"op": "wifi_survey", "radio": radio, "passes": passes})
 
     @app.put("/api/v1/wifi/radios/{radio}", dependencies=admin)
     def wifi_apply(radio: RadioId, body: WifiApplyRequest) -> Any:

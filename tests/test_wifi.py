@@ -554,3 +554,156 @@ def test_hub_audit_label_and_role() -> None:
     assert wifi_label(WifiApplyBody(roles={})) == "all roles off"
     assert required_role("PUT", f"/api/nodes/pi-dns/wifi/radios/{RID}") == "admin"
     assert required_role("GET", "/api/nodes/pi-dns/wifi") == "viewer"
+
+
+# ---------------------------------------------------------------- survey
+
+IW_SCAN = """\
+BSS aa:bb:cc:00:00:01(on wlan1) -- associated
+\tlast seen: 120.5s [boottime]
+\tfreq: 5180.0
+\tbeacon interval: 100 TUs
+\tcapability: ESS Privacy SpectrumMgmt (0x0111)
+\tsignal: -48.00 dBm
+\tSSID: Home
+\tRSN:\t * Version: 1
+\t\t * Group cipher: CCMP
+\t\t * Pairwise ciphers: CCMP
+\t\t * Authentication suites: PSK SAE
+\tBSS Load:
+\t\t * station count: 4
+\t\t * channel utilisation: 51/255
+\tHT operation:
+\t\t * primary channel: 36
+\t\t * secondary channel offset: above
+\tVHT operation:
+\t\t * channel width: 1 (80 MHz)
+\t\t * center freq segment 1: 42
+\t\t * center freq segment 2: 0
+BSS aa:bb:cc:00:00:02(on wlan1)
+\tfreq: 2437
+\tcapability: ESS Privacy (0x0411)
+\tsignal: -61.00 dBm
+\tSSID: Neighbour
+\tDS Parameter set: channel 6
+\tRSN:\t * Version: 1
+\t\t * Authentication suites: PSK
+BSS aa:bb:cc:00:00:03(on wlan1)
+\tfreq: 2437
+\tcapability: ESS (0x0401)
+\tsignal: -80.00 dBm
+\tSSID: Cafe
+\tDS Parameter set: channel 6
+BSS aa:bb:cc:00:00:04(on wlan1)
+\tfreq: 2412
+\tcapability: ESS Privacy (0x0411)
+\tsignal: -85.00 dBm
+\tSSID: Far
+\tDS Parameter set: channel 1
+\tWPA:\t * Version: 1
+"""
+
+SURVEY_DUMP = """\
+Survey data from wlan1
+\tfrequency:\t\t\t2412 MHz
+\tnoise:\t\t\t\t-95 dBm
+\tchannel active time:\t\t100 ms
+\tchannel busy time:\t\t10 ms
+Survey data from wlan1
+\tfrequency:\t\t\t2437 MHz
+\tnoise:\t\t\t\t-92 dBm
+\tchannel active time:\t\t100 ms
+\tchannel busy time:\t\t60 ms
+Survey data from wlan1
+\tfrequency:\t\t\t5180 MHz [in use]
+\tnoise:\t\t\t\t-90 dBm
+\tchannel active time:\t\t200 ms
+\tchannel busy time:\t\t50 ms
+"""
+
+
+def test_parse_iw_scan_and_survey() -> None:
+    from pimon.helper.wifisurvey import merge_passes, parse_iw_scan, parse_survey_dump
+
+    nets = parse_iw_scan(IW_SCAN)
+    home = nets[0]
+    assert home["bssid"] == "aa:bb:cc:00:00:01" and home["in_use"]
+    assert (home["channel"], home["width_mhz"], home["center_freq"]) == (36, 80, 5210)
+    assert home["security"] == "WPA2 WPA3" and home["stations"] == 4
+    assert home["utilisation_pct"] == 20 and home["signal"] == 100
+    assert [n["security"] for n in nets[1:]] == ["WPA2", "", "WPA1"]
+    assert nets[1]["channel"] == 6 and nets[1]["width_mhz"] == 20
+    sv = parse_survey_dump(SURVEY_DUMP)
+    assert (
+        sv[2437]["busy_pct"] == 60
+        and sv[5180]["in_use"]
+        and sv[2412]["noise_dbm"] == -95
+    )
+    # A network missed by one scan but seen by another is kept, strongest reading.
+    weaker = [{**nets[1], "signal_dbm": -70.0}]
+    merged = merge_passes([nets[:1], weaker, nets[1:2]])
+    assert [n["bssid"] for n in merged] == ["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"]
+    assert merged[1]["signal_dbm"] == -61.0 and merged[1]["seen"] == 2
+
+
+def test_survey_recommends_busiest_for_monitor_quietest_for_ap(
+    node: tuple[Helper, FakeNode, Path],
+) -> None:
+    helper, fake, _etc = node
+    orig = fake.__call__
+
+    def runner(cmd: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(cmd)
+        if cmd[:2] == ["iw", "dev"] and cmd[3:] == ["scan"]:
+            fake.calls.append(cmd)
+            # The first scan misses the far network; later ones catch it.
+            n = sum(1 for c in fake.calls if c[3:] == ["scan"])
+            text = IW_SCAN if n > 1 else IW_SCAN.split("BSS aa:bb:cc:00:00:04")[0]
+            return subprocess.CompletedProcess(cmd, 0, text, "")
+        if cmd[3:] == ["survey", "dump"]:
+            return subprocess.CompletedProcess(cmd, 0, SURVEY_DUMP, "")
+        return orig(cmd, timeout)
+
+    helper.wifi._run_cmd = runner  # type: ignore[union-attr]
+    res = _ok(helper.handle({"op": "wifi_survey", "radio": RID, "passes": 3}))
+    assert res["found_per_pass"] == [3, 4, 4] and len(res["networks"]) == 4
+    rec = res["recommend"]
+    # Monitor: channel 6 has the most networks (2).
+    assert rec["monitor"]["channel"] == 6 and rec["monitor"]["width"] == "20"
+    # AP: Home (-48 dBm, 80 MHz) covers 36-48, but 36 also shares its primary
+    # channel and is 25% busy, so 40 wins on 5 GHz. On 2.4 GHz (this radio
+    # has 1, 6 and 13) channel 1 with one faint network beats busy 6, but is
+    # not quiet enough to prefer 2.4 GHz over 5.
+    by = {(c["band"], c["channel"]): c for c in res["channels"]}
+    assert by[("5", 36)]["networks"] == 1 and by[("2.4", 6)]["busy_pct"] == 60
+    assert not by[("5", 52)]["ap_ok"] and by[("5", 52)]["ap_score"] is None
+    assert (rec["ap"]["band"], rec["ap"]["channel"]) == ("5", 40)
+    assert [(a["band"], a["channel"]) for a in rec["ap"]["alternatives"]] == [
+        ("2.4", 1)
+    ]
+    assert (
+        helper.handle({"op": "wifi_survey", "radio": RID, "passes": 9})["code"]
+        == "invalid"
+    )
+
+
+def test_ap_pick_avoids_overlap() -> None:
+    from pimon.helper.wifisurvey import analyse
+
+    chans = [
+        {"channel": c, "freq": 2407 + 5 * c, "band": "2.4", "disabled": False,
+         "no_ir": False, "radar": False}
+        for c in range(1, 14)
+    ]  # fmt: skip
+    loud = {"band": "2.4", "width_mhz": 20, "signal_dbm": -40.0}
+    nets = [
+        {**loud, "channel": 1, "center_freq": 2412},
+        {**loud, "channel": 4, "center_freq": 2427},  # bleeds into 1 and 6
+        {**loud, "channel": 11, "center_freq": 2462, "signal_dbm": -85.0},
+    ]
+    res = analyse(chans, nets, {})
+    rows = {r["channel"]: r for r in res["channels"]}
+    assert rows[6]["overlapping"] == 1 and rows[1]["overlapping"] == 2
+    # Only 1/6/11 are candidates; 11 has just one faint neighbour.
+    assert res["recommend"]["ap"]["channel"] == 11
+    assert res["recommend"]["monitor"]["channel"] in (1, 4)

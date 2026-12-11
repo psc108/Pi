@@ -3323,7 +3323,9 @@ function wifiFormHtml(r) {
       <button type="button" class="btn primary wf-save">Save and apply</button>
       <button type="button" class="btn wf-reset">Reset form</button>
       <button type="button" class="btn wf-scan">Scan for networks</button>
+      <button type="button" class="btn wf-survey" title="Scans every channel three times and picks channels for each role">Survey &amp; auto-pick</button>
     </div>
+    <div class="wf-survey-out"></div>
   </form>`;
 }
 
@@ -3408,6 +3410,8 @@ function onWifiClick(node, ev) {
     return;
   }
   if (ev.target.closest(".wf-scan")) { wifiScan(node, sec, rid); return; }
+  if (ev.target.closest(".wf-survey")) { wifiSurvey(node, sec, rid); return; }
+  if (ev.target.closest(".wf-use-picks")) { useSurveyPicks(sec, rid); return; }
   const pick = ev.target.closest("tr[data-ssid]");
   if (pick) {
     const fs = sec.querySelector(".wf-role[data-role=client]");
@@ -3473,10 +3477,75 @@ function renderWifiScan(sec, rid) {
   const bars = (s) => (s >= 75 ? "▂▄▆█" : s >= 50 ? "▂▄▆_" : s >= 25 ? "▂▄__" : "▂___");
   const rows = nets.map((n) => `<tr data-ssid="${esc(n.ssid)}" data-sec="${esc(n.security)}" class="${n.ssid ? "wf-pick" : ""}" title="${n.ssid ? "Use this network for the client" : "hidden network"}">
       <td>${n.in_use ? "● " : ""}${esc(n.ssid || "(hidden)")}</td><td class="mono">${esc(n.bssid)}</td><td>${esc(n.band || "")} GHz</td><td class="num">${esc(n.channel ?? "")}</td>
-      <td><span class="mono">${bars(n.signal || 0)}</span> ${esc(n.signal ?? "")}%</td><td>${esc(n.rate_mbps ?? "")} Mb/s</td><td>${esc(n.security || "open")}</td></tr>`).join("");
+      <td><span class="mono">${bars(n.signal || 0)}</span> ${esc(n.signal ?? "")}%</td><td>${n.rate_mbps ? `${esc(n.rate_mbps)} Mb/s` : n.signal_dbm != null ? `${esc(n.signal_dbm)} dBm` : ""}</td><td>${esc(n.security || "open")}</td></tr>`).join("");
   out.innerHTML = `<h3>Networks in range <span class="muted">· scanned ${fmtAgo(res.at)} on ${esc(res.interface)} · click one to join it</span></h3>
     ${survey ? `<div class="wf-survey">${survey}</div>` : ""}
-    <div class="table-scroll"><table><thead><tr><th>Network</th><th>BSSID</th><th>Band</th><th class="num">Ch</th><th>Signal</th><th>Rate</th><th>Security</th></tr></thead><tbody>${rows || `<tr><td colspan="7" class="muted">Nothing found.</td></tr>`}</tbody></table></div>`;
+    <div class="table-scroll"><table><thead><tr><th>Network</th><th>BSSID</th><th>Band</th><th class="num">Ch</th><th>Signal</th><th>Rate / level</th><th>Security</th></tr></thead><tbody>${rows || `<tr><td colspan="7" class="muted">Nothing found.</td></tr>`}</tbody></table></div>`;
+}
+
+async function wifiSurvey(node, sec, rid) {
+  const out = sec.querySelector(".wf-survey-out");
+  sec.querySelector(".wf-survey").disabled = true;
+  out.innerHTML = `<div class="info-box">Surveying: scanning every channel three times and measuring how busy each one is (about 20–40 seconds)…</div>`;
+  try {
+    const res = await apiSend("POST", `/api/nodes/${enc(node)}/wifi/radios/${rid}/survey?passes=3`);
+    wf.scans.set(rid, res);
+    wf.scans.set(`${rid}:survey`, res);
+  } catch (err) {
+    out.innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+    return;
+  } finally {
+    sec.querySelector(".wf-survey").disabled = false;
+  }
+  renderWifiScan(sec, rid);
+  renderWifiSurvey(sec, rid);
+}
+
+function renderWifiSurvey(sec, rid) {
+  const res = wf.scans.get(`${rid}:survey`);
+  const out = sec.querySelector(".wf-survey-out");
+  if (!res || !out) return;
+  const rec = res.recommend || {};
+  const picks = [];
+  if (rec.ap) picks.push(`<li><b>Access point:</b> ${esc(rec.ap.band)} GHz, channel ${esc(rec.ap.channel)} <span class="muted">(${esc(rec.ap.why)}${rec.ap.alternatives?.length ? `; or ${rec.ap.alternatives.map((a) => `${a.band} GHz channel ${a.channel}`).join(", ")}` : ""})</span></li>`);
+  if (rec.monitor) picks.push(`<li><b>Monitor:</b> channel ${esc(rec.monitor.channel)} at 20 MHz <span class="muted">(${esc(rec.monitor.why)})</span></li>`);
+  const rows = (res.channels || []).filter((c) => c.networks || c.overlapping || c.busy_pct || c.ap_ok).map((c) => {
+    const isAp = rec.ap && rec.ap.channel === c.channel && rec.ap.band === c.band;
+    const isMon = rec.monitor && rec.monitor.channel === c.channel && rec.monitor.band === c.band;
+    return `<tr class="${isAp || isMon ? "wf-picked" : ""}"><td>${esc(c.band)} GHz</td><td class="num">${esc(c.channel)}</td>
+      <td class="num">${esc(c.networks)}</td><td class="num">${esc(c.overlapping)}</td><td class="num">${c.strongest_dbm != null ? `${esc(c.strongest_dbm)} dBm` : ""}</td>
+      <td class="num">${c.busy_pct != null ? `${esc(c.busy_pct)}%` : ""}</td><td class="num">${c.noise_dbm != null ? `${esc(c.noise_dbm)} dBm` : ""}</td>
+      <td>${c.ap_ok ? esc(c.ap_score) : `<span class="muted">${c.radar ? "radar (DFS)" : "listen only"}</span>`}</td>
+      <td>${isAp ? badge("good", "AP pick") : ""}${isMon ? badge("good", "Monitor pick") : ""}</td></tr>`;
+  }).join("");
+  out.innerHTML = `<h3>Survey <span class="muted">· ${esc(res.networks.length)} networks over ${esc(res.passes)} full scans (${esc((res.found_per_pass || []).join(", "))} per scan) in ${esc(res.took_s)} s · ${fmtAgo(res.at)}</span></h3>
+    ${picks.length ? `<div class="ok-box"><ul class="wf-picks">${picks.join("")}</ul>
+      <button type="button" class="btn primary wf-use-picks">Use these</button> <span class="muted">Fills the form; nothing changes until you save.</span></div>`
+      : `<div class="warn-box">No networks heard, so there is nothing to pick from.</div>`}
+    <details class="wf-chan-table"><summary>Every channel</summary><div class="table-scroll"><table>
+      <thead><tr><th>Band</th><th class="num">Ch</th><th class="num">Networks</th><th class="num">Overlapping</th><th class="num">Strongest</th><th class="num">Busy</th><th class="num">Noise</th><th>AP score <span class="muted">(lower is quieter)</span></th><th></th></tr></thead>
+      <tbody>${rows}</tbody></table></div></details>`;
+}
+
+function useSurveyPicks(sec, rid) {
+  const rec = wf.scans.get(`${rid}:survey`)?.recommend || {};
+  const done = [];
+  if (rec.ap) {
+    const fs = sec.querySelector(".wf-role[data-role=ap]");
+    fs.querySelector("[name=band]").value = rec.ap.band;
+    updateWifiForm(sec); // rebuilds the channel list for the band
+    fs.querySelector("[name=channel]").value = String(rec.ap.channel);
+    done.push(`access point ${rec.ap.band} GHz channel ${rec.ap.channel}`);
+  }
+  if (rec.monitor) {
+    const fs = sec.querySelector(".wf-role[data-role=monitor]");
+    fs.querySelector("[name=channel]").value = String(rec.monitor.channel);
+    fs.querySelector("[name=width]").value = rec.monitor.width;
+    done.push(`monitor channel ${rec.monitor.channel}`);
+  }
+  updateWifiForm(sec);
+  const both = sec.querySelector(".wf-role[data-role=client] .wf-on").checked && sec.querySelector(".wf-role[data-role=ap] .wf-on").checked;
+  setWfResult("pending", `Filled in ${done.join(" and ")}. Tick the roles you want and save.${both ? " With the client on, the AP still follows the client's channel; the pick applies while the client is disconnected." : ""}`);
 }
 
 function renderWifiRadios() {
@@ -3510,6 +3579,7 @@ function renderWifiRadios() {
       wf.built.set(r.id, cfgKey);
       updateWifiForm(sec);
       renderWifiScan(sec, r.id);
+      renderWifiSurvey(sec, r.id);
     }
     sec.querySelector(".wf-caps").innerHTML = wifiCapsHtml(r);
     sec.querySelector(".wf-ifaces").innerHTML = wifiIfacesHtml(r);

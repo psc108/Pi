@@ -341,3 +341,8 @@ body.role-operator .prof-edit, body.role-viewer .prof-edit { display: none; }
 .wf-pick { cursor: pointer; }
 .wf-pick:hover td { background: var(--surface-0); }
 body.role-operator #wf-root .admin-only, body.role-viewer #wf-root .admin-only { display: none; }
+.wf-survey-out { margin-top: 14px; }
+.wf-survey-out:empty { display: none; }
+.wf-picks { margin: 0 0 8px; padding-left: 18px; }
+.wf-picked td { background: color-mix(in srgb, var(--good, #1a7f37) 10%, transparent); }
+.wf-chan-table { margin-top: 8px; }

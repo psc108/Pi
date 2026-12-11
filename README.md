@@ -772,6 +772,25 @@ radio (`brcmfmac`) can run client + AP but has no monitor mode.
 **Scan for networks** lists what the radio can hear, with a per-channel
 count to help pick a quiet channel for an AP. Click a network to join it.
 
+**Survey & auto-pick** chooses the channels for you. It runs three full
+scans, each visiting every channel the country allows, and merges them by
+BSSID, because one scan often misses networks whose beacon fell between
+dwells. It also reads `iw survey dump` for each channel's noise and busy
+airtime, then recommends:
+
+- **Monitor**: the channel with the most networks on it (the most to
+  capture), at 20 MHz.
+- **Access point**: the quietest usable channel. Every network whose
+  bandwidth overlaps the AP counts, weighted by how loud it is here, plus
+  the channel's busy time. On 2.4 GHz only 1, 6 and 11 are considered; on
+  5 GHz the AP is scored over the 80 MHz block it will use. 5 GHz wins
+  unless 2.4 GHz is less than half as busy. Radar (DFS) and listen-only
+  channels are never picked.
+
+**Use these** fills the form, and nothing changes until you save. The
+**Every channel** table shows the figures behind the picks. A survey needs
+the radio's own interface idle or in client mode.
+
 Saving applies the change at once. If the client can't join (for example,
 a wrong passphrase) or the AP won't start, the previous settings are put
 back. Passphrases go into the root-only keyfiles; they are never shown again,
@@ -846,8 +865,8 @@ dashboard hides them.
 | hub | `GET /api/images`, `GET /api/images/catalogue`; `POST /api/images/fetch` (`{"url"}`), `POST /api/images/upload?name=…` (raw body), `DELETE /api/images/{id}`; `GET /api/nodes/{name}/disks`, `GET …/image`, `POST …/image/start`, `POST …/image/stop` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/profiles`; `POST /api/images/profiles`, `PUT /api/images/profiles/{id}`, `DELETE /api/images/profiles/{id}`; `profile_id` in `POST …/image/start` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/blob/{id}` | `X-Pimon-Image-Ticket` only (used by a node's helper) |
-| agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
-| hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
+| hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
 
 ## Configuration reference

@@ -406,6 +406,14 @@ def create_router(
             control.node(name), "POST", f"/wifi/radios/{radio}/scan"
         )
 
+    @router.post("/nodes/{name}/wifi/radios/{radio}/survey", dependencies=mutating)
+    async def wifi_survey(
+        name: str, radio: RadioId, passes: int = Query(3, ge=1, le=6)
+    ) -> Any:
+        return await control.call(
+            control.node(name), "POST", f"/wifi/radios/{radio}/survey?passes={passes}"
+        )
+
     @router.put("/nodes/{name}/wifi/radios/{radio}", dependencies=mutating)
     async def wifi_apply(
         request: Request, name: str, radio: RadioId, body: WifiApplyBody

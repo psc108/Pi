@@ -46,6 +46,12 @@ from typing import Any
 
 from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, WifiConfig
 from pimon.helper.protocol import HelperError
+from pimon.helper.wifisurvey import (
+    analyse,
+    merge_passes,
+    parse_iw_scan,
+    parse_survey_dump,
+)
 
 log = logging.getLogger("pimon.helper.wifi")
 
@@ -818,11 +824,8 @@ class Wifi:
 
     # ------------------------------------------------------------ scan
 
-    def scan(self, rid: Any) -> dict[str, Any]:
-        radios = self.inventory()
-        radio = self._radio(radios, rid)
-        if not self._nm_running():
-            raise HelperError("failed", "scanning needs NetworkManager running")
+    def _scan_iface(self, rid: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        radio = self._radio(self.inventory(), rid)
         prim = next(
             (i for i in radio["interfaces"] if i["name"] == radio["primary"]), None
         )
@@ -830,8 +833,15 @@ class Wifi:
             raise HelperError(
                 "conflict",
                 "scanning needs the radio's own interface in client mode or idle "
-                "(it is an access point or in monitor mode)",
+                "(it is an access point or in monitor mode: turn those roles off "
+                "to survey)",
             )
+        return radio, prim
+
+    def scan(self, rid: Any) -> dict[str, Any]:
+        if not self._nm_running():
+            raise HelperError("failed", "scanning needs NetworkManager running")
+        radio, prim = self._scan_iface(rid)
         cmd = [
             "nmcli", "-t", "-e", "yes", "-f",
             "IN-USE,BSSID,SSID,CHAN,FREQ,RATE,SIGNAL,SECURITY",
@@ -842,6 +852,56 @@ class Wifi:
             "interface": prim["name"],
             "networks": parse_scan(self._must(cmd, 45.0)),
             "at": time.time(),
+        }
+
+    def _iw_scan(self, iface: str) -> str:
+        """One full scan; the kernel refuses while another scan is running
+        (NetworkManager scans in the background), so retry briefly."""
+        last = ""
+        for _ in range(6):
+            proc = self._run(["iw", "dev", iface, "scan"], 40.0)
+            if proc.returncode == 0:
+                return proc.stdout
+            last = (proc.stderr or proc.stdout).strip()
+            if "busy" not in last.lower() and "-16" not in last:
+                break
+            self._sleep(2.0)
+        raise HelperError("failed", f"scan on {iface} failed", {"output": last})
+
+    def survey(self, rid: Any, passes: Any = 3) -> dict[str, Any]:
+        """Scan every channel several times and recommend channels per role."""
+        if (
+            isinstance(passes, bool)
+            or not isinstance(passes, int)
+            or not 1 <= passes <= 6
+        ):
+            raise HelperError("invalid", "passes must be 1-6")
+        radio, prim = self._scan_iface(rid)
+        flags = self._sys(self.sysfs / "class" / "net" / prim["name"] / "flags")
+        if flags and not int(flags, 16) & 0x1:  # IFF_UP: scanning needs it up
+            self._must(["ip", "link", "set", prim["name"], "up"])
+        started = time.time()
+        results = []
+        for n in range(passes):
+            if n:
+                self._sleep(1.0)
+            results.append(parse_iw_scan(self._iw_scan(prim["name"])))
+        nets = merge_passes(results)
+        survey = parse_survey_dump(
+            self._try(["iw", "dev", prim["name"], "survey", "dump"], 15.0) or ""
+        )
+        found = [len(r) for r in results]
+        log.info("survey on %s: %d networks over %d passes %s",
+                 prim["name"], len(nets), passes, found)  # fmt: skip
+        return {
+            "radio": radio["id"],
+            "interface": prim["name"],
+            "passes": passes,
+            "found_per_pass": found,
+            "networks": nets,
+            **analyse(radio["channels"], nets, survey),
+            "at": time.time(),
+            "took_s": round(time.time() - started, 1),
         }
 
     # ------------------------------------------------------------ country
