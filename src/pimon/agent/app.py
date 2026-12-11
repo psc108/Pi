@@ -321,6 +321,11 @@ def create_app(
         log.info("kismet: stop requested")
         return call({"op": "kismet_stop"})
 
+    @app.post("/api/v1/kismet/install", dependencies=admin)
+    def kismet_install() -> Any:
+        log.info("kismet: install requested")
+        return call({"op": "kismet_install"})
+
     @app.get("/api/v1/os", dependencies=admin)
     def os_status() -> Any:
         return call({"op": "os_status"})

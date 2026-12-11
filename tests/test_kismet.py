@@ -94,7 +94,7 @@ def test_status_before_install(
     assert st == {
         "configured": True, "installed": False, "version": None, "running": False,
         "url": "/kismet/", "bind": "127.0.0.1:2501", "log_dir": str(c.cfg.log_dir),
-        "logs": [], "capture": None,
+        "logs": [], "capture": None, "can_install": False, "install": None,
     }  # fmt: skip
 
 
@@ -223,3 +223,109 @@ def test_helper_wires_kismet_and_wifi_claim(tmp_path: Path) -> None:
     helper.kismet._active = lambda _u: True  # type: ignore[method-assign]
     resp = helper.handle({"op": "wifi_apply", "radio": RID, "roles": {}})
     assert resp["code"] == "conflict" and "Kismet" in resp["message"]
+
+
+def test_install_refuses_bad_arch(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    c, _wifi, fake, _etc = ctl
+    c._which = lambda _n: None  # not installed yet
+
+    def runner(cmd, timeout):
+        if cmd[:1] == ["dpkg"]:
+            return subprocess.CompletedProcess(cmd, 0, "armhf\n", "")
+        return fake(cmd, timeout)
+
+    c._run = runner
+    with pytest.raises(HelperError) as e:
+        c.install()
+    assert e.value.code == "failed" and "armhf" in e.value.message
+
+
+def test_install_launches_job_and_status_tracks_it(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path], tmp_path: Path
+) -> None:
+    c, _wifi, fake, _etc = ctl
+    c._which = lambda _n: None
+    (tmp_path / "os-release").write_text('VERSION_CODENAME="trixie"\n')
+    import pimon.helper.kismet as kmod
+
+    def runner(cmd, timeout):
+        if cmd[:1] == ["dpkg"]:
+            return subprocess.CompletedProcess(cmd, 0, "arm64\n", "")
+        return fake(cmd, timeout)
+
+    c._run = runner
+    monkey = kmod.OS_RELEASE
+    kmod.OS_RELEASE = tmp_path / "os-release"
+    try:
+        st = c.install()
+    finally:
+        kmod.OS_RELEASE = monkey
+    assert st["status"] == "running" and st["codename"] == "trixie"
+    launch = next(x for x in fake.calls if x and x[0] == "systemd-run")
+    assert f"--unit={kmod.INSTALL_UNIT}" in launch and "install-job" in launch
+    fake.active = True  # the install unit is now running
+    full = c.status()
+    assert full["can_install"] and full["install"]["running"]
+    # Already installed: refuse a second install.
+    c._which = lambda n: "/usr/bin/kismet"
+    with pytest.raises(HelperError) as e:
+        c.install()
+    assert e.value.code == "conflict"
+
+
+def test_run_install_job_adds_repo_and_reports(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pimon.helper.kismet as kmod
+
+    c, _wifi, _fake, _etc = ctl
+    keyring = tmp_path / "keyring.gpg"
+    sources = tmp_path / "kismet.list"
+    monkeypatch.setattr(kmod, "KEYRING", keyring)
+    monkeypatch.setattr(kmod, "SOURCES_LIST", sources)
+    c._install_file.parent.mkdir(parents=True, exist_ok=True)
+    c._install_file.write_text('{"status": "running", "codename": "trixie"}')
+
+    calls: list[list[str]] = []
+
+    # curl returns key bytes; gpg writes the keyring; apt etc. succeed.
+    def run(cmd, **kw):
+        calls.append(list(cmd))
+        if cmd[0] == "curl":
+            return subprocess.CompletedProcess(cmd, 0, b"KEYDATA", b"")
+        if cmd[0] == "gpg":
+            keyring.write_bytes(b"gpgkeyring")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(kmod.subprocess, "run", run)
+    rc = c.run_install_job()
+    assert rc == 0
+    job = c._install_status()
+    assert job["status"] == "success" and job["step"] == "done"
+    assert (
+        "signed-by=" in sources.read_text()
+        and "trixie trixie main" in sources.read_text()
+    )
+    assert ["apt-get", "install", "-y", "--no-install-recommends", "kismet"] in calls
+
+
+def test_run_install_job_fails_without_key(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pimon.helper.kismet as kmod
+
+    c, _wifi, _fake, _etc = ctl
+    c._install_file.parent.mkdir(parents=True, exist_ok=True)
+    c._install_file.write_text('{"status": "running", "codename": "trixie"}')
+    monkeypatch.setattr(
+        kmod.subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, b"", b"404"),
+    )  # fmt: skip
+    assert c.run_install_job() == 1
+    assert c._install_status()["status"] == "failed"

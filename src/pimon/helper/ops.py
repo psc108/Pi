@@ -199,6 +199,7 @@ class Helper:
                 "kismet_status": self._op_kismet_status,
                 "kismet_start": self._op_kismet_start,
                 "kismet_stop": self._op_kismet_stop,
+                "kismet_install": self._op_kismet_install,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -626,6 +627,11 @@ class Helper:
         kismet = self._kismet()
         with self._lock():
             return kismet.stop()
+
+    def _op_kismet_install(self, _: dict[str, Any]) -> dict[str, Any]:
+        kismet = self._kismet()
+        with self._lock():
+            return kismet.install()
 
     # ------------------------------------------------------------ write path
 

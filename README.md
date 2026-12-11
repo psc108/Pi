@@ -825,6 +825,15 @@ shows its live dashboard inside pimon. Install it with
 repo — the distro's build is older — and turns on service control), or by hand
 from that repo; then the card drives it.
 
+**Installing it.** The card has an **Install Kismet** button (admins): it adds
+the kismetwireless.net apt repo and installs Kismet on the node, showing the
+log as it runs. It needs a 64-bit OS — the repo builds only `amd64` and
+`arm64`, not 32-bit `armhf`; the card says so if the node can't use it. You can
+instead run `deploy/install.sh --with-kismet` **on the Pi** (a dashboard deploy
+from the pimon updates card re-runs `install.sh` with the role arguments only,
+so it does *not* install Kismet — use the button or the `--with-kismet` flag on
+the Pi), or add the repo by hand from kismetwireless.net.
+
 **Starting a capture.** Pick a radio that can do monitor mode and how it
 should tune:
 
@@ -909,8 +918,8 @@ dashboard hides them.
 | hub | `GET /api/images`, `GET /api/images/catalogue`; `POST /api/images/fetch` (`{"url"}`), `POST /api/images/upload?name=…` (raw body), `DELETE /api/images/{id}`; `GET /api/nodes/{name}/disks`, `GET …/image`, `POST …/image/start`, `POST …/image/stop` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/profiles`; `POST /api/images/profiles`, `PUT /api/images/profiles/{id}`, `DELETE /api/images/profiles/{id}`; `profile_id` in `POST …/image/start` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/blob/{id}` | `X-Pimon-Image-Ticket` only (used by a node's helper) |
-| agent | `GET /api/v1/kismet`, `POST /api/v1/kismet/start` (`{"radio","mode","band","channel"}`), `POST /api/v1/kismet/stop` | admin token |
-| hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop` | viewer to read; admin + `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/kismet`, `POST /api/v1/kismet/start` (`{"radio","mode","band","channel"}`), `POST /api/v1/kismet/stop`, `POST /api/v1/kismet/install` | admin token |
+| hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |

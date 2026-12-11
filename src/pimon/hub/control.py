@@ -477,6 +477,13 @@ def create_router(
             request, name, "kismet", "stop", state, "POST", "/kismet/stop", None
         )
 
+    @router.post("/nodes/{name}/kismet/install", dependencies=mutating)
+    async def kismet_install(request: Request, name: str) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "kismet", "install", state, "POST", "/kismet/install", None
+        )
+
     @router.get("/nodes/{name}/os")
     async def os_status(name: str) -> Any:
         return await control.call(control.node(name), "GET", "/os")

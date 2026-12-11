@@ -364,24 +364,41 @@ install_kismet() {
     else
         log "kismet: adding the kismetwireless.net apt repo and installing"
         if [[ "${DRY_RUN}" -eq 0 ]]; then
-            local codename
+            local codename arch keyring
             codename="$(. /etc/os-release && echo "${VERSION_CODENAME:-}")"
+            arch="$(dpkg --print-architecture 2>/dev/null || true)"
             if [[ -z "${codename}" ]]; then
                 log "kismet: cannot read the OS codename; skipping (install kismet by hand)"
                 return 0
             fi
-            install -d -m 0755 /etc/apt/keyrings
-            if curl -fsSL --proto '=https' https://www.kismetwireless.net/repos/kismet-release.gpg.key                 | gpg --dearmor -o /etc/apt/keyrings/kismet.gpg 2>/dev/null; then
-                chmod 0644 /etc/apt/keyrings/kismet.gpg
-                printf 'deb [signed-by=/etc/apt/keyrings/kismet.gpg] https://www.kismetwireless.net/repos/apt/release/%s %s main\n' \
-                    "${codename}" "${codename}" >/etc/apt/sources.list.d/kismet.list
-                apt-get update -y || true
+            # The Kismet Debian repo builds only amd64 and arm64.
+            if [[ "${arch}" != "amd64" && "${arch}" != "arm64" ]]; then
+                log "kismet: no Kismet apt build for '${arch}' (amd64/arm64 only);"
+                log "  use a 64-bit OS on the Pi, or build Kismet from source. Skipping."
+                return 0
+            fi
+            # Kismet's documented keyring path; refresh it in case its signing
+            # key changed (Kismet rotated keys in 2026).
+            keyring=/usr/share/keyrings/kismet-archive-keyring.gpg
+            rm -f "${keyring}"
+            if curl -fsSL --proto '=https' https://www.kismetwireless.net/repos/kismet-release.gpg.key \
+                | gpg --dearmor -o "${keyring}" 2>/dev/null; then
+                chmod 0644 "${keyring}"
+                printf 'deb [signed-by=%s] https://www.kismetwireless.net/repos/apt/release/%s %s main\n' \
+                    "${keyring}" "${codename}" "${codename}" >/etc/apt/sources.list.d/kismet.list
+                if ! apt-get update -y; then
+                    log "kismet: apt-get update failed (repo for '${codename}'?); install by hand"
+                    return 0
+                fi
                 # Non-interactive: don't prompt about suid helper capture perms.
                 echo "kismet-core kismet-core/install-setuid boolean true" | debconf-set-selections || true
-                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends kismet \
-                    || log "kismet: apt install failed; install it by hand, then use the card"
+                if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends kismet; then
+                    log "kismet: apt install failed; install it by hand, then use the card"
+                    return 0
+                fi
             else
-                log "kismet: could not fetch the repo key; install kismet by hand"
+                log "kismet: could not fetch the repo signing key; install kismet by hand"
+                return 0
             fi
         fi
     fi

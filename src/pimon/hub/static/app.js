@@ -3658,6 +3658,7 @@ function ensureKismetLayout(node) {
       <div class="km-confirm"></div>
       <div class="svc-result km-result" role="status" aria-live="polite"></div>
       <div class="km-notes"></div>
+      <div class="km-install"></div>
       <form class="km-form admin-only" onsubmit="return false" hidden>
         <h3>Capture</h3>
         <label>Radio <select name="radio"></select></label>
@@ -3681,6 +3682,14 @@ function ensureKismetLayout(node) {
     }, () => kismetCall(node, "stop"));
   });
   root.querySelector(".km-form").addEventListener("input", (ev) => { if (ev.target.name === "mode" || ev.target.name === "radio" || ev.target.name === "band") updateKismetForm(root); });
+  root.querySelector(".km-install").addEventListener("click", (ev) => {
+    if (!ev.target.closest(".km-do-install")) return;
+    askConfirm(root.querySelector(".km-confirm"), {
+      title: `Install Kismet on ${node}?`,
+      body: "Adds the kismetwireless.net apt repository and installs Kismet (a few minutes). It downloads packages over the internet.",
+      action: "Install Kismet",
+    }, () => kismetCall(node, "install"));
+  });
 }
 
 function setKmResult(kind, msg, extra) {
@@ -3735,13 +3744,24 @@ function confirmKismet(root, node) {
   }, () => kismetCall(node, "start", body));
 }
 
+const KM_PENDING = {
+  start: "Starting Kismet and taking over the adapter…",
+  stop: "Stopping Kismet and releasing the adapter…",
+  install: "Starting the install: adding the apt repo and fetching Kismet…",
+};
+
 async function kismetCall(node, what, body) {
   km.busy = true;
-  setKmResult("pending", what === "start" ? "Starting Kismet and taking over the adapter…" : "Stopping Kismet and releasing the adapter…");
+  setKmResult("pending", KM_PENDING[what]);
   try {
     const r = await apiSend("POST", `/api/nodes/${enc(node)}/kismet/${what}`, body);
     const notes = r?.notes?.length ? ` ${r.notes.join(". ")}.` : "";
-    setKmResult("good", what === "start" ? "Kismet is starting. The dashboard appears below in a few seconds; set its login on first use." : `Kismet stopped; the adapter is back on its Wi-Fi roles.${notes}`);
+    const msg = {
+      start: "Kismet is starting. The dashboard appears below in a few seconds; set its login on first use.",
+      stop: `Kismet stopped; the adapter is back on its Wi-Fi roles.${notes}`,
+      install: "Installing Kismet. This takes a few minutes; the log below updates as it runs.",
+    }[what];
+    setKmResult(what === "install" ? "pending" : "good", msg);
   } catch (err) {
     setKmResult("critical", err.message, err.detail);
   } finally {
@@ -3752,10 +3772,35 @@ async function kismetCall(node, what, body) {
   }
 }
 
+function renderKismetInstall(root, node, st) {
+  const el = root.querySelector(".km-install");
+  const job = st.install;
+  if (st.installed) { el.innerHTML = ""; return; }
+  const running = job?.running;
+  const failed = job && !running && job.status === "failed";
+  const bits = [];
+  if (!st.can_install) {
+    bits.push(`<div class="warn-box">Kismet's apt repo has no build for this node's architecture (it ships amd64 and arm64 only). A 64-bit OS on the Pi, or a source build, is needed.</div>`);
+  } else {
+    bits.push(`<div class="info-box">Kismet isn't installed on ${esc(node)} yet.
+      <button type="button" class="btn primary km-do-install admin-only" ${running || km.busy ? "disabled" : ""}>${running ? "Installing…" : failed ? "Retry install" : "Install Kismet"}</button>
+      <span class="muted">Adds the kismetwireless.net apt repo and installs it. Captures run through pimon afterwards.</span></div>`);
+  }
+  if (job && (running || job.log)) {
+    bits.push(`<div class="${failed ? "error-box" : running ? "info-box" : "ok-box"}">
+      ${running ? badge("warning", "Installing") + ` ${esc(job.step || "")}` : failed ? badge("critical", "Failed") + ` ${esc(job.error || "")}` : badge("good", "Installed")}
+      ${job.log ? `<details ${running || failed ? "open" : ""}><summary>Log</summary><pre class="mono out">${esc(job.log)}</pre></details>` : ""}</div>`);
+  }
+  el.innerHTML = bits.join("");
+  if (running) pollInterval = 3000;
+}
+
 async function renderKismetPage(node) {
   setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / Kismet`);
   ensureKismetLayout(node);
-  if (km.status && Date.now() - km.fetched < 8000) return;
+  // While an install runs, poll faster; otherwise the usual 8 s cache.
+  const installing = km.status?.install?.running;
+  if (km.status && !installing && Date.now() - km.fetched < 8000) return;
   const [st, wifi] = await Promise.all([
     apiSend("GET", `/api/nodes/${enc(node)}/kismet`),
     apiSend("GET", `/api/nodes/${enc(node)}/wifi`).catch(() => null),
@@ -3769,14 +3814,15 @@ async function renderKismetPage(node) {
   root.querySelector(".km-status").innerHTML = badge(kind, label);
   const notes = [];
   if (!st.configured) notes.push(`Kismet is turned off in <span class="mono">/etc/pimon/helper.yaml</span> on ${esc(node)}.`);
-  else if (!st.installed) notes.push(`Kismet is not installed on ${esc(node)}: <span class="mono">sudo apt install kismet</span> from the kismetwireless.net repo (or re-run <span class="mono">install.sh --with-kismet</span>), then start it here.`);
   root.querySelector(".km-notes").innerHTML = notes.map((n) => `<div class="warn-box">${n}</div>`).join("");
+  if (st.configured) renderKismetInstall(root, node, st);
+  else root.querySelector(".km-install").innerHTML = "";
   if (st.error && !st.running) setKmResult("critical", "Kismet stopped unexpectedly. Its last log:", st.error);
 
   root.querySelector(".km-stop").hidden = !st.running;
   const form = root.querySelector(".km-form");
   form.hidden = !st.configured || !st.installed || st.running;
-  root.querySelector(".km-start").hidden = st.running;
+  root.querySelector(".km-start").hidden = st.running || !st.installed;
   if (!form.hidden) updateKismetForm(root);
 
   // The capture UI, embedded through the front door (same origin).

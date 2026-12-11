@@ -41,14 +41,35 @@ log = logging.getLogger("pimon.helper.kismet")
 
 Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
 UNIT = "pimon-kismet.service"
+INSTALL_UNIT = "pimon-kismet-install.service"
 _RADIO_RE = re.compile(r"^[0-9a-f]{12}$")
 _PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _MAX_LOG = 8000
 _ENV = {"PATH": _PATH, "LANG": "C.UTF-8"}
 
+# Kismet's own apt repo (the distro's build lags). Its Debian repos carry only
+# these architectures; 32-bit Raspberry Pi OS (armhf) has no build.
+KEYRING = Path("/usr/share/keyrings/kismet-archive-keyring.gpg")
+KEY_URL = "https://www.kismetwireless.net/repos/kismet-release.gpg.key"
+REPO_BASE = "https://www.kismetwireless.net/repos/apt/release"
+SOURCES_LIST = Path("/etc/apt/sources.list.d/kismet.list")
+SUPPORTED_ARCH = ("amd64", "arm64")
+OS_RELEASE = Path("/etc/os-release")
+
 
 def _now() -> float:
     return time.time()
+
+
+def _os_codename(path: Path | None = None) -> str | None:
+    try:
+        text = (path or OS_RELEASE).read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("VERSION_CODENAME="):
+            return line.split("=", 1)[1].strip().strip('"') or None
+    return None
 
 
 class KismetController:
@@ -145,10 +166,188 @@ class KismetController:
             "log_dir": str(self.cfg.log_dir),
             "logs": logs,
             "capture": claim or None,
+            "can_install": self._run_arch() in SUPPORTED_ARCH,
+            "install": self._install_status(),
         }
         if not running and self._last_failed():
             out["error"] = self._journal()
         return out
+
+    # ------------------------------------------------------------ install
+
+    @property
+    def _install_file(self) -> Path:
+        return self.cfg.state_dir / "install.json"
+
+    def _install_status(self) -> dict[str, Any] | None:
+        try:
+            data = json.loads(self._install_file.read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        data["running"] = self._active(INSTALL_UNIT)
+        return data
+
+    def _run_arch(self) -> str:
+        try:
+            proc = self._run(["dpkg", "--print-architecture"], 10.0)
+            return proc.stdout.strip()
+        except (FileNotFoundError, subprocess.SubprocessError):
+            return ""
+
+    def install(self) -> dict[str, Any]:
+        if not self.cfg.enabled:
+            raise HelperError("forbidden", "Kismet is disabled in helper.yaml")
+        if self._which("kismet"):
+            raise HelperError("conflict", "Kismet is already installed")
+        if self._active(INSTALL_UNIT):
+            raise HelperError("conflict", "an install is already running")
+        arch = self._run_arch()
+        if arch and arch not in SUPPORTED_ARCH:
+            raise HelperError(
+                "failed",
+                f"the Kismet apt repo has no build for this architecture ({arch}); "
+                "it ships amd64 and arm64 only. A 64-bit OS (arm64) is needed on "
+                "the Pi, or build Kismet from source.",
+            )
+        codename = _os_codename()
+        if not codename:
+            raise HelperError(
+                "failed", "could not read the OS codename (/etc/os-release)"
+            )
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        job = {
+            "status": "running",
+            "step": "starting",
+            "codename": codename,
+            "arch": arch,
+            "started": _now(),
+            "log": "",
+        }
+        self._install_file.write_text(json.dumps(job, indent=1))
+        cmd = [
+            "systemd-run",
+            f"--unit={INSTALL_UNIT}",
+            "--collect",
+            "--quiet",
+            "--description=pimon Kismet install",
+            "--property=RuntimeMaxSec=1800",
+            "--",
+            sys.executable,
+            "-m",
+            "pimon.helper.kismet",
+            "install-job",
+            "--config",
+            str(self.config_path),
+        ]
+        try:
+            proc = self._run(cmd, 30.0)
+        except (FileNotFoundError, subprocess.SubprocessError) as exc:
+            raise HelperError("failed", f"could not start the install: {exc}") from exc
+        if proc.returncode != 0:
+            job.update(status="failed", error="could not launch the install job",
+                       finished=_now())  # fmt: skip
+            self._install_file.write_text(json.dumps(job, indent=1))
+            raise HelperError(
+                "failed", "could not start the Kismet install",
+                {"output": (proc.stderr or proc.stdout).strip()},
+            )  # fmt: skip
+        log.info("Kismet install started (%s/%s)", codename, arch)
+        return self._install_status() or job
+
+    def run_install_job(self) -> int:
+        """The transient install unit: add Kismet's apt repo and install it."""
+        job = self._install_status() or {}
+        codename = job.get("codename") or _os_codename() or ""
+        lines: list[str] = []
+
+        def step(
+            name: str, cmd: Sequence[str], timeout: float, shell_in: str | None = None
+        ) -> bool:
+            job["step"] = name
+            self._install_file.write_text(json.dumps(job, indent=1))
+            lines.append(f"$ {' '.join(cmd)}")
+            try:
+                proc = subprocess.run(
+                    list(cmd), capture_output=True, text=True, timeout=timeout,
+                    input=shell_in, env={**_ENV, "DEBIAN_FRONTEND": "noninteractive"},
+                    check=False,
+                )  # fmt: skip
+            except (OSError, subprocess.SubprocessError) as exc:
+                lines.append(f"! {exc}")
+                ok = False
+            else:
+                out = (proc.stdout + proc.stderr).strip()
+                if out:
+                    lines.append(out)
+                ok = proc.returncode == 0
+            job["log"] = "\n".join(lines)[-_MAX_LOG:]
+            self._install_file.write_text(json.dumps(job, indent=1))
+            return ok
+
+        KEYRING.unlink(missing_ok=True)
+        key = subprocess.run(
+            ["curl", "-fsSL", "--proto", "=https", KEY_URL],
+            capture_output=True, timeout=60, check=False,
+        )  # fmt: skip
+        if key.returncode == 0 and key.stdout:
+            dearmor = subprocess.run(
+                ["gpg", "--dearmor", "-o", str(KEYRING)],
+                input=key.stdout, capture_output=True, timeout=30, check=False,
+            )  # fmt: skip
+            KEYRING.chmod(0o644)
+            ok_key = dearmor.returncode == 0
+        else:
+            ok_key = False
+        lines.append(
+            "fetched Kismet signing key"
+            if ok_key
+            else "! could not fetch the signing key"
+        )
+        if not ok_key:
+            return self._finish_install(
+                job, lines, False, "could not add the signing key"
+            )
+
+        SOURCES_LIST.write_text(
+            f"# Written by pimon (Kismet card)\n"
+            f"deb [signed-by={KEYRING}] {REPO_BASE}/{codename} {codename} main\n"
+        )
+        lines.append(f"wrote {SOURCES_LIST}")
+        if not step("apt update", ["apt-get", "update", "-y"], 300):
+            return self._finish_install(job, lines, False, "apt-get update failed")
+        subprocess.run(
+            ["debconf-set-selections"],
+            input="kismet-core kismet-core/install-setuid boolean true\n",
+            text=True, capture_output=True, timeout=30, check=False,
+        )  # fmt: skip
+        if not step(
+            "apt install kismet",
+            ["apt-get", "install", "-y", "--no-install-recommends", "kismet"],
+            1200,
+        ):
+            return self._finish_install(
+                job, lines, False, "apt-get install kismet failed"
+            )
+        if self.cfg.user:
+            step(f"add {self.cfg.user} to the kismet group",
+                 ["usermod", "-aG", "kismet", self.cfg.user], 30)  # fmt: skip
+        return self._finish_install(job, lines, True, None)
+
+    def _finish_install(
+        self, job: dict[str, Any], lines: list[str], ok: bool, error: str | None
+    ) -> int:
+        job.update(
+            status="success" if ok else "failed",
+            step="done",
+            error=error,
+            finished=_now(),
+            log="\n".join(lines)[-_MAX_LOG:],
+        )
+        self._install_file.write_text(json.dumps(job, indent=1))
+        log.info("Kismet install %s", job["status"])
+        return 0 if ok else 1
 
     def _last_failed(self) -> bool:
         try:
@@ -325,7 +524,7 @@ class KismetController:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m pimon.helper.kismet")
-    parser.add_argument("command", choices=["status"])
+    parser.add_argument("command", choices=["status", "install-job"])
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
@@ -338,6 +537,8 @@ def main(argv: list[str] | None = None) -> int:
         log.error("%s", exc)
         return 2
     ctl = KismetController(cfg.kismet, run_command, config_path=args.config)
+    if args.command == "install-job":
+        return ctl.run_install_job()
     json.dump(ctl.status(), sys.stdout, indent=1)
     print()
     return 0
