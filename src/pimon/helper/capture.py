@@ -150,6 +150,110 @@ def _wifi_gen(d: dict[str, Any]) -> str:
     return "legacy"
 
 
+def _decode_ssid(raw: str) -> str:
+    """tshark emits wlan.ssid as a hex byte string in -T fields output. Decode
+    it to text when it is printable (e.g. '52696e67...' → 'Ring Setup fc'),
+    otherwise keep what we got (a genuinely non-printable or already-text SSID)."""
+    s = raw.strip()
+    if not s or len(s) % 2 or not re.fullmatch(r"[0-9a-fA-F]+", s):
+        return s
+    try:
+        text = bytes.fromhex(s).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return s
+    # Accept only if it is real text (printable, no control bytes); a hex-looking
+    # but binary SSID decodes to control characters and we keep the original.
+    if (
+        text
+        and all(ch == "\t" or 0x20 <= ord(ch) <= 0x10FFFF for ch in text)
+        and not any(ord(ch) < 0x20 and ch != "\t" for ch in text)
+    ):
+        return text
+    return s
+
+
+# Keyword → what the device most likely is and does. Matched against the
+# decoded SSIDs, mDNS service names, WPS make/model and DHCP vendor class —
+# the signals that actually name a product, unlike the chipset OUI.
+_DEVICE_KINDS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("ring",), "Ring smart doorbell / security camera"),
+    (("wyze",), "Wyze security camera"),
+    (("arlo",), "Arlo security camera"),
+    (("blink",), "Blink security camera"),
+    (("eufy", "anker"), "Eufy / Anker camera or doorbell"),
+    (("nest",), "Google Nest device (camera / thermostat / speaker)"),
+    (("tapo", "kasa", "tp-link", "tplink"), "TP-Link smart-home device"),
+    (("shelly",), "Shelly smart relay / sensor"),
+    (("sonos",), "Sonos speaker"),
+    (
+        ("_googlecast", "googlecast", "chromecast", "google-home", "nest-mini"),
+        "Google Cast / smart speaker",
+    ),
+    (
+        ("_airplay", "_raop", "appletv", "apple-tv", "apple tv", "homepod"),
+        "Apple AirPlay device (TV / speaker)",
+    ),
+    (("roku",), "Roku media player"),
+    (("firetv", "fire-tv", "amazon", "alexa", "echo"), "Amazon Fire TV / Echo device"),
+    (("_hue", "hue-", "lifx", "wiz", "nanoleaf", "govee"), "Smart lighting"),
+    (("ecobee", "thermostat", "honeywell", "tado"), "Smart thermostat"),
+    (
+        (
+            "_ipp",
+            "_pdl-datastream",
+            "_printer",
+            "hp-",
+            "brother",
+            "epson",
+            "canon",
+            "lexmark",
+        ),
+        "Network printer",
+    ),
+    (("tesla",), "Tesla vehicle / charger"),
+    (
+        ("esp_", "esp-", "espressif", "tasmota", "sonoff", "tuya", "smartlife"),
+        "ESP/Tuya DIY IoT module",
+    ),
+    (("direct-",), "Wi-Fi Direct peer (often a printer, TV or Cast target)"),
+)
+
+
+def _classify(d: dict[str, Any]) -> str:
+    """A best-effort 'what is this and what is it for' from the identity signals
+    we can see passively. Empty when nothing matches."""
+    wps = d.get("wps") or {}
+    text = " ".join(
+        [
+            *d.get("advertised", ()),
+            *d.get("probed", ()),
+            *d.get("mdns", ()),
+            d.get("vendor_class") or "",
+            d.get("hostname") or "",
+            str(wps.get("manufacturer") or ""),
+            str(wps.get("model_name") or ""),
+        ]
+    ).lower()
+    kind = ""
+    for keys, label in _DEVICE_KINDS:
+        if any(k in text for k in keys):
+            kind = label
+            break
+    # A device broadcasting its own "... Setup" / "... Config" SSID is in
+    # onboarding mode — it is waiting to be added to a network.
+    setup = d.get("role") == "ap" and any(
+        re.search(r"\b(setup|config|_config|-setup)\b", s.lower())
+        for s in d.get("advertised", ())
+    )
+    if setup:
+        kind = (
+            f"{kind} — in setup / onboarding mode"
+            if kind
+            else "A device in setup / onboarding mode (broadcasting its own Wi-Fi)"
+        )
+    return kind
+
+
 def _as_rssi(value: str) -> int | None:
     # signal_dbm may be comma-separated per antenna; take the strongest.
     best: int | None = None
@@ -688,6 +792,7 @@ class CaptureController:
             parts = line.split("\t")
             parts += [""] * (len(_GRAPH_FIELDS) - len(parts))
             ts, sa, da, bssid, ssid, sig = (p.strip() for p in parts[:6])
+            ssid = _decode_ssid(ssid)
             rssi = _as_rssi(sig)
             try:
                 code = int(ts, 0) if ts else -1
@@ -901,15 +1006,16 @@ class CaptureController:
                              ("serial", wserial)):  # fmt: skip
                 if val and not d["wps"].get(key):
                     d["wps"][key] = val
+            text_ssid = _decode_ssid(ssid)
             if typ == 0 and sub in (8, 5):  # beacon / probe response → this is an AP
                 ap_macs.add(sa)
-                if ssid:
-                    d["advertised"].add(ssid)
+                if text_ssid:
+                    d["advertised"].add(text_ssid)
                 d["security"] = _security(akms, rsnver)
                 if d["wps"] or "221" in tagset:
                     d["wps_enabled"] = bool(d["wps"])
-            elif typ == 0 and sub == 4 and ssid:  # probe request → client PNL
-                d["probed"].add(ssid)
+            elif typ == 0 and sub == 4 and text_ssid:  # probe request → client PNL
+                d["probed"].add(text_ssid)
             if bssid and re.fullmatch(r"[0-9a-f:]{17}", bssid.lower()):
                 ap_macs.add(bssid.lower())
             if host:
@@ -942,6 +1048,7 @@ class CaptureController:
             d["mdns"] = sorted(d["mdns"])
             if d["role"] == "ap" and d["security"] is None:
                 d["security"] = "open"
+            d["kind"] = _classify(d)
         out_list = sorted(devs.values(), key=lambda x: x["packets"], reverse=True)
         return {
             "name": name,

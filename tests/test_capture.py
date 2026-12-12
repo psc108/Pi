@@ -687,3 +687,26 @@ def test_decrypt_opts_applied_to_tshark(
     c2 = _inspect_ctl(ctl, run)  # same controller, now with tshark + the key
     c2.devices("cap.pcap")
     assert "wlan.enable_decryption:TRUE" in seen[-1]
+
+
+def test_devices_decodes_hex_ssid_and_classifies(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    ap = "f0:45:da:00:00:01"  # f0 → not locally-administered
+    ring_hex = b"Ring Setup fc".hex()  # tshark emits wlan.ssid as hex bytes
+    assert ring_hex == "52696e67205365747570206663"
+    line = _dev_line("0x0008", ap, bssid=ap, ssid=ring_hex) + "\n"
+    c = _inspect_ctl(ctl, lambda cmd, t: subprocess.CompletedProcess(cmd, 0, line, ""))
+    dev = c.devices("cap.pcap")["devices"][0]
+    assert dev["advertised"] == ["Ring Setup fc"]  # decoded, not raw hex
+    assert "Ring" in dev["kind"] and "setup" in dev["kind"].lower()
+
+
+def test_decode_ssid_keeps_text_and_binary() -> None:
+    from pimon.helper.capture import _decode_ssid
+
+    assert _decode_ssid("Home") == "Home"  # plain text, left alone
+    assert _decode_ssid("") == ""
+    # A hex-looking but non-printable SSID is kept as-is (bytes de ad be ef).
+    assert _decode_ssid("deadbeef") == "deadbeef"
+    assert _decode_ssid("48656c6c6f") == "Hello"  # printable → decoded

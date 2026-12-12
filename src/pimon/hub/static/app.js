@@ -4615,8 +4615,10 @@ function devDetailRows(x) {
   // Every field we have for a device, nothing elided.
   const r = [];
   const add = (k, v) => { if (v !== undefined && v !== null && v !== "" && !(Array.isArray(v) && !v.length)) r.push([k, v]); };
+  add("Likely device / purpose", x.kind);
   add("MAC", x.mac + (x.random ? "  (randomised / locally-administered)" : ""));
-  add("Vendor (OUI)", x.random ? "— (randomised MAC)" : x.vendor);
+  if (x.random) add("Vendor (OUI)", "— (randomised MAC)");
+  else if (x.vendor) add("Vendor (OUI)", `${x.vendor}  — the Wi-Fi chipset maker, not necessarily the brand`);
   add("Role", x.role === "ap" ? "Access point" : "Client / station");
   add("Wi-Fi generation", x.wifi_gen);
   if (x.role === "ap") { add("Security", x.security); add("WPS enabled", x.wps_enabled ? "yes" : "no"); }
@@ -4653,7 +4655,7 @@ function renderDevices(node) {
       <td><button type="button" class="dev-caret" aria-label="details">${open ? "▾" : "▸"}</button></td>
       <td><span class="mono">${esc(x.mac)}</span>${x.self ? ' <span class="chip" style="color:var(--g-self);border-color:var(--g-self)">Us</span>' : ""}<div class="muted">${vendor}</div></td>
       <td>${x.role === "ap" ? "AP" : "client"}<div class="muted">${esc(x.wifi_gen)}</div></td>
-      <td>${claim ? esc(claim) : '<span class="muted">—</span>'}</td>
+      <td>${claim ? esc(claim) : '<span class="muted">—</span>'}${x.kind ? `<div class="dev-kind">${esc(x.kind)}</div>` : ""}</td>
       <td>${x.role === "ap" ? "advertises" : "probes for"}: ${net}${sec ? `<div>${sec}</div>` : ""}</td>
       <td class="wt-act"><button type="button" class="btn" data-dpk="${esc(x.mac)}">Packets</button></td>
     </tr>${open ? `<tr class="dev-detail"><td></td><td colspan="5">${devDetailRows(x)}</td></tr>` : ""}`;

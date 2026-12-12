@@ -1014,8 +1014,14 @@ setup steps above.
 device identity from the file with tshark — passive, and mostly from
 unencrypted management frames so it works on encrypted networks:
 
-- **vendor** from the MAC OUI, with a **randomised-MAC** flag where the address
-  is locally administered;
+- **likely device / purpose** — a best-effort guess at *what the thing is and
+  what it is for*, matched from the decoded SSID, mDNS service names, WPS
+  make/model and DHCP vendor class (e.g. an SSID `Ring Setup fc` → "Ring smart
+  doorbell / camera — in setup mode"). SSIDs are **decoded from the hex** tshark
+  emits, so names read as text, not `52696e67…`;
+- **vendor** from the MAC OUI (the Wi-Fi *chipset* maker — often a generic part
+  like Texas Instruments or Espressif, not the brand), with a **randomised-MAC**
+  flag where the address is locally administered;
 - **what it claims to be** — the **WPS** Device Name / Manufacturer / Model, and
   on **open** networks the DHCP hostname / vendor class, NetBIOS name, mDNS /
   Bonjour names, HTTP user-agent and SSDP / UPnP server string;
@@ -1030,6 +1036,15 @@ elided); each row also has a **Packets** button that opens the inspector
 filtered to that MAC, and our own radio is tagged **Us**. On encrypted networks
 the payload-derived fields stay empty (not readable without the key); the card
 states which regime applies.
+
+The ceiling here is **passive, broadcast-only**: monitor mode sees what a device
+puts on the air (beacons, probes, and the occasional WPS/DHCP/mDNS detail) and
+no more. To learn the exact model and services of a device on an **open** or
+**your-own** network, the next step is **active**: switch the radio to client
+mode, join the network and query the device over IP (its HTTP page, UPnP/SSDP
+device description, mDNS TXT records). That is a transmit action against the
+target, so it is not wired in by default — ask and it can be added as an
+explicit, opt-in probe for your own devices.
 
 **Decrypting your own traffic.** The Packet capture card has a **Decryption
 keys** section: add an **SSID + WPA2 passphrase** for a network you operate and

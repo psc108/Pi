@@ -413,6 +413,7 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .dev-kv { display: flex; gap: 10px; padding: 2px 0; }
 .dev-k { flex: 0 0 180px; color: var(--muted); }
 .dev-v { flex: 1; word-break: break-word; }
+.dev-kind { margin-top: 2px; font-size: 12px; font-weight: 600; color: var(--g-ssid); }
 .cap-keys { margin: 14px 0; }
 .cap-keys-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .cap-keys-add { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
