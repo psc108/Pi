@@ -233,6 +233,7 @@ class Helper:
                 "capture_stop": self._op_capture_stop,
                 "capture_delete": self._op_capture_delete,
                 "capture_analyze": self._op_capture_analyze,
+                "capture_inspect": self._op_capture_inspect,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -719,6 +720,9 @@ class Helper:
         capture = self._capture()
         with self._lock():
             return capture.analyze(request.get("name"))
+
+    def _op_capture_inspect(self, request: dict[str, Any]) -> dict[str, Any]:
+        return self._capture().inspect(request)
 
     # ------------------------------------------------------------ write path
 

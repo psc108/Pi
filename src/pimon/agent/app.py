@@ -112,6 +112,14 @@ class CaptureAnalyzeRequest(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
 
 
+class CaptureInspectRequest(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
+    packet: int | None = Field(default=None, ge=1, le=10_000_000)
+    offset: int = Field(default=1, ge=1, le=10_000_000)
+    limit: int = Field(default=200, ge=1, le=1000)
+    filter: str | None = Field(default=None, max_length=200)
+
+
 class DeployRequest(BaseModel):
     target_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
@@ -386,6 +394,19 @@ def create_app(
     def capture_analyze(body: CaptureAnalyzeRequest) -> Any:
         log.info("capture: analyze %s", body.name)
         return call({"op": "capture_analyze", "name": body.name})
+
+    @app.post("/api/v1/capture/inspect", dependencies=admin)
+    def capture_inspect(body: CaptureInspectRequest) -> Any:
+        return call(
+            {
+                "op": "capture_inspect",
+                "name": body.name,
+                "packet": body.packet,
+                "offset": body.offset,
+                "limit": body.limit,
+                "filter": body.filter,
+            }
+        )
 
     @app.get("/api/v1/capture/files/{name}", dependencies=admin)
     def capture_file(name: Annotated[str, Path(pattern=_PCAP_PATTERN)]) -> Any:

@@ -44,10 +44,35 @@ _FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng|hc22000)$
 _CAPTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
 _EXTS = ("pcap", "pcapng", "hc22000")
 _PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# A tshark display filter the inspector will accept: printable, one line,
+# bounded. It is passed as an argv element (no shell), so this only keeps
+# input sane and lets tshark reject anything it cannot parse.
+_FILTER_RE = re.compile(r"^[-0-9A-Za-z_.:/ ()\"'!=<>&|~^+*\[\]]{1,200}$")
+# tshark's own summary columns, so the list reads like its default output and
+# works for any link type (802.11 monitor frames, Ethernet, …).
+_INSPECT_FIELDS = (
+    "frame.number",
+    "frame.time_relative",
+    "_ws.col.Source",
+    "_ws.col.Destination",
+    "_ws.col.Protocol",
+    "frame.len",
+    "_ws.col.Info",
+)
+# Cap how many summary rows we read from one file, to bound memory/time on a
+# long capture; the inspector pages within this and says when it is hit.
+_INSPECT_MAX = 50000
 
 
 def _now() -> float:
     return time.time()
+
+
+def _as_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 class CaptureController:
@@ -140,6 +165,7 @@ class CaptureController:
             "configured": True,
             "can_capture": any(tools.values()),
             "can_analyze": bool(self._which("hcxpcapngtool")),
+            "can_inspect": bool(self._which("tshark")),
             "tools": tools,
             "running": running,
             "capture": (claim or None) if claim else None,
@@ -355,6 +381,103 @@ class CaptureController:
             "produced": out.name if found else None,
             "found": found,
             "summary": summary.strip()[-8000:],
+        }
+
+    def inspect(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Read a saved capture with tshark: a paged packet list (who talks to
+        whom, timing — propagation), or one packet's full dissection and hex
+        (content). Read-only on the file; tshark transmits nothing."""
+        name = request.get("name")
+        if not isinstance(name, str) or not _CAPTURE_RE.match(name):
+            raise HelperError("invalid", "inspection needs a .pcap or .pcapng capture")
+        tool = self._which("tshark")
+        if not tool:
+            raise HelperError(
+                "failed",
+                "tshark is not installed; add it from the Wireless tools card first",
+            )
+        src = self.cfg.out_dir / name
+        if not src.is_file():
+            raise HelperError("not_found", "no such capture file")
+        dfilter = request.get("filter")
+        if dfilter is not None and (
+            not isinstance(dfilter, str) or not _FILTER_RE.match(dfilter)
+        ):
+            raise HelperError("invalid", "that display filter is not allowed")
+
+        packet = request.get("packet")
+        if packet is not None:
+            return self._inspect_one(tool, src, name, packet)
+        return self._inspect_list(tool, src, name, dfilter, request)
+
+    def _inspect_one(
+        self, tool: str, src: Path, name: str, packet: Any
+    ) -> dict[str, Any]:
+        if not isinstance(packet, int) or not 1 <= packet <= 10_000_000:
+            raise HelperError("invalid", "packet must be a frame number")
+        cmd = [
+            tool, "-r", str(src), "-n", "-o", "nameres.mac_name:false",
+            "-Y", f"frame.number=={packet}", "-V", "-x",
+        ]  # fmt: skip
+        proc = self._run(cmd, 60.0)
+        text = (proc.stdout or "").strip()
+        if proc.returncode != 0 and not text:
+            raise HelperError(
+                "failed", "tshark could not read that packet",
+                {"output": (proc.stderr or "").strip()[-4000:] or "(no output)"},
+            )  # fmt: skip
+        if not text:
+            raise HelperError("not_found", "no such packet in this capture")
+        return {"mode": "detail", "name": name, "packet": packet, "text": text[:200000]}
+
+    def _inspect_list(
+        self, tool: str, src: Path, name: str, dfilter: str | None, req: dict[str, Any]
+    ) -> dict[str, Any]:
+        offset = max(1, _as_int(req.get("offset"), 1))
+        limit = min(1000, max(1, _as_int(req.get("limit"), 200)))
+        cmd = [tool, "-r", str(src), "-n", "-o", "nameres.mac_name:false"]
+        if dfilter:
+            cmd += ["-Y", dfilter]
+        cmd += ["-T", "fields", "-E", "separator=\t"]
+        for field in _INSPECT_FIELDS:
+            cmd += ["-e", field]
+        proc = self._run(cmd, 120.0)
+        if proc.returncode != 0 and not proc.stdout:
+            raise HelperError(
+                "failed", "tshark could not read that capture",
+                {"output": (proc.stderr or "").strip()[-4000:] or "(no output)"},
+            )  # fmt: skip
+        rows = [ln for ln in (proc.stdout or "").splitlines() if ln]
+        truncated = len(rows) > _INSPECT_MAX
+        rows = rows[:_INSPECT_MAX]
+        total = len(rows)
+        window = rows[offset - 1 : offset - 1 + limit]
+        packets = [self._row(ln) for ln in window]
+        return {
+            "mode": "list",
+            "name": name,
+            "filter": dfilter,
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "truncated": truncated,
+            "packets": packets,
+        }
+
+    @staticmethod
+    def _row(line: str) -> dict[str, Any]:
+        # maxsplit keeps any stray tab inside the Info column intact.
+        parts = line.split("\t", len(_INSPECT_FIELDS) - 1)
+        parts += [""] * (len(_INSPECT_FIELDS) - len(parts))
+        no, trel, src, dst, proto, length, info = parts
+        return {
+            "no": _as_int(no, 0),
+            "time": trel,
+            "src": src,
+            "dst": dst,
+            "proto": proto,
+            "len": _as_int(length, 0),
+            "info": info,
         }
 
     def file_path(self, name: str) -> Path:

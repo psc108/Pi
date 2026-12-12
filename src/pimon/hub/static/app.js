@@ -4057,6 +4057,88 @@ function setCapResult(kind, msg, extra) {
   el.innerHTML = esc(msg) + (extra ? `<pre class="mono out">${esc(typeof extra === "string" ? extra : JSON.stringify(extra, null, 1))}</pre>` : "");
 }
 
+// ---- Packet inspector: tshark-dissected view of a saved capture ----------
+
+function openInspector(node, name) {
+  if (cap.insp && cap.insp.name === name) { cap.insp = null; renderInspect(node); return; }
+  cap.insp = { name, offset: 1, limit: 200, filter: "", list: null, detail: null, busy: false, err: null };
+  renderInspect(node);
+  inspectList(node);
+}
+
+async function inspectCall(node, body) {
+  return apiSend("POST", `/api/nodes/${enc(node)}/capture/inspect`, { name: cap.insp.name, ...body });
+}
+
+async function inspectList(node) {
+  const i = cap.insp; if (!i) return;
+  i.busy = true; i.detail = null; i.err = null; renderInspect(node);
+  try {
+    i.list = await inspectCall(node, { offset: i.offset, limit: i.limit, filter: i.filter || null });
+  } catch (err) {
+    i.err = err.message; i.list = null;
+  } finally {
+    i.busy = false; renderInspect(node);
+  }
+}
+
+async function inspectPacket(node, no) {
+  const i = cap.insp; if (!i) return;
+  i.busy = true; i.err = null; renderInspect(node);
+  try {
+    i.detail = await inspectCall(node, { packet: no });
+  } catch (err) {
+    i.err = err.message; i.detail = null;
+  } finally {
+    i.busy = false; renderInspect(node);
+  }
+}
+
+function renderInspect(node) {
+  const el = $("#cap-root .cap-inspect");
+  if (!el) return;
+  const i = cap.insp;
+  if (!i) { el.innerHTML = ""; return; }
+  const l = i.list;
+  const pageInfo = l ? `${l.offset}–${Math.min(l.offset + l.limit - 1, l.total)} of ${l.total}${l.truncated ? "+" : ""}` : "";
+  el.innerHTML = `<div class="insp">
+    <div class="insp-head">
+      <h3>Inspect · <span class="mono">${esc(i.name)}</span></h3>
+      <span class="spacer"></span>
+      <button type="button" class="btn insp-close">Close</button>
+    </div>
+    <form class="insp-filter" onsubmit="return false">
+      <label>Display filter <input name="filter" placeholder="e.g. wlan.fc.type_subtype==0x08 or eapol or arp" value="${esc(i.filter)}" ${i.busy ? "disabled" : ""}></label>
+      <button type="button" class="btn insp-apply" ${i.busy ? "disabled" : ""}>Apply</button>
+      ${i.filter ? `<button type="button" class="btn insp-clear" ${i.busy ? "disabled" : ""}>Clear</button>` : ""}
+    </form>
+    ${i.err ? `<div class="svc-result critical">${esc(i.err)}</div>` : ""}
+    ${l ? `<div class="insp-pager">
+      <button type="button" class="btn insp-prev" ${l.offset <= 1 || i.busy ? "disabled" : ""}>← Prev</button>
+      <span class="muted">${pageInfo}</span>
+      <button type="button" class="btn insp-next" ${l.offset + l.limit > l.total || i.busy ? "disabled" : ""}>Next →</button>
+      ${l.truncated ? `<span class="muted">· first ${l.total} frames only</span>` : ""}
+    </div>
+    ${l.packets.length ? `<table class="insp-table"><thead><tr><th>#</th><th>Time</th><th>Source</th><th>Destination</th><th>Proto</th><th>Len</th><th>Info</th></tr></thead><tbody>${l.packets.map((p) => `
+      <tr class="insp-row${i.detail && i.detail.packet === p.no ? " sel" : ""}" data-no="${p.no}">
+        <td class="mono">${p.no}</td><td class="mono">${esc(p.time)}</td>
+        <td class="mono">${esc(p.src)}</td><td class="mono">${esc(p.dst)}</td>
+        <td>${esc(p.proto)}</td><td class="mono">${p.len}</td><td class="insp-info">${esc(p.info)}</td>
+      </tr>`).join("")}</tbody></table>` : `<p class="muted">No packets match.</p>`}` : (i.busy ? `<p class="muted">Reading…</p>` : "")}
+    ${i.detail ? `<div class="insp-detail"><h4>Packet ${i.detail.packet}</h4><pre class="mono out">${esc(i.detail.text)}</pre></div>` : ""}
+  </div>`;
+  el.querySelector(".insp-close").onclick = () => { cap.insp = null; renderInspect(node); };
+  const apply = () => { i.filter = el.querySelector("[name=filter]").value.trim(); i.offset = 1; inspectList(node); };
+  el.querySelector(".insp-apply").onclick = apply;
+  el.querySelector("[name=filter]").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); apply(); } });
+  el.querySelector(".insp-clear")?.addEventListener("click", () => { i.filter = ""; i.offset = 1; inspectList(node); });
+  el.querySelector(".insp-prev")?.addEventListener("click", () => { i.offset = Math.max(1, i.offset - i.limit); inspectList(node); });
+  el.querySelector(".insp-next")?.addEventListener("click", () => { i.offset = i.offset + i.limit; inspectList(node); });
+  el.querySelector(".insp-table")?.addEventListener("click", (ev) => {
+    const row = ev.target.closest(".insp-row"); if (row && !i.busy) inspectPacket(node, Number(row.dataset.no));
+  });
+}
+
 function ensureCaptureLayout(node) {
   if ($("#cap-root")?.dataset.node === node) return;
   view.innerHTML = `<div id="cap-root" data-node="${esc(node)}">
@@ -4077,9 +4159,10 @@ function ensureCaptureLayout(node) {
       </form>
       <h3>Capture files</h3>
       <div class="cap-files"></div>
+      <div class="cap-inspect"></div>
     </section>
   </div>`;
-  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false });
+  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null });
   const root = $("#cap-root");
   root.querySelector(".cap-start").addEventListener("click", () => confirmCapture(root, node));
   root.querySelector(".cap-stop").addEventListener("click", () => {
@@ -4095,6 +4178,8 @@ function ensureCaptureLayout(node) {
     if (dl) { downloadCapture(node, dl.dataset.dl, dl); return; }
     const an = ev.target.closest("button[data-analyze]");
     if (an) { if (!cap.busy) captureCall(node, "analyze", { name: an.dataset.analyze }); return; }
+    const ins = ev.target.closest("button[data-inspect]");
+    if (ins) { openInspector(node, ins.dataset.inspect); return; }
     const del = ev.target.closest("button[data-del]");
     if (!del || cap.busy) return;
     const name = del.dataset.del;
@@ -4171,11 +4256,14 @@ async function renderCapturePage(node) {
         <td><span class="mono">${esc(f.name)}</span>${f.kind === "hashes" ? ' <span class="chip">hashcat</span>' : ""}</td>
         <td class="muted">${fmtBytes(f.size)}</td>
         <td class="muted">${esc(new Date(f.mtime * 1000).toLocaleString())}</td>
-        <td class="wt-act">${f.kind === "capture" && st.can_analyze ? `<button type="button" class="btn admin-only" data-analyze="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Analyze</button>` : ""}
+        <td class="wt-act">${f.kind === "capture" && st.can_inspect ? `<button type="button" class="btn admin-only" data-inspect="${esc(f.name)}">Inspect</button>` : ""}
+          ${f.kind === "capture" && st.can_analyze ? `<button type="button" class="btn admin-only" data-analyze="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Analyze</button>` : ""}
           <button type="button" class="btn" data-dl="${esc(f.name)}">Download</button>
           <button type="button" class="btn danger admin-only" data-del="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Delete</button></td>
       </tr>`).join("")}</tbody></table>` : `<p class="muted">No capture files yet.</p>`}
     ${(st.files || []).some((f) => f.kind === "capture") && !st.can_analyze ? `<p class="muted">Install <b>hcxtools</b> from the <a href="#/node/${enc(node)}/wtools">Wireless tools</a> card to extract handshakes/PMKIDs from a capture into a hashcat-ready file.</p>` : ""}`;
+  // The inspector lives in a sibling element and renders itself on open and on
+  // each action, so poll-driven re-renders here leave it (and any typing) be.
   pollInterval = st.running ? 3000 : 5000;
 }
 

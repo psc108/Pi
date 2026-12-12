@@ -301,3 +301,101 @@ def test_analyze_rejects_non_capture_and_download_allows_hashes(
     c.cfg.out_dir.mkdir(parents=True)
     (c.cfg.out_dir / "x.hc22000").write_text("WPA*02")
     assert c.file_path("x.hc22000").name == "x.hc22000"
+
+
+def _inspect_ctl(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd], run
+) -> CaptureController:
+    c, _wifi, _fake = ctl
+    c.cfg.out_dir.mkdir(parents=True)
+    (c.cfg.out_dir / "cap.pcap").write_bytes(b"\xd4\xc3\xb2\xa1")
+    c._run = run
+    c._which = lambda n: "/usr/bin/tshark" if n == "tshark" else None
+    return c
+
+
+def test_status_reports_inspect_capability(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    assert c.status()["can_inspect"] is False
+    c._which = lambda n: "/usr/bin/tshark" if n == "tshark" else None
+    assert c.status()["can_inspect"] is True
+
+
+def test_inspect_list_pages_and_parses(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    lines = "\n".join(
+        f"{n}\t0.00{n}\t10.0.0.{n}\t10.0.0.9\tTCP\t66\tinfo {n}" for n in range(1, 6)
+    )
+
+    def run(cmd, timeout):
+        assert "-T" in cmd and "fields" in cmd
+        return subprocess.CompletedProcess(cmd, 0, lines + "\n", "")
+
+    c = _inspect_ctl(ctl, run)
+    out = c.inspect({"name": "cap.pcap", "offset": 2, "limit": 2})
+    assert out["mode"] == "list" and out["total"] == 5 and out["truncated"] is False
+    assert [p["no"] for p in out["packets"]] == [2, 3]
+    assert out["packets"][0]["proto"] == "TCP" and out["packets"][0]["info"] == "info 2"
+    assert out["packets"][0]["len"] == 66
+
+
+def test_inspect_detail_runs_V_and_x(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    def run(cmd, timeout):
+        assert "-V" in cmd and "-x" in cmd and "frame.number==3" in cmd
+        return subprocess.CompletedProcess(cmd, 0, "Frame 3: ...\n0000  00 11\n", "")
+
+    c = _inspect_ctl(ctl, run)
+    out = c.inspect({"name": "cap.pcap", "packet": 3})
+    assert out["mode"] == "detail" and out["packet"] == 3
+    assert "Frame 3" in out["text"]
+
+
+def test_inspect_detail_missing_packet_is_not_found(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c = _inspect_ctl(ctl, lambda cmd, t: subprocess.CompletedProcess(cmd, 0, "", ""))
+    with pytest.raises(HelperError) as e:
+        c.inspect({"name": "cap.pcap", "packet": 99})
+    assert e.value.code == "not_found"
+
+
+def test_inspect_passes_and_rejects_filters(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    seen: list[list[str]] = []
+
+    def run(cmd, timeout):
+        seen.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    c = _inspect_ctl(ctl, run)
+    c.inspect({"name": "cap.pcap", "filter": "eapol || arp"})
+    assert "-Y" in seen[0] and "eapol || arp" in seen[0]
+    with pytest.raises(HelperError) as e:
+        c.inspect({"name": "cap.pcap", "filter": "foo; rm -rf /"})
+    assert e.value.code == "invalid"
+
+
+def test_inspect_needs_tshark(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    c.cfg.out_dir.mkdir(parents=True)
+    (c.cfg.out_dir / "cap.pcap").write_bytes(b"x")
+    with pytest.raises(HelperError) as e:
+        c.inspect({"name": "cap.pcap"})
+    assert e.value.code == "failed" and "tshark" in e.value.message
+
+
+def test_inspect_rejects_hashes_file(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    c._which = lambda n: "/usr/bin/tshark" if n == "tshark" else None
+    with pytest.raises(HelperError):
+        c.inspect({"name": "cap.hc22000"})

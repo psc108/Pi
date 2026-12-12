@@ -104,6 +104,14 @@ class CaptureAnalyzeBody(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
 
 
+class CaptureInspectBody(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
+    packet: int | None = Field(default=None, ge=1, le=10_000_000)
+    offset: int = Field(default=1, ge=1, le=10_000_000)
+    limit: int = Field(default=200, ge=1, le=1000)
+    filter: str | None = Field(default=None, max_length=200)
+
+
 def wifi_label(body: WifiApplyBody) -> str:
     """Audit text for a Wi-Fi change: roles and networks, never passphrases."""
     parts = []
@@ -604,6 +612,19 @@ def create_router(
             request, name, "capture", f"analyze {body.name}", state, "POST",
             "/capture/analyze", {"name": body.name},
         )  # fmt: skip
+
+    @router.post("/nodes/{name}/capture/inspect", dependencies=mutating)
+    async def capture_inspect(
+        request: Request, name: str, body: CaptureInspectBody
+    ) -> Any:
+        # Read-only on the capture, so not audited (a packet click would spam
+        # the log); still admin + CSRF, since packet contents are sensitive.
+        return await control.call(
+            control.node(name),
+            "POST",
+            "/capture/inspect",
+            body.model_dump(),
+        )
 
     @router.get("/nodes/{name}/capture/files/{fname}")
     async def capture_file(

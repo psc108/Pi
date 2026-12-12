@@ -919,6 +919,21 @@ it only reads a capture you already took; it transmits nothing. Take the
 (Live PMKID/handshake capture with hcxdumptool is deliberately not wired in;
 when it is, it drops a `.pcapng` here that the same Analyze step converts.)
 
+**Inspecting packets.** With **tshark** installed, each capture gets an
+**Inspect** button that dissects the saved file on the Pi (no download needed):
+
+- a **paged packet list** — frame number, relative time, source, destination,
+  protocol, length and summary info, so you can see propagation (who talks to
+  whom, and when);
+- a **display-filter** box using tshark/Wireshark syntax (e.g.
+  `wlan.fc.type_subtype==0x08` for beacons, `eapol`, `arp`, `ip.addr==…`);
+- click any packet for its **full dissection and hex** (content) — tshark
+  `-V -x` on that one frame.
+
+It is read-only on the capture and transmits nothing; it is admin-gated, since
+packet contents are sensitive. The list reads at most the first 50,000 frames of
+a very long capture and says so when that cap is hit.
+
 ### Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -973,8 +988,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wtools`, `POST /api/v1/wtools/install` (`{"tools":[…]}`), `POST /api/v1/wtools/remove` | admin token |
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
-| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `GET /api/v1/capture/files/{name}` | admin token |
-| hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file or change; `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `GET /api/v1/capture/files/{name}` | admin token |
+| hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets or change; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |

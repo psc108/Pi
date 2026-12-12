@@ -363,3 +363,22 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .wt-act { text-align: right; white-space: nowrap; }
 .chip { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); vertical-align: middle; }
 .wt-job, .wt-notes { margin-top: 12px; }
+
+/* Packet inspector */
+.insp { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
+.insp-head { display: flex; align-items: center; gap: 8px; }
+.insp-head h3 { margin: 0; }
+.insp-filter { display: flex; align-items: flex-end; gap: 8px; margin: 10px 0; flex-wrap: wrap; }
+.insp-filter label { flex: 1; min-width: 240px; }
+.insp-filter input { width: 100%; font-family: ui-monospace, monospace; }
+.insp-pager { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+.insp-table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 13px; }
+.insp-table th { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); color: var(--muted); font-weight: 600; }
+.insp-table td { padding: 5px 8px; border-top: 1px solid var(--border); vertical-align: top; }
+.insp-row { cursor: pointer; }
+.insp-row:hover { background: var(--surface-0); }
+.insp-row.sel { background: var(--surface-1, var(--surface-0)); outline: 1px solid var(--accent, var(--border)); }
+.insp-info { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.insp-detail { margin-top: 12px; }
+.insp-detail h4 { margin: 0 0 4px; }
+.insp-detail pre.out { max-height: 420px; }
