@@ -664,6 +664,14 @@ def create_router(
             control.node(name), "POST", "/capture/devices", {"name": body.name}
         )
 
+    @router.post("/nodes/{name}/capture/auth", dependencies=mutating)
+    async def capture_auth(
+        request: Request, name: str, body: CaptureAnalyzeBody
+    ) -> Any:
+        return await control.call(
+            control.node(name), "POST", "/capture/auth", {"name": body.name}
+        )
+
     @router.get("/nodes/{name}/capture/keys")
     async def capture_keys(name: str) -> Any:
         # Admin-gated as a GET (see hub/auth); returns SSIDs only, never keys.

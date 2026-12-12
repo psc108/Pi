@@ -42,6 +42,7 @@ READ_ONLY_OPS = frozenset(
         "capture_inspect",
         "capture_graph",
         "capture_devices",
+        "capture_auth",
         "capture_keys_list",
     }
 )

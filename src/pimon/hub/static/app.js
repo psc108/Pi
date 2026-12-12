@@ -4203,6 +4203,8 @@ async function openMap(node, name) {
 
 let liveTimer = null;
 function stopLiveMap() { if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; } }
+let authTimer = null;
+function stopAuthMonitor() { if (authTimer) { clearTimeout(authTimer); authTimer = null; } }
 function closeMap(node) { stopLiveMap(); cap.map = null; renderMap(node); }
 
 async function openLiveMap(node) {
@@ -4585,6 +4587,80 @@ async function keysRemove(node, ssid) {
 
 // ---- Devices: what the captured stations/APs claim to be -----------------
 
+// ---- Auth events: the join sequence (auth/assoc/EAPOL), live-monitorable ---
+
+async function openAuth(node, name) {
+  if (cap.auth && cap.auth.name === name) { stopAuthMonitor(); cap.auth = null; renderAuth(node); return; }
+  stopAuthMonitor();
+  cap.auth = { name, data: null, busy: true, err: null, live: false };
+  renderAuth(node);
+  authFetch(node, true);
+}
+
+async function authFetch(node, first) {
+  const a = cap.auth; if (!a) return;
+  if (first) { a.busy = true; renderAuth(node); }
+  try {
+    a.data = await apiSend("POST", `/api/nodes/${enc(node)}/capture/auth`, { name: a.name });
+    a.err = null;
+  } catch (err) {
+    a.err = err.message; if (first) a.data = null;
+  } finally {
+    if (cap.auth !== a) return;  // closed/replaced while we were fetching
+    a.busy = false;
+    // Live monitor: keep refreshing while this is the file still recording.
+    const st = cap.status;
+    a.live = !!(st && st.running && st.capture && st.capture.file === a.name && !a.err);
+    renderAuth(node);
+    stopAuthMonitor();
+    if (a.live) authTimer = setTimeout(() => authFetch(node, false), 4000);
+  }
+}
+
+function authKindTag(k) {
+  const cls = /Deauth|Disassoc/.test(k) ? "deauth" : /EAPOL/.test(k) ? "eapol" : /Auth/.test(k) ? "auth" : "assoc";
+  return `<span class="auth-k ${cls}">${esc(k)}</span>`;
+}
+
+function authShowFrame(node, name, no) {
+  if (!(cap.insp && cap.insp.name === name)) cap.insp = { name, offset: 1, limit: 200, filter: "", list: null, detail: null, busy: false, err: null };
+  renderInspect(node);
+  inspectPacket(node, no);
+  $("#cap-root .cap-inspect")?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function renderAuth(node) {
+  const el = $("#cap-root .cap-auth");
+  if (!el) return;
+  const a = cap.auth;
+  if (!a) { el.innerHTML = ""; stopAuthMonitor(); return; }
+  const head = `<div class="gmap-head"><h3>Auth events · <span class="mono">${esc(a.name)}</span>${a.live ? ' <span class="chip live">● monitoring</span>' : ""}</h3><span class="spacer"></span><button type="button" class="btn auth-refresh" ${a.busy ? "disabled" : ""}>Refresh</button><button type="button" class="btn auth-close">Close</button></div>`;
+  if (a.busy && !a.data) { el.innerHTML = `<div class="gmap">${head}<p class="muted">Reading auth / handshake frames…</p></div>`; wireAuth(node, el); return; }
+  if (a.err && !a.data) { el.innerHTML = `<div class="gmap">${head}<div class="svc-result critical">${esc(a.err)}</div></div>`; wireAuth(node, el); return; }
+  const d = a.data || { events: [], count: 0 };
+  const rows = d.events.map((e) => `<tr class="auth-row" data-no="${e.no}">
+      <td class="mono">${e.no}</td><td class="mono">${esc(e.time)}</td>
+      <td>${authKindTag(e.kind)}</td>
+      <td class="mono">${esc(e.sta || "—")}</td><td class="mono">${esc(e.ap || "—")}</td>
+      <td>${esc(e.ssid || "")}</td><td class="mono">${e.channel ?? "—"}</td>
+    </tr>`).join("");
+  el.innerHTML = `<div class="gmap">${head}
+    <div class="info-box">These are the join frames <b>on the capture's channel only</b>. A device's authentication shows up only if we were listening on its AP's channel at that moment — use <b>Scan channels</b> to find the AP's channel, capture there, then toggle the device's Wi-Fi. EAPOL M1–M4 is the WPA 4-way handshake.</div>
+    <div class="gmap-meta muted">${d.count} event${d.count === 1 ? "" : "s"}${d.truncated ? ` (first ${d.count} shown)` : ""} · click a row for its frame${a.live ? " · refreshing every 4s" : ""}</div>
+    ${d.events.length ? `<table class="wt-table auth-table"><thead><tr><th>#</th><th>Time</th><th>Event</th><th>Station</th><th>AP (BSSID)</th><th>SSID</th><th>Ch</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No authentication, (re)association, deauth or EAPOL frames${a.live ? " yet" : ""} in this capture.</p>`}
+  </div>`;
+  wireAuth(node, el);
+}
+
+function wireAuth(node, el) {
+  el.querySelector(".auth-close").onclick = () => { stopAuthMonitor(); cap.auth = null; renderAuth(node); };
+  el.querySelector(".auth-refresh").onclick = () => { if (!cap.auth?.busy) authFetch(node, true); };
+  el.querySelector(".auth-table tbody")?.addEventListener("click", (ev) => {
+    const row = ev.target.closest(".auth-row");
+    if (row && cap.auth) authShowFrame(node, cap.auth.name, Number(row.dataset.no));
+  });
+}
+
 async function openDevices(node, name) {
   if (cap.devs && cap.devs.name === name) { cap.devs = null; renderDevices(node); return; }
   cap.devs = { name, data: null, busy: true, err: null, open: new Set(), probe: null };
@@ -4773,12 +4849,13 @@ function ensureCaptureLayout(node) {
       </div>
       <h3>Capture files</h3>
       <div class="cap-files"></div>
+      <div class="cap-auth"></div>
       <div class="cap-devices"></div>
       <div class="cap-map"></div>
       <div class="cap-inspect"></div>
     </section>
   </div>`;
-  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null, map: null, devs: null, chanCounts: null });
+  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null, map: null, devs: null, auth: null, chanCounts: null });
   const root = $("#cap-root");
   root.querySelector(".cap-start").addEventListener("click", () => confirmCapture(root, node));
   root.querySelector(".cap-scan").addEventListener("click", () => scanChannels(root, node));
@@ -4808,6 +4885,8 @@ function ensureCaptureLayout(node) {
     if (mp) { openMap(node, mp.dataset.map); return; }
     const ins = ev.target.closest("button[data-inspect]");
     if (ins) { openInspector(node, ins.dataset.inspect); return; }
+    const au = ev.target.closest("button[data-auth]");
+    if (au) { openAuth(node, au.dataset.auth); return; }
     const del = ev.target.closest("button[data-del]");
     if (!del || cap.busy) return;
     const name = del.dataset.del;
@@ -4985,7 +5064,7 @@ async function renderCapturePage(node) {
   }
 
   const cur = st.capture;
-  root.querySelector(".cap-files").innerHTML = `${cur && st.running ? `<div class="info-box">${badge("warning", "Recording")} <span class="mono">${esc(cur.file)}</span> · ${esc(cur.tool)} on ${esc(cur.interface)} ch ${esc(String(cur.channel))}</div>` : ""}
+  root.querySelector(".cap-files").innerHTML = `${cur && st.running ? `<div class="info-box">${badge("warning", "Recording")} <span class="mono">${esc(cur.file)}</span> · ${esc(cur.tool)} on ${esc(cur.interface)} ch ${esc(String(cur.channel))} ${st.can_inspect ? `<button type="button" class="btn admin-only" data-auth="${esc(cur.file)}">Auth monitor</button>` : ""}</div>` : ""}
     ${(st.files || []).length ? `<table class="wt-table"><tbody>${st.files.map((f) => `
       <tr>
         <td><span class="mono">${esc(f.name)}</span>${f.kind === "hashes" ? ' <span class="chip">hashcat</span>' : ""}</td>
@@ -4993,6 +5072,7 @@ async function renderCapturePage(node) {
         <td class="muted">${esc(new Date(f.mtime * 1000).toLocaleString())}</td>
         <td class="wt-act">${f.kind === "capture" && st.can_inspect ? `<button type="button" class="btn admin-only" data-devices="${esc(f.name)}">Devices</button>` : ""}
           ${f.kind === "capture" && st.can_map ? `<button type="button" class="btn admin-only" data-map="${esc(f.name)}">Map</button>` : ""}
+          ${f.kind === "capture" && st.can_inspect ? `<button type="button" class="btn admin-only" data-auth="${esc(f.name)}">Auth</button>` : ""}
           ${f.kind === "capture" && st.can_inspect ? `<button type="button" class="btn admin-only" data-inspect="${esc(f.name)}">Inspect</button>` : ""}
           ${f.kind === "capture" && st.can_analyze ? `<button type="button" class="btn admin-only" data-analyze="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Analyze</button>` : ""}
           <button type="button" class="btn" data-dl="${esc(f.name)}">Download</button>

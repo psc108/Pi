@@ -238,6 +238,7 @@ class Helper:
                 "capture_inspect": self._op_capture_inspect,
                 "capture_graph": self._op_capture_graph,
                 "capture_devices": self._op_capture_devices,
+                "capture_auth": self._op_capture_auth,
                 "capture_keys_list": self._op_capture_keys_list,
                 "capture_keys_add": self._op_capture_keys_add,
                 "capture_keys_remove": self._op_capture_keys_remove,
@@ -744,6 +745,9 @@ class Helper:
 
     def _op_capture_devices(self, request: dict[str, Any]) -> dict[str, Any]:
         return self._capture().devices(request.get("name"))
+
+    def _op_capture_auth(self, request: dict[str, Any]) -> dict[str, Any]:
+        return self._capture().auth(request.get("name"))
 
     def _op_capture_keys_list(self, _: dict[str, Any]) -> dict[str, Any]:
         return self._capture().keys_list()

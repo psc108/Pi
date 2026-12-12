@@ -100,6 +100,38 @@ _DEVICE_FIELDS = (
     "http.user_agent",
     "http.server",
 )
+# Fields for the auth/handshake hunter: the join sequence (auth, association,
+# reassociation, deauth/disassoc) and the EAPOL 4-way handshake, with the
+# channel so you can see *where* (which channel/AP) a device authenticates.
+_AUTH_FIELDS = (
+    "frame.number",
+    "frame.time_relative",
+    "wlan.fc.type_subtype",
+    "wlan.sa",
+    "wlan.da",
+    "wlan.bssid",
+    "wlan.ssid",
+    "wlan_radio.channel",
+    "eapol.keydes.key_info",
+)
+# Management subtype → human label. EAPOL is handled separately.
+_AUTH_SUBTYPES = {
+    0x00: "Assoc request",
+    0x01: "Assoc response",
+    0x02: "Reassoc request",
+    0x03: "Reassoc response",
+    0x0A: "Disassoc",
+    0x0B: "Authentication",
+    0x0C: "Deauth",
+}
+# tshark display filter: the management join frames plus EAPOL key frames.
+_AUTH_FILTER = (
+    "wlan.fc.type_subtype==0x00 || wlan.fc.type_subtype==0x01 || "
+    "wlan.fc.type_subtype==0x02 || wlan.fc.type_subtype==0x03 || "
+    "wlan.fc.type_subtype==0x0a || wlan.fc.type_subtype==0x0b || "
+    "wlan.fc.type_subtype==0x0c || eapol"
+)
+_AUTH_MAX = 5000
 _GRAPH_MAX_NODES = 400
 _GRAPH_MAX_EDGES = 800
 # Addresses that are not a real peer to draw an edge to.
@@ -252,6 +284,31 @@ def _classify(d: dict[str, Any]) -> str:
             else "A device in setup / onboarding mode (broadcasting its own Wi-Fi)"
         )
     return kind
+
+
+def _eapol_msg(key_info: str) -> str:
+    """Which of the WPA 4-way handshake messages an EAPOL-Key frame is, from
+    its Key Information bits. Returns 'EAPOL M1'…'M4', or 'EAPOL key'."""
+    try:
+        ki = int(key_info, 0)
+    except (ValueError, TypeError):
+        return "EAPOL key"
+    pairwise = bool(ki & 0x0008)
+    install = bool(ki & 0x0040)
+    ack = bool(ki & 0x0080)
+    mic = bool(ki & 0x0100)
+    secure = bool(ki & 0x0200)
+    if not pairwise:
+        return "EAPOL (group key)"
+    if ack and not mic and not install:
+        return "EAPOL M1"
+    if mic and not ack and not install and not secure:
+        return "EAPOL M2"
+    if ack and mic and install:
+        return "EAPOL M3"
+    if mic and secure and not ack and not install:
+        return "EAPOL M4"
+    return "EAPOL key"
 
 
 def _as_rssi(value: str) -> int | None:
@@ -607,6 +664,79 @@ class CaptureController:
         if packet is not None:
             return self._inspect_one(tool, src, name, packet)
         return self._inspect_list(tool, src, name, dfilter, request)
+
+    def auth(self, name: Any) -> dict[str, Any]:
+        """Pull the join sequence out of a capture: authentication,
+        (re)association, deauth/disassoc and the EAPOL 4-way handshake — who,
+        which AP, which SSID and which channel. Read-only; transmits nothing.
+
+        Only frames on the capture's channel are here: a device's join appears
+        only if we were listening on its AP's channel when it happened."""
+        if not isinstance(name, str) or not _CAPTURE_RE.match(name):
+            raise HelperError("invalid", "auth view needs a .pcap or .pcapng capture")
+        tool = self._which("tshark")
+        if not tool:
+            raise HelperError(
+                "failed",
+                "tshark is not installed; add it from the Wireless tools card first",
+            )
+        src = self.cfg.out_dir / name
+        if not src.is_file():
+            raise HelperError("not_found", "no such capture file")
+        cmd = [tool, "-r", str(src), "-n", *self._decrypt_opts(),
+               "-Y", _AUTH_FILTER, "-T", "fields", "-E", "separator=\t",
+               "-E", "occurrence=f"]  # fmt: skip
+        for field in _AUTH_FIELDS:
+            cmd += ["-e", field]
+        proc = self._run(cmd, 120.0)
+        if proc.returncode != 0 and not proc.stdout:
+            raise HelperError(
+                "failed", "tshark could not read that capture",
+                {"output": (proc.stderr or "").strip()[-4000:] or "(no output)"},
+            )  # fmt: skip
+        return self._build_auth(name, proc.stdout or "")
+
+    def _build_auth(self, name: str, out: str) -> dict[str, Any]:
+        rows = [ln for ln in out.splitlines() if ln]
+        truncated = len(rows) > _AUTH_MAX
+        events = []
+        for line in rows[:_AUTH_MAX]:
+            f = line.split("\t")
+            f += [""] * (len(_AUTH_FIELDS) - len(f))
+            no, trel, sub, sa, da, bssid, ssid, chan, keyinfo = f[: len(_AUTH_FIELDS)]
+            try:
+                code = int(sub, 0) if sub else -1
+            except ValueError:
+                code = -1
+            if keyinfo:  # an EAPOL-Key frame (data frame carrying the handshake)
+                kind = _eapol_msg(keyinfo)
+            else:
+                kind = _AUTH_SUBTYPES.get(code, "Management")
+            sa, da, bssid = (
+                sa.strip().lower(),
+                da.strip().lower(),
+                bssid.strip().lower(),
+            )
+            # AP is the BSSID; the station is the other address in the exchange.
+            ap = bssid
+            sta = sa if sa and sa != bssid else da
+            events.append(
+                {
+                    "no": _as_int(no, 0),
+                    "time": trel.strip(),
+                    "kind": kind,
+                    "sta": sta,
+                    "ap": ap,
+                    "ssid": _decode_ssid(ssid),
+                    "channel": _as_int(chan, 0) or None,
+                }
+            )
+        return {
+            "name": name,
+            "count": len(events),
+            "truncated": truncated,
+            "events": events,
+        }
 
     def _inspect_one(
         self, tool: str, src: Path, name: str, packet: Any

@@ -420,6 +420,14 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .probe-sec h4 { margin: 0 0 4px; font-size: 13px; }
 .probe-dev { padding: 4px 0; border-top: 1px dashed var(--border); }
 .probe-dev:first-child { border-top: none; }
+.auth-table td { font-size: 13px; }
+.auth-row { cursor: pointer; }
+.auth-row:hover { background: var(--surface-0); }
+.auth-k { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px; color: #fff; white-space: nowrap; }
+.auth-k.auth { background: var(--g-ap); }
+.auth-k.assoc { background: var(--g-connected); }
+.auth-k.eapol { background: var(--g-self); }
+.auth-k.deauth { background: var(--g-deauth); }
 .cap-keys { margin: 14px 0; }
 .cap-keys-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .cap-keys-add { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }

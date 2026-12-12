@@ -428,6 +428,10 @@ def create_app(
     def capture_devices(body: CaptureAnalyzeRequest) -> Any:
         return call({"op": "capture_devices", "name": body.name})
 
+    @app.post("/api/v1/capture/auth", dependencies=admin)
+    def capture_auth(body: CaptureAnalyzeRequest) -> Any:
+        return call({"op": "capture_auth", "name": body.name})
+
     @app.get("/api/v1/capture/keys", dependencies=admin)
     def capture_keys() -> Any:
         return call({"op": "capture_keys_list"})

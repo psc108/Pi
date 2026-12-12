@@ -710,3 +710,63 @@ def test_decode_ssid_keeps_text_and_binary() -> None:
     # A hex-looking but non-printable SSID is kept as-is (bytes de ad be ef).
     assert _decode_ssid("deadbeef") == "deadbeef"
     assert _decode_ssid("48656c6c6f") == "Hello"  # printable → decoded
+
+
+def _auth_line(no, trel, sub, sa, da, bssid, ssid="", chan="", keyinfo=""):
+    return "\t".join((no, trel, sub, sa, da, bssid, ssid, chan, keyinfo))
+
+
+def test_auth_lists_join_sequence_and_eapol(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    sta, ap = "11:22:33:44:55:66", "f0:45:da:f0:d7:fd"
+    lines = (
+        "\n".join(
+            [
+                # authentication, assoc request, then the 4-way handshake (M1..M4)
+                _auth_line("10", "1.0", "0x000b", sta, ap, ap, chan="6"),
+                _auth_line("11", "1.1", "0x0000", sta, ap, ap, ssid="Home", chan="6"),
+                _auth_line(
+                    "20", "2.0", "0x0028", ap, sta, ap, chan="6", keyinfo="0x008a"
+                ),
+                _auth_line(
+                    "21", "2.1", "0x0028", sta, ap, ap, chan="6", keyinfo="0x010a"
+                ),
+                _auth_line(
+                    "22", "2.2", "0x0028", ap, sta, ap, chan="6", keyinfo="0x13ca"
+                ),
+                _auth_line(
+                    "23", "2.3", "0x0028", sta, ap, ap, chan="6", keyinfo="0x030a"
+                ),
+                _auth_line("30", "3.0", "0x000c", ap, sta, ap, chan="6"),  # deauth
+            ]
+        )
+        + "\n"
+    )
+    c = _inspect_ctl(ctl, lambda cmd, t: subprocess.CompletedProcess(cmd, 0, lines, ""))
+    d = c.auth("cap.pcap")
+    kinds = [e["kind"] for e in d["events"]]
+    assert kinds == [
+        "Authentication",
+        "Assoc request",
+        "EAPOL M1",
+        "EAPOL M2",
+        "EAPOL M3",
+        "EAPOL M4",
+        "Deauth",
+    ]
+    first = d["events"][0]
+    assert first["sta"] == sta and first["ap"] == ap and first["channel"] == 6
+    assert d["events"][1]["ssid"] == "Home"
+
+
+def test_auth_needs_tshark(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    c.cfg.out_dir.mkdir(parents=True)
+    (c.cfg.out_dir / "cap.pcap").write_bytes(b"x")
+    c._which = lambda _n: None
+    with pytest.raises(HelperError) as e:
+        c.auth("cap.pcap")
+    assert e.value.code == "failed" and "tshark" in e.value.message
