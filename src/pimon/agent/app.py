@@ -105,7 +105,10 @@ class WToolsRequest(BaseModel):
 class CaptureStartRequest(BaseModel):
     tool: Literal["tcpdump", "tshark"] = "tcpdump"
     radio: str = Field(pattern=r"^[0-9a-f]{12}$")
-    channel: int = Field(ge=1, le=233)
+    channel: int | None = Field(default=None, ge=1, le=233)
+    hop: bool = False
+    band: Literal["all", "2.4", "5"] = "all"
+    dwell_ms: int = Field(default=250, ge=100, le=2000)
 
 
 class CaptureDeleteRequest(BaseModel):
@@ -403,7 +406,8 @@ def create_app(
 
     @app.post("/api/v1/capture/start", dependencies=admin)
     def capture_start(body: CaptureStartRequest) -> Any:
-        log.info("capture: %s on %s ch %s", body.tool, body.radio, body.channel)
+        log.info("capture: %s on %s %s", body.tool, body.radio,
+                 f"hop {body.band}" if body.hop else f"ch {body.channel}")  # fmt: skip
         return call({"op": "capture_start", **body.model_dump()})
 
     @app.post("/api/v1/capture/stop", dependencies=admin)

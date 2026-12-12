@@ -904,6 +904,17 @@ transient unit (`pimon-capture.service`). Only one of Kismet or a capture owns
 monitor mode at a time; each refuses to start while the other holds the
 adapter, and the Wi-Fi card leaves a claimed radio alone.
 
+**Hop channels.** Tick **Hop channels** (and a band: 2.4, 5, or both) instead of
+picking one channel, and the capture **cycles the radio across every channel in
+that band** (~250 ms each) while it records — the way airodump/Kismet discover
+across the spectrum. This is how you find **where** something authenticates when
+you don't yet know its channel: hop, watch the **Auth monitor**, and the auth /
+EAPOL rows show which channel each join was on. The trade-off is dwell — a hop
+visits each channel only briefly, so a specific handshake *can* fall in a gap;
+once you know the channel (from the auth list or **Scan channels**), capture
+**locked to it** to reliably grab the full 4-way handshake. Hopping runs as a
+sibling unit (`pimon-caphop.service`) that stops with the capture.
+
 Pick the tool, a monitor-capable radio and a channel, and **Start**. With many
 channels to choose from, **Scan channels** runs a quick scan on the selected
 radio and labels each channel with the number of nearby access points, listing
@@ -1138,7 +1149,7 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install`, `GET …/kismet/graph` | viewer to read status; **admin** for the live map (device addresses); admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wtools`, `POST /api/v1/wtools/install` (`{"tools":[…]}`), `POST /api/v1/wtools/remove` | admin token |
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
-| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `POST /api/v1/capture/auth` (`{"name"}`), `GET /api/v1/capture/keys`, `POST /api/v1/capture/keys` (`{"ssid","passphrase"}`), `POST /api/v1/capture/keys/remove` (`{"ssid"}`), `GET /api/v1/capture/files/{name}` | admin token |
+| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"?,"hop"?,"band"?,"dwell_ms"?}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `POST /api/v1/capture/auth` (`{"name"}`), `GET /api/v1/capture/keys`, `POST /api/v1/capture/keys` (`{"ssid","passphrase"}`), `POST /api/v1/capture/keys/remove` (`{"ssid"}`), `GET /api/v1/capture/files/{name}` | admin token |
 | hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `POST …/capture/devices`, `POST …/capture/auth`, `GET …/capture/keys`, `POST …/capture/keys`, `POST …/capture/keys/remove`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map, read device identities, manage decryption keys or change; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `POST …/radios/{mac}/probe` (`{"ssid","bssid","force"}`), `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `POST …/radios/{mac}/probe`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change (probe is active and audited) |

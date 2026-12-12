@@ -36,6 +36,11 @@ log = logging.getLogger("pimon.helper.capture")
 
 Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
 UNIT = "pimon-capture.service"
+# A sibling transient unit that hops the monitor interface across channels
+# while the capture records, so a sweep catches activity on any channel.
+HOP_UNIT = "pimon-caphop.service"
+_HOP_BANDS = ("all", "2.4", "5")
+_HOP_DWELL_MS = (100, 2000, 250)  # min, max, default
 TOOLS = ("tcpdump", "tshark")
 _RADIO_RE = re.compile(r"^[0-9a-f]{12}$")
 # Files the card lists, downloads and deletes: raw captures and the
@@ -443,9 +448,6 @@ class CaptureController:
         rid = request.get("radio")
         if not isinstance(rid, str) or not _RADIO_RE.match(rid):
             raise HelperError("invalid", "radio must be its 12-hex-digit MAC address")
-        channel = request.get("channel")
-        if not isinstance(channel, int) or isinstance(channel, bool) or channel < 1:
-            raise HelperError("invalid", "a channel is needed to capture")
 
         if self._kismet_busy():
             raise HelperError(
@@ -454,6 +456,32 @@ class CaptureController:
         if self._active(UNIT) or self.claimed_radio():
             raise HelperError("conflict", "a capture is already running; stop it first")
         self._radio_can_monitor(rid)
+
+        hop = bool(request.get("hop"))
+        band = request.get("band", "all")
+        hop_channels: list[int] = []
+        dwell_ms = _HOP_DWELL_MS[2]
+        if hop:
+            if band not in _HOP_BANDS:
+                raise HelperError("invalid", "band must be all, 2.4 or 5")
+            hop_channels = self._hop_channels(rid, band)
+            if not hop_channels:
+                raise HelperError(
+                    "invalid", f"this radio has no usable channels in {band} GHz"
+                )
+            raw = request.get("dwell_ms", _HOP_DWELL_MS[2])
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                dwell_ms = max(_HOP_DWELL_MS[0], min(_HOP_DWELL_MS[1], raw))
+
+        channel = request.get("channel")
+        valid_ch = (
+            isinstance(channel, int) and not isinstance(channel, bool) and channel >= 1
+        )
+        if not valid_ch:
+            if hop:
+                channel = hop_channels[0]  # a starting channel; the hopper takes over
+            else:
+                raise HelperError("invalid", "a channel is needed to capture")
 
         claimed = self.wifi.claim_for_capture(rid)
         iface = claimed["interface"]
@@ -468,7 +496,8 @@ class CaptureController:
             # for what it actually is, so analysis tools see pcapng.
             ext = "pcapng" if tool == "tshark" else "pcap"
             stamp = time.strftime("%Y%m%d-%H%M%S")
-            fname = f"cap-{iface}-ch{channel}-{stamp}.{ext}"
+            where = "hop" if hop else f"ch{channel}"
+            fname = f"cap-{iface}-{where}-{stamp}.{ext}"
             cmd = self._launch_cmd(binary, tool, iface, fname)
             proc = self._run(cmd, 30.0)
             if proc.returncode != 0:
@@ -490,18 +519,71 @@ class CaptureController:
                 f"{tool} started but exited right away. Its log:",
                 {"output": self._journal() or "(no log captured)"},
             )
+        if hop:
+            hp = self._run(self._hop_cmd(iface, hop_channels, dwell_ms), 30.0)
+            if hp.returncode != 0:
+                self._run(["systemctl", "stop", UNIT], 60.0)
+                self.wifi.release_capture(rid)
+                raise HelperError(
+                    "failed", "could not start channel hopping",
+                    {"output": (hp.stderr or hp.stdout).strip()},
+                )  # fmt: skip
         self._write_claim(
             {
                 "radio": rid,
                 "interface": iface,
                 "tool": tool,
                 "channel": channel,
+                "hop": hop,
+                "band": band if hop else None,
+                "hop_channels": hop_channels if hop else None,
+                "dwell_ms": dwell_ms if hop else None,
                 "file": fname,
                 "started": _now(),
             }
         )
-        log.info("capture started: %s on %s ch %s -> %s", tool, iface, channel, fname)
+        log.info("capture started: %s on %s %s -> %s", tool, iface,
+                 f"hop {band}" if hop else f"ch {channel}", fname)  # fmt: skip
         return self.status()
+
+    def _hop_channels(self, rid: str, band: str) -> list[int]:
+        radio = next((r for r in self.wifi.inventory() if r["id"] == rid), None)
+        out: list[int] = []
+        for c in (radio or {}).get("channels", []):
+            ch = c.get("channel")
+            if c.get("disabled") or not isinstance(ch, int):
+                continue
+            if band != "all" and str(c.get("band")) != band:
+                continue
+            if ch not in out:
+                out.append(ch)
+        return out
+
+    def _hop_cmd(self, iface: str, channels: list[int], dwell_ms: int) -> list[str]:
+        # A tiny shell loop that walks the channel list forever; systemd stops
+        # it on capture stop (and RuntimeMaxSec caps a forgotten one). iface is
+        # system-controlled and channels are ints, so the string is safe.
+        chlist = " ".join(str(c) for c in channels)
+        dwell = f"{dwell_ms / 1000:.3f}"
+        loop = (
+            f"while true; do for ch in {chlist}; do "
+            f'iw dev {iface} set channel "$ch" 2>/dev/null; sleep {dwell}; '
+            f"done; done"
+        )
+        return [
+            "systemd-run",
+            f"--unit={HOP_UNIT}",
+            "--collect",
+            "--quiet",
+            "--description=pimon capture channel hopper",
+            "--property=Restart=no",
+            f"--property=RuntimeMaxSec={self.cfg.max_seconds}",
+            "--property=AmbientCapabilities=CAP_NET_ADMIN",
+            "--",
+            "/bin/sh",
+            "-c",
+            loop,
+        ]
 
     def _radio_can_monitor(self, rid: str) -> None:
         radio = next((r for r in self.wifi.inventory() if r["id"] == rid), None)
@@ -561,6 +643,9 @@ class CaptureController:
     def stop(self) -> dict[str, Any]:
         rid = self._read_claim().get("radio")
         fname = self._read_claim().get("file")
+        # Stop the channel hopper first (best effort), then the capture.
+        if self._active(HOP_UNIT):
+            self._run(["systemctl", "stop", HOP_UNIT], 30.0)
         if self._active(UNIT):
             proc = self._run(["systemctl", "stop", UNIT], 60.0)
             if proc.returncode != 0:

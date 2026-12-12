@@ -22,8 +22,14 @@ class FakeWifi:
 
     def inventory(self) -> list[dict[str, Any]]:
         allowed = [["monitor"], ["client"]] if self.monitor else [["client"]]
+        channels = [
+            {"channel": 1, "band": "2.4", "disabled": False},
+            {"channel": 6, "band": "2.4", "disabled": False},
+            {"channel": 36, "band": "5", "disabled": False},
+            {"channel": 149, "band": "5", "disabled": True},
+        ]
         return [{"id": RID, "primary": "wlan0", "mac": "00:c0:ca:b1:23:45",
-                 "phy": "phy0", "allowed": allowed}]  # fmt: skip
+                 "phy": "phy0", "allowed": allowed, "channels": channels}]  # fmt: skip
 
     def claim_for_capture(self, rid: str) -> dict[str, Any]:
         self.claimed.append(rid)
@@ -103,6 +109,49 @@ def test_start_claims_sets_monitor_and_launches(
     assert "/usr/bin/tcpdump" in launch and "-w" in launch
     assert st["running"] and st["capture"]["channel"] == 6
     assert c.claimed_radio() == RID
+
+
+def test_start_hop_launches_hopper(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    from pimon.helper.capture import HOP_UNIT
+
+    c, _wifi, fake = ctl
+    st = c.start({"tool": "tcpdump", "radio": RID, "hop": True, "band": "2.4"})
+    # A second transient unit runs the hopper over the 2.4 GHz channels only.
+    hop = next(x for x in fake.calls if x and x[0] == "systemd-run"
+               and f"--unit={HOP_UNIT}" in x)  # fmt: skip
+    loop = hop[-1]
+    assert "iw dev wlan0 set channel" in loop
+    assert "for ch in 1 6;" in loop  # 2.4 GHz channels, 5 GHz excluded
+    assert st["capture"]["hop"] and st["capture"]["band"] == "2.4"
+    assert st["capture"]["hop_channels"] == [1, 6]
+    assert "hop" in st["capture"]["file"]
+
+
+def test_stop_also_stops_hopper(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    from pimon.helper.capture import HOP_UNIT
+
+    c, _wifi, fake = ctl
+    c.start({"tool": "tcpdump", "radio": RID, "hop": True, "band": "all"})
+    c.stop()
+    assert ["systemctl", "stop", HOP_UNIT] in fake.calls
+
+
+def test_start_hop_rejects_empty_band(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, wifi, _fake = ctl
+    wifi.monitor = True
+    # No 6 GHz channels in the fake inventory.
+    resp_err = None
+    try:
+        c.start({"tool": "tcpdump", "radio": RID, "hop": True, "band": "6"})
+    except HelperError as e:
+        resp_err = e
+    assert resp_err is not None and resp_err.code == "invalid"
 
 
 def test_start_refused_when_kismet_busy(tmp_path: Path) -> None:

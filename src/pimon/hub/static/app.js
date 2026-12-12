@@ -4830,7 +4830,9 @@ function ensureCaptureLayout(node) {
         <h3>New capture</h3>
         <label>Tool <select name="tool"></select></label>
         <label>Radio <select name="radio"></select></label>
-        <label>Channel <select name="channel"></select></label>
+        <label class="cap-chanlabel">Channel <select name="channel"></select></label>
+        <label class="cap-hoplabel"><input type="checkbox" name="hop"> Hop channels</label>
+        <label class="cap-bandlabel" hidden>Band <select name="band"><option value="all">2.4 + 5 GHz</option><option value="2.4">2.4 GHz</option><option value="5">5 GHz</option></select></label>
         <button type="button" class="btn cap-scan" title="Scan for nearby access points and count them per channel">Scan channels</button>
         <button type="button" class="btn primary cap-start">Start capture…</button>
         <div class="muted cap-adapter-note"></div>
@@ -4874,6 +4876,12 @@ function ensureCaptureLayout(node) {
     }, () => captureCall(node, "stop"));
   });
   root.querySelector("[name=radio]").addEventListener("change", () => fillCaptureChannels(root));
+  root.querySelector("[name=hop]").addEventListener("change", (ev) => {
+    const hop = ev.target.checked;
+    root.querySelector(".cap-bandlabel").hidden = !hop;
+    // When hopping, the single channel is only a starting point — de-emphasise.
+    root.querySelector(".cap-chanlabel").classList.toggle("muted", hop);
+  });
   root.querySelector(".cap-files").addEventListener("click", (ev) => {
     const dl = ev.target.closest("button[data-dl]");
     if (dl) { downloadCapture(node, dl.dataset.dl, dl); return; }
@@ -5018,12 +5026,21 @@ function confirmCapture(root, node) {
   const tool = root.querySelector("[name=tool]").value;
   const radio = root.querySelector("[name=radio]").value;
   const channel = parseInt(root.querySelector("[name=channel]").value, 10);
-  if (!radio || !channel) { setCapResult("warning", "Pick a radio and channel first."); return; }
+  const hop = root.querySelector("[name=hop]").checked;
+  const band = root.querySelector("[name=band]").value;
+  if (!radio) { setCapResult("warning", "Pick a radio first."); return; }
+  if (!hop && !channel) { setCapResult("warning", "Pick a channel, or turn on Hop channels."); return; }
+  const bandLabel = { all: "2.4 + 5 GHz", "2.4": "2.4 GHz", "5": "5 GHz" }[band];
+  const where = hop
+    ? `hopping across <b>${bandLabel}</b> channels (~250 ms each)`
+    : `in monitor mode on <b>channel ${channel}</b>`;
+  const body = { tool, radio, hop, band };
+  if (channel) body.channel = channel;
   askConfirm(root.querySelector(".cap-confirm"), {
     title: `Start a ${tool} capture?`,
-    body: `Takes over the adapter in monitor mode on channel ${channel}. Kismet and the Wi-Fi roles on it pause until you stop.`,
+    body: `Takes over the adapter ${where}. ${hop ? "Hopping catches joins on any channel but only briefly dwells on each, so a given handshake can be missed — lock to a channel if you know it. " : ""}Kismet and the Wi-Fi roles on it pause until you stop.`,
     action: "Start capture",
-  }, () => captureCall(node, "start", { tool, radio, channel }));
+  }, () => captureCall(node, "start", body));
 }
 
 async function renderCapturePage(node) {
@@ -5064,7 +5081,7 @@ async function renderCapturePage(node) {
   }
 
   const cur = st.capture;
-  root.querySelector(".cap-files").innerHTML = `${cur && st.running ? `<div class="info-box">${badge("warning", "Recording")} <span class="mono">${esc(cur.file)}</span> · ${esc(cur.tool)} on ${esc(cur.interface)} ch ${esc(String(cur.channel))} ${st.can_inspect ? `<button type="button" class="btn admin-only" data-auth="${esc(cur.file)}">Auth monitor</button>` : ""}</div>` : ""}
+  root.querySelector(".cap-files").innerHTML = `${cur && st.running ? `<div class="info-box">${badge("warning", "Recording")} <span class="mono">${esc(cur.file)}</span> · ${esc(cur.tool)} on ${esc(cur.interface)} · ${cur.hop ? `hopping ${esc({ all: "2.4 + 5 GHz", "2.4": "2.4 GHz", "5": "5 GHz" }[cur.band] || "channels")} (${(cur.hop_channels || []).length} channels)` : `ch ${esc(String(cur.channel))}`} ${st.can_inspect ? `<button type="button" class="btn admin-only" data-auth="${esc(cur.file)}">Auth monitor</button>` : ""}</div>` : ""}
     ${(st.files || []).length ? `<table class="wt-table"><tbody>${st.files.map((f) => `
       <tr>
         <td><span class="mono">${esc(f.name)}</span>${f.kind === "hashes" ? ' <span class="chip">hashcat</span>' : ""}</td>

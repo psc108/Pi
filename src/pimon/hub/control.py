@@ -97,7 +97,10 @@ class WToolsBody(BaseModel):
 class CaptureStartBody(BaseModel):
     tool: Literal["tcpdump", "tshark"] = "tcpdump"
     radio: str = Field(pattern=r"^[0-9a-f]{12}$")
-    channel: int = Field(ge=1, le=233)
+    channel: int | None = Field(default=None, ge=1, le=233)
+    hop: bool = False
+    band: Literal["all", "2.4", "5"] = "all"
+    dwell_ms: int = Field(default=250, ge=100, le=2000)
 
 
 class CaptureDeleteBody(BaseModel):
@@ -613,7 +616,8 @@ def create_router(
     @router.post("/nodes/{name}/capture/start", dependencies=mutating)
     async def capture_start(request: Request, name: str, body: CaptureStartBody) -> Any:
         state = control.node(name)
-        label = f"{body.tool} on {body.radio} ch {body.channel}"
+        where = f"hop {body.band}" if body.hop else f"ch {body.channel}"
+        label = f"{body.tool} on {body.radio} {where}"
         return await audited(
             request, name, "capture", label, state, "POST", "/capture/start",
             body.model_dump(),
