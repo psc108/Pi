@@ -4011,6 +4011,39 @@ async function captureCall(node, what, body) {
   }
 }
 
+async function downloadCapture(node, name, btn) {
+  // Fetch the pcap as a blob over the app's authenticated path and save it,
+  // rather than navigating a plain link: behind Authelia a link can bounce to
+  // the login portal and "download" that instead, and this surfaces real
+  // HTTP errors (403 for non-admins, 404) in the result line.
+  if (btn) { btn.disabled = true; btn.textContent = "Downloading…"; }
+  setCapResult("pending", `Downloading ${name}…`);
+  try {
+    const resp = await fetch(`/api/nodes/${enc(node)}/capture/files/${enc(name)}`, { headers: { Accept: "application/vnd.tcpdump.pcap" } });
+    checkUiBuild(resp);
+    if (!resp.ok) {
+      reauthIfLapsed(resp);
+      let detail = null;
+      try { detail = (await resp.json())?.detail; } catch { /* binary/empty */ }
+      throw new Error(detail || `download failed (HTTP ${resp.status})`);
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    setCapResult("good", `Downloaded ${name} (${fmtBytes(blob.size)}).`);
+  } catch (err) {
+    setCapResult("critical", err.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Download"; }
+  }
+}
+
 function setCapResult(kind, msg, extra) {
   const el = $("#cap-root .cap-result");
   if (!el) return;
@@ -4052,6 +4085,8 @@ function ensureCaptureLayout(node) {
   });
   root.querySelector("[name=radio]").addEventListener("change", () => fillCaptureChannels(root));
   root.querySelector(".cap-files").addEventListener("click", (ev) => {
+    const dl = ev.target.closest("button[data-dl]");
+    if (dl) { downloadCapture(node, dl.dataset.dl, dl); return; }
     const del = ev.target.closest("button[data-del]");
     if (!del || cap.busy) return;
     const name = del.dataset.del;
@@ -4128,7 +4163,7 @@ async function renderCapturePage(node) {
         <td><span class="mono">${esc(f.name)}</span></td>
         <td class="muted">${fmtBytes(f.size)}</td>
         <td class="muted">${esc(new Date(f.mtime * 1000).toLocaleString())}</td>
-        <td class="wt-act"><a class="btn" href="/api/nodes/${enc(node)}/capture/files/${enc(f.name)}" download>Download</a>
+        <td class="wt-act"><button type="button" class="btn" data-dl="${esc(f.name)}">Download</button>
           <button type="button" class="btn danger admin-only" data-del="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Delete</button></td>
       </tr>`).join("")}</tbody></table>` : `<p class="muted">No capture files yet.</p>`}`;
   pollInterval = st.running ? 3000 : 5000;

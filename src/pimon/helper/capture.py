@@ -173,7 +173,10 @@ class CaptureController:
         iface = claimed["interface"]
         try:
             self._to_monitor(iface, channel)
-            self.cfg.out_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+            self.cfg.out_dir.mkdir(parents=True, exist_ok=True)
+            # Force 0755 regardless of the helper's umask: the agent (user
+            # pimon) must traverse here to stream pcaps for download.
+            self.cfg.out_dir.chmod(0o755)
             fname = f"cap-{iface}-ch{channel}-{time.strftime('%Y%m%d-%H%M%S')}.pcap"
             cmd = self._launch_cmd(binary, tool, iface, fname)
             proc = self._run(cmd, 30.0)

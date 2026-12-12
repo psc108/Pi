@@ -88,6 +88,7 @@ services:
 # capture:
 #   enabled: true
 #   state_dir: /var/lib/pimon-helper/capture
-#   out_dir: /var/lib/pimon-helper/capture/files
+#   out_dir: /var/lib/pimon-captures   # 0755, outside the 0700 helper dir so
+#                                      # the agent can stream pcaps for download
 #   max_seconds: 3600
 #   keep: 50

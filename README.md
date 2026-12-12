@@ -907,7 +907,7 @@ forgotten one); stopping finishes the file and hands the adapter back. Files
 are listed with size and time and download straight from the card; a pcap
 holds real traffic, so the download needs the admin role even though it is a
 read. Captures are kept under `capture.out_dir`
-(`/var/lib/pimon-helper/capture/files`), newest `capture.keep` pruned on stop.
+(`/var/lib/pimon-captures`), newest `capture.keep` pruned on stop.
 Install tcpdump/tshark from the Wireless tools card first if neither is present.
 
 ### Troubleshooting
@@ -1061,7 +1061,7 @@ dashboard hides them.
 | `wtools.enabled` | `true` | Show the Wireless tools card and allow install/remove |
 | `wtools.state_dir` | `/var/lib/pimon-helper/wtools` | Job state and log for the tools installer |
 | `capture.enabled` | `true` | Show the Packet capture card and allow captures |
-| `capture.out_dir` | `/var/lib/pimon-helper/capture/files` | Where pcaps are written (agent-readable, for download) |
+| `capture.out_dir` | `/var/lib/pimon-captures` | Where pcaps are written (agent-readable, for download) |
 | `capture.max_seconds` | `3600` | Safety cap: a running capture stops itself after this |
 | `capture.keep` | `50` | Most pcaps to keep; oldest pruned on stop |
 

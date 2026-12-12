@@ -297,7 +297,9 @@ class CaptureConfig(BaseModel):
 
     enabled: bool = True
     state_dir: Path = Path("/var/lib/pimon-helper/capture")
-    out_dir: Path = Path("/var/lib/pimon-helper/capture/files")
+    # Pcaps live OUTSIDE the helper's 0700 state dir so the agent (user pimon)
+    # can read and stream them: this dir is created 0755 and files are 0644.
+    out_dir: Path = Path("/var/lib/pimon-captures")
     # A forgotten capture stops itself after this long (systemd RuntimeMaxSec).
     max_seconds: int = Field(default=3600, ge=30, le=86400)
     # Keep at most this many pcaps; oldest are pruned on stop.
