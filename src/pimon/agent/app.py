@@ -403,6 +403,10 @@ def create_app(
     def capture_graph(body: CaptureAnalyzeRequest) -> Any:
         return call({"op": "capture_graph", "name": body.name})
 
+    @app.post("/api/v1/capture/devices", dependencies=admin)
+    def capture_devices(body: CaptureAnalyzeRequest) -> Any:
+        return call({"op": "capture_devices", "name": body.name})
+
     @app.post("/api/v1/capture/inspect", dependencies=admin)
     def capture_inspect(body: CaptureInspectRequest) -> Any:
         return call(

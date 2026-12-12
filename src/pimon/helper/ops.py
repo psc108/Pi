@@ -236,6 +236,7 @@ class Helper:
                 "capture_analyze": self._op_capture_analyze,
                 "capture_inspect": self._op_capture_inspect,
                 "capture_graph": self._op_capture_graph,
+                "capture_devices": self._op_capture_devices,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -731,6 +732,9 @@ class Helper:
 
     def _op_capture_graph(self, request: dict[str, Any]) -> dict[str, Any]:
         return self._capture().graph(request.get("name"))
+
+    def _op_capture_devices(self, request: dict[str, Any]) -> dict[str, Any]:
+        return self._capture().devices(request.get("name"))
 
     # ------------------------------------------------------------ write path
 

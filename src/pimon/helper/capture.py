@@ -73,6 +73,27 @@ _GRAPH_FIELDS = (
     "wlan.ssid",
     "wlan_radio.signal_dbm",
 )
+# Fields for device identity. Management frames (names, WPS, capabilities,
+# security) read even on encrypted networks; DHCP/NetBIOS only on open ones.
+_DEVICE_FIELDS = (
+    "wlan.fc.type_subtype",
+    "wlan.sa",
+    "wlan.sa_resolved",
+    "wlan.bssid",
+    "wlan.ssid",
+    "wps.device_name",
+    "wps.manufacturer",
+    "wps.model_name",
+    "wps.model_number",
+    "wps.serial_number",
+    "wlan.tag.number",
+    "wlan.ext_tag.number",
+    "wlan.rsn.akms.type",
+    "wlan.rsn.version",
+    "dhcp.option.hostname",
+    "dhcp.option.vendor_class_id",
+    "nbns.name",
+)
 _GRAPH_MAX_NODES = 400
 _GRAPH_MAX_EDGES = 800
 # Addresses that are not a real peer to draw an edge to.
@@ -88,6 +109,39 @@ def _as_int(value: Any, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _is_random(mac: str) -> bool:
+    # Locally-administered bit (0x02) in the first octet marks a randomised MAC.
+    try:
+        return bool(int(mac.split(":", 1)[0], 16) & 0x02)
+    except ValueError:
+        return False
+
+
+def _security(akms: str, rsnver: str) -> str:
+    # RSN AKM suite types: 8 = SAE (WPA3), 2/6 = PSK (WPA2-Personal),
+    # 1/5 = 802.1X (WPA2-Enterprise). No RSN element → open/WEP.
+    types = {t.strip() for t in akms.split(",") if t.strip()}
+    if "8" in types:
+        return "WPA3"
+    if types & {"1", "5"}:
+        return "WPA2-Enterprise"
+    if types & {"2", "6"} or rsnver:
+        return "WPA2"
+    return "open"
+
+
+def _wifi_gen(d: dict[str, Any]) -> str:
+    if d.get("eht"):
+        return "Wi-Fi 7"
+    if d.get("he"):
+        return "Wi-Fi 6"
+    if d.get("vht"):
+        return "Wi-Fi 5"
+    if d.get("ht"):
+        return "Wi-Fi 4"
+    return "legacy"
 
 
 def _as_rssi(value: str) -> int | None:
@@ -681,6 +735,126 @@ class CaptureController:
             # Geolocation seam: no position source yet. When gpsd / Kismet
             # supply fixes, set available=true and give nodes {lat, lon}.
             "gps": {"available": False, "source": None},
+        }
+
+    def devices(self, name: Any) -> dict[str, Any]:
+        """What the devices in a capture claim to be: vendor (OUI) and whether
+        the MAC is randomised, advertised/probed SSIDs, WPS model/manufacturer,
+        Wi-Fi generation and AP security, and — on open networks only — DHCP and
+        NetBIOS hostnames. Passive; management-frame data reads even on
+        encrypted networks, payload data only when unencrypted."""
+        if not isinstance(name, str) or not _CAPTURE_RE.match(name):
+            raise HelperError("invalid", "device read needs a .pcap or .pcapng")
+        tool = self._which("tshark")
+        if not tool:
+            raise HelperError(
+                "failed",
+                "tshark is not installed; add it from the Wireless tools card first",
+            )
+        src = self.cfg.out_dir / name
+        if not src.is_file():
+            raise HelperError("not_found", "no such capture file")
+        cmd = [tool, "-r", str(src), "-n", "-N", "m", "-Y", "wlan",
+               "-T", "fields", "-E", "separator=\t", "-E", "occurrence=a",
+               "-E", "aggregator=,"]  # fmt: skip
+        for field in _DEVICE_FIELDS:
+            cmd += ["-e", field]
+        proc = self._run(cmd, 120.0)
+        if proc.returncode != 0 and not proc.stdout:
+            raise HelperError(
+                "failed", "tshark could not read that capture",
+                {"output": (proc.stderr or "").strip()[-4000:] or "(no output)"},
+            )  # fmt: skip
+        selves, _primary = self._self_identities()
+        return self._build_devices(name, proc.stdout or "", selves)
+
+    def _build_devices(self, name: str, out: str, selves: set[str]) -> dict[str, Any]:
+        devs: dict[str, dict[str, Any]] = {}
+        ap_macs: set[str] = set()
+        open_seen = False
+
+        def dev(mac: str) -> dict[str, Any]:
+            d = devs.get(mac)
+            if d is None:
+                d = {
+                    "mac": mac, "vendor": None, "random": _is_random(mac),
+                    "advertised": set(), "probed": set(), "wps": {},
+                    "ht": False, "vht": False, "he": False, "eht": False,
+                    "security": None, "wps_enabled": False,
+                    "hostname": None, "vendor_class": None, "netbios": None,
+                    "packets": 0,
+                }  # fmt: skip
+                devs[mac] = d
+            d["packets"] += 1
+            return d
+
+        for line in out.splitlines()[:_INSPECT_MAX]:
+            f = line.split("\t")
+            f += [""] * (len(_DEVICE_FIELDS) - len(f))
+            (ts, sa, sar, bssid, ssid, wname, wmanuf, wmodel, wmodeln, wserial,
+             tags, exttags, akms, rsnver, host, vclass, nbios) = f[:17]  # fmt: skip
+            sa = sa.strip().lower()
+            if not re.fullmatch(r"[0-9a-f:]{17}", sa):
+                continue
+            try:
+                code = int(ts, 0) if ts else -1
+            except ValueError:
+                code = -1
+            typ, sub = code >> 4, code & 0xF
+            d = dev(sa)
+            if sar and "_" in sar and not re.fullmatch(r"[0-9a-f:]{17}", sar.lower()):
+                d["vendor"] = sar.split("_", 1)[0]
+            tagset = set(tags.split(",")) if tags else set()
+            extset = set(exttags.split(",")) if exttags else set()
+            if "45" in tagset:
+                d["ht"] = True
+            if "191" in tagset:
+                d["vht"] = True
+            if "35" in extset:
+                d["he"] = True
+            if "108" in extset:
+                d["eht"] = True
+            for key, val in (("device_name", wname), ("manufacturer", wmanuf),
+                             ("model_name", wmodel), ("model_number", wmodeln),
+                             ("serial", wserial)):  # fmt: skip
+                if val and not d["wps"].get(key):
+                    d["wps"][key] = val
+            if typ == 0 and sub in (8, 5):  # beacon / probe response → this is an AP
+                ap_macs.add(sa)
+                if ssid:
+                    d["advertised"].add(ssid)
+                d["security"] = _security(akms, rsnver)
+                if d["wps"] or "221" in tagset:
+                    d["wps_enabled"] = bool(d["wps"])
+            elif typ == 0 and sub == 4 and ssid:  # probe request → client PNL
+                d["probed"].add(ssid)
+            if bssid and re.fullmatch(r"[0-9a-f:]{17}", bssid.lower()):
+                ap_macs.add(bssid.lower())
+            if host:
+                d["hostname"] = host
+                open_seen = True  # noqa: E702
+            if vclass:
+                d["vendor_class"] = vclass
+                open_seen = True  # noqa: E702
+            if nbios:
+                d["netbios"] = nbios
+                open_seen = True  # noqa: E702
+
+        for mac, d in devs.items():
+            d["role"] = "ap" if mac in ap_macs else "client"
+            d["self"] = mac in selves
+            d["wifi_gen"] = _wifi_gen(d)
+            d["advertised"] = sorted(d["advertised"])
+            d["probed"] = sorted(d["probed"])
+            if d["role"] == "ap" and d["security"] is None:
+                d["security"] = "open"
+        out_list = sorted(devs.values(), key=lambda x: x["packets"], reverse=True)
+        return {
+            "name": name,
+            "count": len(out_list),
+            "truncated": len(out_list) > _GRAPH_MAX_NODES,
+            "devices": out_list[:_GRAPH_MAX_NODES],
+            "open_net_data": open_seen,
         }
 
     def file_path(self, name: str) -> Path:

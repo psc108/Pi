@@ -4476,6 +4476,67 @@ function wireMapHead(node, el) {
   if (vw) vw.onclick = () => { if (cap.map) { cap.map.view = cap.map.view === "geo" ? "graph" : "geo"; renderMap(node); } };
 }
 
+// ---- Devices: what the captured stations/APs claim to be -----------------
+
+async function openDevices(node, name) {
+  if (cap.devs && cap.devs.name === name) { cap.devs = null; renderDevices(node); return; }
+  cap.devs = { name, data: null, busy: true, err: null };
+  renderDevices(node);
+  try {
+    cap.devs.data = await apiSend("POST", `/api/nodes/${enc(node)}/capture/devices`, { name });
+  } catch (err) {
+    cap.devs.err = err.message;
+  } finally {
+    cap.devs.busy = false; renderDevices(node);
+  }
+}
+
+function devWps(w) {
+  if (!w) return "";
+  const bits = [w.manufacturer, w.model_name, w.model_number].filter(Boolean);
+  const s = bits.join(" ") || w.device_name || "";
+  return s;
+}
+
+function devName(d) {
+  // Best human-readable identity claim for a device.
+  return d.hostname || d.netbios || (d.wps && d.wps.device_name) || devWps(d.wps) || "";
+}
+
+function renderDevices(node) {
+  const el = $("#cap-root .cap-devices");
+  if (!el) return;
+  const s = cap.devs;
+  if (!s) { el.innerHTML = ""; return; }
+  const head = `<div class="gmap-head"><h3>Devices · <span class="mono">${esc(s.name)}</span></h3><span class="spacer"></span><button type="button" class="btn devs-close">Close</button></div>`;
+  if (s.busy) { el.innerHTML = `<div class="gmap">${head}<p class="muted">Reading device identities…</p></div>`; el.querySelector(".devs-close").onclick = () => { cap.devs = null; renderDevices(node); }; return; }
+  if (s.err) { el.innerHTML = `<div class="gmap">${head}<div class="svc-result critical">${esc(s.err)}</div></div>`; el.querySelector(".devs-close").onclick = () => { cap.devs = null; renderDevices(node); }; return; }
+  const d = s.data;
+  const rows = d.devices.map((x) => {
+    const vendor = x.random ? '<span class="chip">randomised</span>' : esc(x.vendor || "—");
+    const claim = devName(x);
+    const net = x.role === "ap" ? (x.advertised.map(esc).join(", ") || "<span class='muted'>(hidden)</span>") : (x.probed.length ? x.probed.map(esc).join(", ") : "<span class='muted'>—</span>");
+    const sec = x.role === "ap" ? `<span class="chip">${esc(x.security || "?")}</span>${x.wps_enabled ? ' <span class="chip">WPS</span>' : ""}` : "";
+    return `<tr>
+      <td><span class="mono">${esc(x.mac)}</span>${x.self ? ' <span class="chip" style="color:var(--g-self);border-color:var(--g-self)">Us</span>' : ""}<div class="muted">${vendor}</div></td>
+      <td>${x.role === "ap" ? "AP" : "client"}<div class="muted">${esc(x.wifi_gen)}</div></td>
+      <td>${claim ? esc(claim) : '<span class="muted">—</span>'}${x.wps && devWps(x.wps) && devWps(x.wps) !== claim ? `<div class="muted">${esc(devWps(x.wps))}</div>` : ""}</td>
+      <td>${x.role === "ap" ? "advertises" : "probes for"}: ${net}${sec ? `<div>${sec}</div>` : ""}</td>
+      <td class="wt-act"><button type="button" class="btn" data-dpk="${esc(x.mac)}">Packets</button></td>
+    </tr>`;
+  }).join("");
+  el.innerHTML = `<div class="gmap">${head}
+    <div class="gmap-meta muted">${d.count} devices${d.truncated ? " (busiest shown)" : ""}${d.open_net_data ? " · open-network hostnames decoded" : " · management-frame data only (encrypted payloads not read)"}</div>
+    <table class="wt-table devs-table"><thead><tr><th>Device</th><th>Type</th><th>Claims to be</th><th>Networks / security</th><th></th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="5" class="muted">No Wi-Fi devices found.</td></tr>`}</tbody></table>
+  </div>`;
+  el.querySelector(".devs-close").onclick = () => { cap.devs = null; renderDevices(node); };
+  el.querySelector(".devs-table")?.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-dpk]");
+    if (b) openInspector(node, s.name, `wlan.addr==${b.dataset.dpk}`);
+  });
+}
+
 function ensureCaptureLayout(node) {
   if ($("#cap-root")?.dataset.node === node) return;
   view.innerHTML = `<div id="cap-root" data-node="${esc(node)}">
@@ -4496,11 +4557,12 @@ function ensureCaptureLayout(node) {
       </form>
       <h3>Capture files</h3>
       <div class="cap-files"></div>
+      <div class="cap-devices"></div>
       <div class="cap-map"></div>
       <div class="cap-inspect"></div>
     </section>
   </div>`;
-  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null, map: null });
+  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null, map: null, devs: null });
   const root = $("#cap-root");
   root.querySelector(".cap-start").addEventListener("click", () => confirmCapture(root, node));
   root.querySelector(".cap-livemap").addEventListener("click", () => openLiveMap(node));
@@ -4517,6 +4579,8 @@ function ensureCaptureLayout(node) {
     if (dl) { downloadCapture(node, dl.dataset.dl, dl); return; }
     const an = ev.target.closest("button[data-analyze]");
     if (an) { if (!cap.busy) captureCall(node, "analyze", { name: an.dataset.analyze }); return; }
+    const dv = ev.target.closest("button[data-devices]");
+    if (dv) { openDevices(node, dv.dataset.devices); return; }
     const mp = ev.target.closest("button[data-map]");
     if (mp) { openMap(node, mp.dataset.map); return; }
     const ins = ev.target.closest("button[data-inspect]");
@@ -4597,7 +4661,8 @@ async function renderCapturePage(node) {
         <td><span class="mono">${esc(f.name)}</span>${f.kind === "hashes" ? ' <span class="chip">hashcat</span>' : ""}</td>
         <td class="muted">${fmtBytes(f.size)}</td>
         <td class="muted">${esc(new Date(f.mtime * 1000).toLocaleString())}</td>
-        <td class="wt-act">${f.kind === "capture" && st.can_map ? `<button type="button" class="btn admin-only" data-map="${esc(f.name)}">Map</button>` : ""}
+        <td class="wt-act">${f.kind === "capture" && st.can_inspect ? `<button type="button" class="btn admin-only" data-devices="${esc(f.name)}">Devices</button>` : ""}
+          ${f.kind === "capture" && st.can_map ? `<button type="button" class="btn admin-only" data-map="${esc(f.name)}">Map</button>` : ""}
           ${f.kind === "capture" && st.can_inspect ? `<button type="button" class="btn admin-only" data-inspect="${esc(f.name)}">Inspect</button>` : ""}
           ${f.kind === "capture" && st.can_analyze ? `<button type="button" class="btn admin-only" data-analyze="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Analyze</button>` : ""}
           <button type="button" class="btn" data-dl="${esc(f.name)}">Download</button>

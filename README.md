@@ -983,6 +983,24 @@ Kismet map *does* plot on the ground the moment Kismet has a position source:
 No code change is needed when the dongle arrives — only the two Kismet/gpsd
 setup steps above.
 
+**Devices (what they claim to be).** A **Devices** button on each capture reads
+device identity from the file with tshark — passive, and mostly from
+unencrypted management frames so it works on encrypted networks:
+
+- **vendor** from the MAC OUI, with a **randomised-MAC** flag where the address
+  is locally administered;
+- **what it claims to be** — the **WPS** Device Name / Manufacturer / Model, and
+  on **open** networks the DHCP hostname / vendor class and NetBIOS name;
+- **networks** — SSIDs an AP advertises, or the SSIDs a client probes for (its
+  preferred-network list);
+- **Wi-Fi generation** (HT/VHT/HE/EHT → Wi-Fi 4/5/6/7) as a capability
+  fingerprint that survives MAC randomisation, and **AP security**
+  (WPA2/WPA2-Enterprise/WPA3/open, and whether WPS is on);
+
+each row has a **Packets** button that opens the inspector filtered to that MAC,
+and our own radio is tagged **Us**. On encrypted networks the DHCP/NetBIOS
+columns stay empty (payloads aren't readable); the card says which applies.
+
 ### Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -1037,8 +1055,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install`, `GET …/kismet/graph` | viewer to read status; **admin** for the live map (device addresses); admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wtools`, `POST /api/v1/wtools/install` (`{"tools":[…]}`), `POST /api/v1/wtools/remove` | admin token |
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
-| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `GET /api/v1/capture/files/{name}` | admin token |
-| hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map or change; `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `GET /api/v1/capture/files/{name}` | admin token |
+| hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `POST …/capture/devices`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map, read device identities or change; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |

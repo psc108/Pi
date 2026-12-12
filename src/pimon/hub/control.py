@@ -629,6 +629,14 @@ def create_router(
             control.node(name), "POST", "/capture/graph", {"name": body.name}
         )
 
+    @router.post("/nodes/{name}/capture/devices", dependencies=mutating)
+    async def capture_devices(
+        request: Request, name: str, body: CaptureAnalyzeBody
+    ) -> Any:
+        return await control.call(
+            control.node(name), "POST", "/capture/devices", {"name": body.name}
+        )
+
     @router.post("/nodes/{name}/capture/inspect", dependencies=mutating)
     async def capture_inspect(
         request: Request, name: str, body: CaptureInspectBody

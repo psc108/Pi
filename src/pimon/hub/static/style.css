@@ -404,6 +404,8 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .gmap-legend .gk-edge.probe::before { border-color: var(--g-probe); border-top-style: dotted; }
 .gmap-legend .gk-edge.deauth::before { border-color: var(--g-deauth); }
 .gmap-sel { margin: 6px 0; font-size: 13px; }
+.devs-table td { font-size: 13px; }
+.devs-table th { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); color: var(--muted); font-weight: 600; }
 .gmap-stage { position: relative; }
 .gmap-zoomctl { position: absolute; top: 8px; right: 8px; display: flex; flex-direction: column; gap: 4px; z-index: 1; }
 .gmap-zoomctl .btn { width: 32px; height: 32px; padding: 0; font-size: 16px; line-height: 1; display: flex; align-items: center; justify-content: center; }

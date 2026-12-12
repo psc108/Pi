@@ -496,3 +496,102 @@ def test_graph_relabels_our_radio_when_it_appears(
     g = c.graph("cap.pcap")
     ours = [n for n in g["nodes"] if n["id"] == our]
     assert len(ours) == 1 and ours[0]["type"] == "self" and ours[0]["label"] == "Us"
+
+
+def _dev_line(
+    ts,
+    sa,
+    *,
+    sar="",
+    bssid="",
+    ssid="",
+    wps=("", "", "", "", ""),
+    tags="",
+    ext="",
+    akms="",
+    rsnver="",
+    host="",
+    vclass="",
+    nbios="",
+):
+    return "\t".join(
+        (ts, sa, sar, bssid, ssid, *wps, tags, ext, akms, rsnver, host, vclass, nbios)
+    )
+
+
+def test_devices_fingerprints_ap_and_client(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    ap = "a0:b1:c2:00:00:01"  # a0 → not locally-administered
+    client = "de:ad:be:ef:00:02"  # de → 0xde & 0x02 → randomised
+    lines = (
+        "\n".join(
+            [
+                # AP beacon: SSID Home, WPA3 (akm 8), VHT (tag 191), WPS model present
+                _dev_line(
+                    "0x0008",
+                    ap,
+                    sar="Cisco_00:00:01",
+                    bssid=ap,
+                    ssid="Home",
+                    wps=("GW", "Cisco", "RV340", "v2", "SN1"),
+                    tags="45,191",
+                    akms="8",
+                    rsnver="1",
+                ),
+                # client probe for Cafe, HE (ext 35)
+                _dev_line("0x0004", client, ssid="Cafe", ext="35"),
+            ]
+        )
+        + "\n"
+    )
+    c = _inspect_ctl(ctl, lambda cmd, t: subprocess.CompletedProcess(cmd, 0, lines, ""))
+    d = c.devices("cap.pcap")
+    bymac = {x["mac"]: x for x in d["devices"]}
+    a = bymac[ap]
+    assert a["role"] == "ap" and a["vendor"] == "Cisco" and a["random"] is False
+    assert a["advertised"] == ["Home"] and a["security"] == "WPA3"
+    assert a["wifi_gen"] == "Wi-Fi 5" and a["wps"]["model_name"] == "RV340"
+    assert a["wps_enabled"] is True
+    cl = bymac[client]
+    assert cl["role"] == "client" and cl["random"] is True
+    assert cl["probed"] == ["Cafe"] and cl["wifi_gen"] == "Wi-Fi 6"
+    assert d["open_net_data"] is False
+
+
+def test_devices_reads_open_network_hostnames(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    sta = "11:22:33:44:55:66"
+    line = (
+        _dev_line(
+            "0x0020", sta, host="scotts-laptop", vclass="MSFT 5.0", nbios="SCOTTS-PC"
+        )
+        + "\n"
+    )
+    c = _inspect_ctl(ctl, lambda cmd, t: subprocess.CompletedProcess(cmd, 0, line, ""))
+    d = c.devices("cap.pcap")
+    sta_d = d["devices"][0]
+    assert sta_d["hostname"] == "scotts-laptop" and sta_d["netbios"] == "SCOTTS-PC"
+    assert sta_d["vendor_class"] == "MSFT 5.0" and d["open_net_data"] is True
+
+
+def test_devices_marks_us(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    our = "00:c0:ca:b1:23:45"
+    line = _dev_line("0x0004", our, ssid="X") + "\n"
+    c = _inspect_ctl(ctl, lambda cmd, t: subprocess.CompletedProcess(cmd, 0, line, ""))
+    d = c.devices("cap.pcap")
+    assert d["devices"][0]["self"] is True
+
+
+def test_devices_needs_tshark(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _w, _f = ctl
+    c.cfg.out_dir.mkdir(parents=True, exist_ok=True)
+    (c.cfg.out_dir / "cap.pcap").write_bytes(b"x")
+    with pytest.raises(HelperError) as e:
+        c.devices("cap.pcap")
+    assert "tshark" in e.value.message
