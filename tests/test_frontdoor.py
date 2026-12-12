@@ -127,6 +127,11 @@ def test_kismet_proxy_behind_authelia(staged: Path) -> None:
     # WebSocket upgrade (Kismet's event bus) and iframe framing on our origin.
     assert "proxy_set_header Connection $pimon_connection_upgrade" in km
     assert "proxy_set_header Upgrade $http_upgrade" in km
+    # Kismet's UI reads these to build its URLs under the /kismet/ prefix;
+    # without them the UI emits root-relative paths that 404 against the hub.
+    assert "proxy_set_header X-Proxy-Dir kismet/" in km
+    assert "proxy_set_header X-Scheme $scheme" in km
+    assert "proxy_set_header Host $http_host" in km
     assert "proxy_hide_header X-Frame-Options" in km
     assert "frame-ancestors https://pimon.pi.home.arpa" in km
     assert "map $http_upgrade $pimon_connection_upgrade {" in site

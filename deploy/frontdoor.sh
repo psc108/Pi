@@ -705,6 +705,12 @@ $(upstream_headers)
     # is on loopback and serves itself under /kismet/ (httpd_uri_prefix); the
     # dashboard shows it in a frame, so its X-Frame-Options is dropped and
     # framing is confined to this origin.
+    #
+    # The X-Proxy-Dir / X-Scheme headers (and the trailing slash on kismet/)
+    # are what Kismet's web UI reads to build its own asset, API and websocket
+    # URLs under the prefix — without them the UI requests root-relative paths
+    # that miss Kismet and 404 against the hub. This matches Kismet's own
+    # documented nginx example for subpath hosting.
     location /kismet/ {
         auth_request /internal/authelia/authz;
         auth_request_set \$pimon_redirect \$upstream_http_location;
@@ -713,8 +719,13 @@ $(upstream_headers)
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$pimon_connection_upgrade;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Scheme \$scheme;
+        proxy_set_header X-Proxy-Dir kismet/;
+        add_header X-Proxy-Dir kismet/;
+        client_max_body_size 0;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
         proxy_buffering off;
