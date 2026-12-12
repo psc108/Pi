@@ -1,0 +1,314 @@
+"""Passive packet capture (tcpdump / tshark) to a pcap, from the dashboard.
+
+Layer 2 of the wireless toolset. It borrows the same adapter-claim model as
+Kismet: a capture takes a radio for itself (NetworkManager off it, its pimon
+roles paused), puts the interface into monitor mode on a chosen channel, and
+runs tcpdump or tshark as a transient unit (`pimon-capture.service`) writing a
+.pcap. Only one of Kismet or a capture can own monitor mode at a time; the
+Wi-Fi card leaves a claimed radio alone.
+
+Captures run until stopped (with a safety time cap). The resulting files sit in
+`out_dir`, world-readable so the agent can stream them to the browser, and are
+listed on the card. hcx*/aircrack analysis of them is layered on next.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import re
+import shutil
+import subprocess
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from pimon.helper.config import DEFAULT_CONFIG_PATH, CaptureConfig
+from pimon.helper.protocol import HelperError
+
+if TYPE_CHECKING:
+    from pimon.helper.wifi import Wifi
+
+log = logging.getLogger("pimon.helper.capture")
+
+Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
+UNIT = "pimon-capture.service"
+TOOLS = ("tcpdump", "tshark")
+_RADIO_RE = re.compile(r"^[0-9a-f]{12}$")
+_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pcap$")
+_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _now() -> float:
+    return time.time()
+
+
+class CaptureController:
+    def __init__(
+        self,
+        cfg: CaptureConfig,
+        runner: Runner,
+        config_path: Path = DEFAULT_CONFIG_PATH,
+        wifi: Wifi | None = None,
+        which: Callable[[str], str | None] | None = None,
+        kismet_busy: Callable[[], str | None] = lambda: None,
+    ) -> None:
+        self.cfg = cfg
+        self._run = runner
+        self.config_path = config_path
+        self.wifi = wifi
+        self._which = which or (lambda name: shutil.which(name, path=_PATH))
+        # The radio Kismet has claimed, so a capture never fights it for the
+        # adapter (set by the helper; see ops.py).
+        self._kismet_busy = kismet_busy
+        self.claim_file = cfg.state_dir / "claim.json"
+        self._sleep: Callable[[float], None] = time.sleep
+
+    # ------------------------------------------------------------ claim
+
+    def _read_claim(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.claim_file.read_text())
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def claimed_radio(self) -> str | None:
+        """The radio this capture holds. Tied to the claim file, not the unit:
+        the radio stays reserved after the capture ends until it is stopped, so
+        the Wi-Fi card does not grab a half-released adapter."""
+        rid = self._read_claim().get("radio")
+        return rid if isinstance(rid, str) else None
+
+    def _write_claim(self, claim: dict[str, Any] | None) -> None:
+        if claim is None:
+            self.claim_file.unlink(missing_ok=True)
+            return
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = self.claim_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(claim, indent=1))
+        tmp.replace(self.claim_file)
+
+    # ------------------------------------------------------------ systemd
+
+    def _active(self, unit: str) -> bool:
+        try:
+            proc = self._run(["systemctl", "is-active", unit], 10.0)
+        except (FileNotFoundError, subprocess.SubprocessError):
+            return False
+        return proc.stdout.strip() in ("active", "activating")
+
+    def _journal(self) -> str:
+        try:
+            proc = self._run(
+                ["journalctl", "-u", UNIT, "-n", "40", "--no-pager", "-o", "cat"], 15.0
+            )
+        except (FileNotFoundError, subprocess.SubprocessError):
+            return ""
+        return (proc.stdout or proc.stderr or "").strip()[-8000:]
+
+    # ------------------------------------------------------------ status
+
+    def _files(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        with contextlib.suppress(OSError):
+            for p in sorted(
+                self.cfg.out_dir.glob("*.pcap"),
+                key=lambda q: q.stat().st_mtime,
+                reverse=True,
+            ):
+                st = p.stat()
+                out.append({"name": p.name, "size": st.st_size, "mtime": st.st_mtime})
+        return out
+
+    def status(self) -> dict[str, Any]:
+        running = self._active(UNIT)
+        claim = self._read_claim()
+        tools = {t: bool(self._which(t)) for t in TOOLS}
+        return {
+            "configured": True,
+            "can_capture": any(tools.values()),
+            "tools": tools,
+            "running": running,
+            "capture": (claim or None) if claim else None,
+            "process_ended": bool(claim) and not running,
+            "out_dir": str(self.cfg.out_dir),
+            "files": self._files(),
+        }
+
+    # ------------------------------------------------------------ start/stop
+
+    def start(self, request: dict[str, Any]) -> dict[str, Any]:
+        if not self.cfg.enabled:
+            raise HelperError("forbidden", "packet capture is disabled in helper.yaml")
+        if self.wifi is None:
+            raise HelperError("forbidden", "Wi-Fi management is off; capture needs it")
+        tool = request.get("tool", "tcpdump")
+        if tool not in TOOLS:
+            raise HelperError("invalid", "tool must be tcpdump or tshark")
+        binary = self._which(tool)
+        if not binary:
+            raise HelperError(
+                "failed",
+                f"{tool} is not installed; add it from the Wireless tools card first",
+            )
+        rid = request.get("radio")
+        if not isinstance(rid, str) or not _RADIO_RE.match(rid):
+            raise HelperError("invalid", "radio must be its 12-hex-digit MAC address")
+        channel = request.get("channel")
+        if not isinstance(channel, int) or isinstance(channel, bool) or channel < 1:
+            raise HelperError("invalid", "a channel is needed to capture")
+
+        if self._kismet_busy():
+            raise HelperError(
+                "conflict", "Kismet is capturing on the adapter; stop it first"
+            )
+        if self._active(UNIT) or self.claimed_radio():
+            raise HelperError("conflict", "a capture is already running; stop it first")
+        self._radio_can_monitor(rid)
+
+        claimed = self.wifi.claim_for_capture(rid)
+        iface = claimed["interface"]
+        try:
+            self._to_monitor(iface, channel)
+            self.cfg.out_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+            fname = f"cap-{iface}-ch{channel}-{time.strftime('%Y%m%d-%H%M%S')}.pcap"
+            cmd = self._launch_cmd(binary, tool, iface, fname)
+            proc = self._run(cmd, 30.0)
+            if proc.returncode != 0:
+                raise HelperError(
+                    "failed", "could not start the capture",
+                    {"output": (proc.stderr or proc.stdout).strip()},
+                )  # fmt: skip
+        except HelperError:
+            self.wifi.release_capture(rid)
+            raise
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.wifi.release_capture(rid)
+            raise HelperError("failed", f"preparing the capture failed: {exc}") from exc
+
+        if not self._await_up():
+            self.wifi.release_capture(rid)
+            raise HelperError(
+                "failed",
+                f"{tool} started but exited right away. Its log:",
+                {"output": self._journal() or "(no log captured)"},
+            )
+        self._write_claim(
+            {
+                "radio": rid,
+                "interface": iface,
+                "tool": tool,
+                "channel": channel,
+                "file": fname,
+                "started": _now(),
+            }
+        )
+        log.info("capture started: %s on %s ch %s -> %s", tool, iface, channel, fname)
+        return self.status()
+
+    def _radio_can_monitor(self, rid: str) -> None:
+        radio = next((r for r in self.wifi.inventory() if r["id"] == rid), None)
+        if radio is None:
+            raise HelperError("not_found", "no radio with that address")
+        if not any("monitor" in s for s in radio.get("allowed", [])):
+            raise HelperError(
+                "invalid", "this radio cannot do monitor mode, so it cannot capture"
+            )
+
+    def _to_monitor(self, iface: str, channel: int) -> None:
+        """Put the claimed interface into monitor mode on one channel."""
+
+        def must(cmd: list[str]) -> None:
+            proc = self._run(cmd, 20.0)
+            if proc.returncode != 0:
+                raise HelperError(
+                    "failed", f"{' '.join(cmd)} failed",
+                    {"output": (proc.stderr or proc.stdout).strip()},
+                )  # fmt: skip
+
+        self._run(["ip", "link", "set", iface, "down"], 20.0)
+        must(["iw", "dev", iface, "set", "type", "monitor"])
+        self._run(["ip", "link", "set", iface, "up"], 20.0)
+        must(["iw", "dev", iface, "set", "channel", str(channel)])
+
+    def _launch_cmd(self, binary: str, tool: str, iface: str, fname: str) -> list[str]:
+        unit = [
+            "systemd-run",
+            f"--unit={UNIT}",
+            "--collect",
+            "--quiet",
+            "--description=pimon packet capture",
+            "--property=Restart=no",
+            f"--property=RuntimeMaxSec={self.cfg.max_seconds}",
+            # Write inside out_dir with a bare name so tcpdump's apparmor
+            # profile (cwd-relative) is satisfied.
+            f"--working-directory={self.cfg.out_dir}",
+            "--property=AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW",
+        ]
+        if tool == "tcpdump":
+            # -U: write each packet out, so a running file is non-empty; -s 0:
+            # full frames. No -Z: stay root, keep the file root-owned then
+            # world-readable (the dir is 0755) for the agent to stream.
+            prog = [binary, "-i", iface, "-s", "0", "-U", "-w", fname]
+        else:  # tshark
+            prog = [binary, "-i", iface, "-w", fname]
+        return [*unit, "--", *prog]
+
+    def _await_up(self, tries: int = 8, delay: float = 0.6) -> bool:
+        for _ in range(max(1, tries)):
+            if self._active(UNIT):
+                return True
+            self._sleep(delay)
+        return self._active(UNIT)
+
+    def stop(self) -> dict[str, Any]:
+        rid = self._read_claim().get("radio")
+        fname = self._read_claim().get("file")
+        if self._active(UNIT):
+            proc = self._run(["systemctl", "stop", UNIT], 60.0)
+            if proc.returncode != 0:
+                raise HelperError(
+                    "failed", "could not stop the capture",
+                    {"output": proc.stderr.strip()},
+                )  # fmt: skip
+        # Make the finished file readable to the agent for download.
+        if isinstance(fname, str) and _FILE_RE.match(fname):
+            with contextlib.suppress(OSError):
+                (self.cfg.out_dir / fname).chmod(0o644)
+        notes = self.wifi.release_capture(rid) if self.wifi and rid else []
+        self._write_claim(None)
+        self._prune()
+        log.info("capture stopped (radio %s)", rid)
+        return {"stopped": True, "file": fname, "notes": notes}
+
+    def _prune(self) -> None:
+        files = self._files()
+        for f in files[self.cfg.keep :]:
+            with contextlib.suppress(OSError):
+                (self.cfg.out_dir / f["name"]).unlink()
+
+    def delete(self, name: Any) -> dict[str, Any]:
+        if not isinstance(name, str) or not _FILE_RE.match(name):
+            raise HelperError("invalid", "not a capture file name")
+        if self._read_claim().get("file") == name and self._active(UNIT):
+            raise HelperError(
+                "conflict", "that capture is still running; stop it first"
+            )
+        path = self.cfg.out_dir / name
+        if not path.exists():
+            raise HelperError("not_found", "no such capture file")
+        path.unlink()
+        return {"deleted": name}
+
+    def file_path(self, name: str) -> Path:
+        """The on-disk path of a capture file, validated. For the agent to
+        stream; raises if the name is unsafe or missing."""
+        if not _FILE_RE.match(name):
+            raise HelperError("invalid", "not a capture file name")
+        path = self.cfg.out_dir / name
+        if not path.is_file():
+            raise HelperError("not_found", "no such capture file")
+        return path

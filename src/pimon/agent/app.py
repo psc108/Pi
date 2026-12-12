@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import logging
+import pathlib
 import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal, Protocol
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, status
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -21,6 +23,7 @@ NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
 ServiceName = Annotated[str, Path(pattern=NAME_PATTERN)]
 FileId = Annotated[str, Path(pattern=NAME_PATTERN)]
 Action = Annotated[str, Path(pattern=r"^[a-z_]{1,32}$")]
+_PCAP_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pcap$"
 
 
 class HelperLike(Protocol):
@@ -90,6 +93,16 @@ class KismetStartRequest(BaseModel):
 
 class WToolsRequest(BaseModel):
     tools: list[str] = Field(min_length=1, max_length=16)
+
+
+class CaptureStartRequest(BaseModel):
+    tool: Literal["tcpdump", "tshark"] = "tcpdump"
+    radio: str = Field(pattern=r"^[0-9a-f]{12}$")
+    channel: int = Field(ge=1, le=233)
+
+
+class CaptureDeleteRequest(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pcap$")
 
 
 class DeployRequest(BaseModel):
@@ -343,6 +356,37 @@ def create_app(
     def wtools_remove(body: WToolsRequest) -> Any:
         log.info("wtools: remove %s requested", ",".join(body.tools))
         return call({"op": "wtools_remove", "tools": body.tools})
+
+    @app.get("/api/v1/capture", dependencies=admin)
+    def capture_status() -> Any:
+        return call({"op": "capture_status"})
+
+    @app.post("/api/v1/capture/start", dependencies=admin)
+    def capture_start(body: CaptureStartRequest) -> Any:
+        log.info("capture: %s on %s ch %s", body.tool, body.radio, body.channel)
+        return call({"op": "capture_start", **body.model_dump()})
+
+    @app.post("/api/v1/capture/stop", dependencies=admin)
+    def capture_stop() -> Any:
+        log.info("capture: stop requested")
+        return call({"op": "capture_stop"})
+
+    @app.post("/api/v1/capture/delete", dependencies=admin)
+    def capture_delete(body: CaptureDeleteRequest) -> Any:
+        return call({"op": "capture_delete", "name": body.name})
+
+    @app.get("/api/v1/capture/files/{name}", dependencies=admin)
+    def capture_file(name: Annotated[str, Path(pattern=_PCAP_PATTERN)]) -> Any:
+        # The helper owns the directory; it validates the name and hands back a
+        # path the agent (same node) streams. 0755 dir / 0644 file let it read.
+        info = call({"op": "capture_status"})
+        out_dir = pathlib.Path(info["out_dir"])
+        path = out_dir / name
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="no such capture file")
+        return FileResponse(
+            path, media_type="application/vnd.tcpdump.pcap", filename=name
+        )
 
     @app.get("/api/v1/os", dependencies=admin)
     def os_status() -> Any:

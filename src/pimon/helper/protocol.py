@@ -36,6 +36,7 @@ READ_ONLY_OPS = frozenset(
         "wifi_survey",
         "kismet_status",
         "wtools_status",
+        "capture_status",
     }
 )
 # systemd closes connections past the socket's MaxConnections at once; a page

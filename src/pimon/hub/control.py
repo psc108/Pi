@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from pimon.common import ConfigError, read_secret
@@ -85,6 +86,16 @@ class KismetStartBody(BaseModel):
 
 class WToolsBody(BaseModel):
     tools: list[str] = Field(min_length=1, max_length=16)
+
+
+class CaptureStartBody(BaseModel):
+    tool: Literal["tcpdump", "tshark"] = "tcpdump"
+    radio: str = Field(pattern=r"^[0-9a-f]{12}$")
+    channel: int = Field(ge=1, le=233)
+
+
+class CaptureDeleteBody(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pcap$")
 
 
 def wifi_label(body: WifiApplyBody) -> str:
@@ -184,6 +195,50 @@ class AgentControl:
                 detail=detail or f"agent returned HTTP {resp.status_code}",
             )
         return payload
+
+    async def download(
+        self, state: NodeState, path: str, filename: str, media_type: str
+    ) -> StreamingResponse:
+        """Stream a file from the agent to the browser without buffering it in
+        the hub — for capture pcaps, which the JSON `call` cannot carry."""
+        node = state.config
+        if state.admin_token is None:
+            assert node.admin_token_file is not None
+            state.admin_token = await asyncio.to_thread(
+                read_secret, node.admin_token_file
+            )
+        client = self.poller.client(node)
+        headers = {"Authorization": f"Bearer {state.admin_token}"}
+        cm = client.stream(
+            "GET", f"/api/v1{path}", headers=headers, timeout=CONTROL_TIMEOUT_S
+        )
+        try:
+            resp = await cm.__aenter__()
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502, detail=f"agent unreachable: {type(exc).__name__}"
+            ) from exc
+        if resp.status_code != 200:
+            await cm.__aexit__(None, None, None)
+            if resp.status_code == 401:
+                state.admin_token = None
+            raise HTTPException(
+                status_code=resp.status_code if resp.status_code != 401 else 502,
+                detail=f"agent returned HTTP {resp.status_code}",
+            )
+
+        async def body() -> Any:
+            try:
+                async for chunk in resp.aiter_bytes():
+                    yield chunk
+            finally:
+                await cm.__aexit__(None, None, None)
+
+        return StreamingResponse(
+            body(),
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
 
 def create_router(
@@ -502,6 +557,46 @@ def create_router(
         return await audited(
             request, name, "wtools", label, state, "POST",
             f"/wtools/{action}", {"tools": body.tools},
+        )  # fmt: skip
+
+    @router.get("/nodes/{name}/capture")
+    async def capture_status(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/capture")
+
+    @router.post("/nodes/{name}/capture/start", dependencies=mutating)
+    async def capture_start(request: Request, name: str, body: CaptureStartBody) -> Any:
+        state = control.node(name)
+        label = f"{body.tool} on {body.radio} ch {body.channel}"
+        return await audited(
+            request, name, "capture", label, state, "POST", "/capture/start",
+            body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/capture/stop", dependencies=mutating)
+    async def capture_stop(request: Request, name: str) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "capture", "stop", state, "POST", "/capture/stop", None
+        )
+
+    @router.post("/nodes/{name}/capture/delete", dependencies=mutating)
+    async def capture_delete(
+        request: Request, name: str, body: CaptureDeleteBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "capture", f"delete {body.name}", state, "POST",
+            "/capture/delete", {"name": body.name},
+        )  # fmt: skip
+
+    @router.get("/nodes/{name}/capture/files/{fname}")
+    async def capture_file(
+        name: str,
+        fname: Annotated[str, Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pcap$")],
+    ) -> Any:
+        return await control.download(
+            control.node(name), f"/capture/files/{fname}", fname,
+            "application/vnd.tcpdump.pcap",
         )  # fmt: skip
 
     @router.get("/nodes/{name}/os")

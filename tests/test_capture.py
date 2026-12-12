@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pimon.helper.capture import UNIT, CaptureController
+from pimon.helper.config import CaptureConfig
+from pimon.helper.protocol import HelperError
+
+RID = "00c0cab12345"
+
+
+class FakeWifi:
+    def __init__(self) -> None:
+        self.claimed: list[str] = []
+        self.released: list[str] = []
+        self.monitor = True
+
+    def inventory(self) -> list[dict[str, Any]]:
+        allowed = [["monitor"], ["client"]] if self.monitor else [["client"]]
+        return [{"id": RID, "primary": "wlan0", "mac": "00:c0:ca:b1:23:45",
+                 "phy": "phy0", "allowed": allowed}]  # fmt: skip
+
+    def claim_for_capture(self, rid: str) -> dict[str, Any]:
+        self.claimed.append(rid)
+        return {"phy": "phy0", "interface": "wlan0", "mac": "00:c0:ca:b1:23:45"}
+
+    def release_capture(self, rid: str) -> list[str]:
+        self.released.append(rid)
+        return ["client reconnected"]
+
+
+class FakeSystemd:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.active = False
+        self.monitor_rc = 0
+
+    def __call__(
+        self, cmd: Sequence[str], timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = list(cmd)
+        self.calls.append(cmd)
+        out, rc = "", 0
+        if cmd[:2] == ["systemctl", "is-active"]:
+            out, rc = ("active\n", 0) if self.active else ("inactive\n", 3)
+        elif cmd[0] == "systemd-run":
+            self.active = True
+        elif cmd[:2] == ["systemctl", "stop"]:
+            self.active = False
+        elif cmd[:3] == ["iw", "dev", "wlan0"] and "monitor" in cmd:
+            rc = self.monitor_rc
+            if rc:
+                out = "nl80211 not found"
+        elif cmd[0] == "journalctl":
+            out = "tcpdump: wlan0: That device is not up\n"
+        return subprocess.CompletedProcess(cmd, rc, out, "")
+
+
+@pytest.fixture
+def ctl(tmp_path: Path) -> tuple[CaptureController, FakeWifi, FakeSystemd]:
+    cfg = CaptureConfig(
+        state_dir=tmp_path / "state", out_dir=tmp_path / "files", keep=3
+    )
+    fake = FakeSystemd()
+    wifi = FakeWifi()
+    present = {"tcpdump": "/usr/bin/tcpdump"}
+    c = CaptureController(
+        cfg, fake, config_path=tmp_path / "helper.yaml", wifi=wifi,
+        which=lambda n: present.get(n),
+    )  # fmt: skip
+    c._sleep = lambda _d: None
+    return c, wifi, fake
+
+
+def test_status_lists_tools_and_files(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    st = c.status()
+    assert st["configured"] and st["can_capture"] and st["running"] is False
+    assert st["tools"] == {"tcpdump": True, "tshark": False}
+    assert st["files"] == [] and st["capture"] is None
+    c.cfg.out_dir.mkdir(parents=True)
+    (c.cfg.out_dir / "cap-wlan0-ch6-x.pcap").write_bytes(b"\xd4\xc3\xb2\xa1")
+    assert c.status()["files"][0]["name"] == "cap-wlan0-ch6-x.pcap"
+
+
+def test_start_claims_sets_monitor_and_launches(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, wifi, fake = ctl
+    st = c.start({"tool": "tcpdump", "radio": RID, "channel": 6})
+    assert wifi.claimed == [RID]
+    assert ["iw", "dev", "wlan0", "set", "type", "monitor"] in fake.calls
+    assert ["iw", "dev", "wlan0", "set", "channel", "6"] in fake.calls
+    launch = next(x for x in fake.calls if x and x[0] == "systemd-run")
+    assert f"--unit={UNIT}" in launch
+    assert "/usr/bin/tcpdump" in launch and "-w" in launch
+    assert st["running"] and st["capture"]["channel"] == 6
+    assert c.claimed_radio() == RID
+
+
+def test_start_refused_when_kismet_busy(tmp_path: Path) -> None:
+    cfg = CaptureConfig(state_dir=tmp_path / "s", out_dir=tmp_path / "f")
+    fake = FakeSystemd()
+    wifi = FakeWifi()
+    c = CaptureController(
+        cfg, fake, wifi=wifi, which=lambda n: "/usr/bin/tcpdump",
+        kismet_busy=lambda: RID,
+    )  # fmt: skip
+    c._sleep = lambda _d: None
+    with pytest.raises(HelperError) as e:
+        c.start({"tool": "tcpdump", "radio": RID, "channel": 6})
+    assert e.value.code == "conflict" and "Kismet" in e.value.message
+    assert wifi.claimed == []  # never touched the adapter
+
+
+def test_kismet_refuses_when_a_capture_holds_the_radio(tmp_path: Path) -> None:
+    """The reverse guard: Kismet will not start while a capture is claimed."""
+    from pimon.helper.config import KismetConfig
+    from pimon.helper.kismet import KismetController
+
+    kcfg = KismetConfig(
+        config_file=tmp_path / "k.conf", log_dir=tmp_path / "kl",
+        state_dir=tmp_path / "ks",
+    )  # fmt: skip
+
+    def krun(cmd, timeout):
+        if cmd[:2] == ["systemctl", "is-active"]:
+            return subprocess.CompletedProcess(cmd, 3, "inactive\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    k = KismetController(kcfg, krun, wifi=FakeWifi(), which=lambda n: "/usr/bin/kismet")
+    k.capture_busy = lambda: RID  # a capture holds the adapter
+    with pytest.raises(HelperError) as e:
+        k.start({"radio": RID, "mode": "hop"})
+    assert e.value.code == "conflict" and "capture" in e.value.message
+
+
+def test_start_refuses_non_monitor_radio(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, wifi, _fake = ctl
+    wifi.monitor = False
+    with pytest.raises(HelperError) as e:
+        c.start({"tool": "tcpdump", "radio": RID, "channel": 6})
+    assert e.value.code == "invalid"
+    assert wifi.claimed == []
+
+
+def test_start_releases_and_reports_when_monitor_fails(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, wifi, fake = ctl
+    fake.monitor_rc = 1
+    with pytest.raises(HelperError) as e:
+        c.start({"tool": "tcpdump", "radio": RID, "channel": 6})
+    assert e.value.code == "failed"
+    assert wifi.released == [RID]
+    assert not c.claim_file.exists()
+
+
+def test_start_requires_installed_tool(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    with pytest.raises(HelperError) as e:
+        c.start({"tool": "tshark", "radio": RID, "channel": 6})
+    assert e.value.code == "failed" and "tshark" in e.value.message
+
+
+def test_stop_releases_and_makes_file_readable(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, wifi, fake = ctl
+    c.start({"tool": "tcpdump", "radio": RID, "channel": 6})
+    fname = c._read_claim()["file"]
+    c.cfg.out_dir.mkdir(parents=True, exist_ok=True)
+    (c.cfg.out_dir / fname).write_bytes(b"\xd4\xc3\xb2\xa1")
+    out = c.stop()
+    assert out["stopped"] and out["file"] == fname
+    assert wifi.released == [RID]
+    assert c.claimed_radio() is None
+    assert (c.cfg.out_dir / fname).stat().st_mode & 0o044
+
+
+def test_stop_when_process_already_ended_still_releases(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, wifi, fake = ctl
+    c.start({"tool": "tcpdump", "radio": RID, "channel": 6})
+    fake.active = False  # the capture self-terminated (RuntimeMaxSec)
+    assert c.status()["process_ended"] is True
+    assert c.claimed_radio() == RID  # still reserved until stopped
+    c.stop()
+    assert wifi.released == [RID] and c.claimed_radio() is None
+
+
+def test_delete_validates_and_removes(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    c.cfg.out_dir.mkdir(parents=True)
+    (c.cfg.out_dir / "cap-a.pcap").write_bytes(b"x")
+    assert c.delete("cap-a.pcap") == {"deleted": "cap-a.pcap"}
+    with pytest.raises(HelperError):
+        c.delete("../etc/passwd")
+    with pytest.raises(HelperError):
+        c.delete("missing.pcap")
+
+
+def test_prune_keeps_only_configured_number(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    c.cfg.out_dir.mkdir(parents=True)
+    import os
+    import time
+
+    for i in range(6):
+        p = c.cfg.out_dir / f"cap-{i}.pcap"
+        p.write_bytes(b"x")
+        os.utime(p, (time.time() + i, time.time() + i))
+    c._prune()  # keep=3
+    left = sorted(p.name for p in c.cfg.out_dir.glob("*.pcap"))
+    assert left == ["cap-3.pcap", "cap-4.pcap", "cap-5.pcap"]
+
+
+def test_file_path_rejects_traversal(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    with pytest.raises(HelperError):
+        c.file_path("../../etc/passwd")

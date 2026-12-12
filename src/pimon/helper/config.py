@@ -285,6 +285,32 @@ class WToolsConfig(BaseModel):
         return v
 
 
+class CaptureConfig(BaseModel):
+    """Passive packet capture ("Packet capture" card): tcpdump/tshark to a pcap.
+
+    Shares the adapter with Kismet through the same claim model. Captures run
+    until stopped, with `max_seconds` as a safety cap; pcaps land in `out_dir`
+    (world-readable, so the agent can stream them to the browser).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    state_dir: Path = Path("/var/lib/pimon-helper/capture")
+    out_dir: Path = Path("/var/lib/pimon-helper/capture/files")
+    # A forgotten capture stops itself after this long (systemd RuntimeMaxSec).
+    max_seconds: int = Field(default=3600, ge=30, le=86400)
+    # Keep at most this many pcaps; oldest are pruned on stop.
+    keep: int = Field(default=50, ge=1, le=1000)
+
+    @field_validator("state_dir", "out_dir")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+
 class HelperConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -301,6 +327,7 @@ class HelperConfig(BaseModel):
     wifi: WifiConfig = Field(default_factory=WifiConfig)
     kismet: KismetConfig = Field(default_factory=KismetConfig)
     wtools: WToolsConfig = Field(default_factory=WToolsConfig)
+    capture: CaptureConfig = Field(default_factory=CaptureConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

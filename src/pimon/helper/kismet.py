@@ -100,6 +100,9 @@ class KismetController:
         # Injectable so tests need not sleep or open real sockets.
         self._sleep: Callable[[float], None] = time.sleep
         self._probe: Callable[[str, int], bool] = _port_open
+        # The radio a packet capture holds, so Kismet never fights it for the
+        # adapter (set by the helper; see ops.py).
+        self.capture_busy: Callable[[], str | None] = lambda: None
 
     # ------------------------------------------------------------ claim
 
@@ -434,6 +437,10 @@ class KismetController:
             raise HelperError("forbidden", "Wi-Fi management is off; Kismet needs it")
         if self._active(UNIT):
             raise HelperError("conflict", "Kismet is already running; stop it first")
+        if self.capture_busy():
+            raise HelperError(
+                "conflict", "a packet capture holds the adapter; stop it first"
+            )
         rid = request.get("radio")
         if not isinstance(rid, str) or not _RADIO_RE.match(rid):
             raise HelperError("invalid", "radio must be its 12-hex-digit MAC address")

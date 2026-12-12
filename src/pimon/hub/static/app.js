@@ -156,6 +156,7 @@ function route() {
   const fm = hash.match(/^#\/node\/([^/]+)\/wifi$/);
   const km_ = hash.match(/^#\/node\/([^/]+)\/kismet$/);
   const tm = hash.match(/^#\/node\/([^/]+)\/wtools$/);
+  const pm = hash.match(/^#\/node\/([^/]+)\/capture$/);
   const cm = hash === "#/cluster";
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
@@ -166,6 +167,7 @@ function route() {
           : fm ? { kind: "wifi", name: decodeURIComponent(fm[1]) }
           : km_ ? { kind: "kismet", name: decodeURIComponent(km_[1]) }
           : tm ? { kind: "wtools", name: decodeURIComponent(tm[1]) }
+          : pm ? { kind: "capture", name: decodeURIComponent(pm[1]) }
           : hash === "#/images" ? { kind: "images" }
           : cm ? { kind: "cluster" }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
@@ -192,6 +194,7 @@ async function tick() {
     else if (current.kind === "wifi") await renderWifiPage(current.name);
     else if (current.kind === "kismet") await renderKismetPage(current.name);
     else if (current.kind === "wtools") await renderWToolsPage(current.name);
+    else if (current.kind === "capture") await renderCapturePage(current.name);
     else if (current.kind === "images") await renderImagesPage();
     else if (current.kind === "cluster") await renderClusterPage();
     else await renderNode(current.name);
@@ -1256,9 +1259,9 @@ async function renderServiceCards(node) {
   };
   const admin = isAdmin();
   try {
-    const [list, os, stressSt, imageSt, deploy, wifiSt, kismetSt, wtoolsSt] = await Promise.all([
+    const [list, os, stressSt, imageSt, deploy, wifiSt, kismetSt, wtoolsSt, captureSt] = await Promise.all([
       fetchCard("services", "services"),
-      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy"), fetchCard("wifi", "wifi"), fetchCard("kismet", "kismet"), fetchCard("wtools", "wtools")] : []),
+      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy"), fetchCard("wifi", "wifi"), fetchCard("kismet", "kismet"), fetchCard("wtools", "wtools"), fetchCard("capture", "capture")] : []),
     ]);
     if (current?.kind !== "node" || current.name !== node) return;
     const cards = (list.st?.services || []).map((s) => serviceCard(node, s));
@@ -1276,6 +1279,7 @@ async function renderServiceCards(node) {
       add(wifiSt, wifiCard, "Wi-Fi", "wifi");
       add(kismetSt, kismetCard, "Kismet", "kismet");
       add(wtoolsSt, wtoolsCard, "Wireless tools", "wtools");
+      add(captureSt, captureCard, "Packet capture", "capture");
     }
     const listNote = !list.err ? "" : list.st
       ? `<div class="muted">Couldn't refresh the services just now (${esc(list.err.message)}); showing the last status.</div>`
@@ -3962,6 +3966,172 @@ async function renderWToolsPage(node) {
       </div>`
     : "";
   if (job?.running) pollInterval = 3000;
+}
+
+// ---------------------------------------------------------------- Packet capture
+
+const cap = { node: null, status: null, radios: null, fetched: 0, busy: false };
+
+function captureState(st) {
+  if (!st.configured) return ["offline", "Off"];
+  if (st.running) return ["good", "Capturing"];
+  if (st.process_ended) return ["warning", "Finished (stop to release)"];
+  if (!st.can_capture) return ["warning", "No tools"];
+  return ["offline", "Idle"];
+}
+
+function captureCard(node, st) {
+  const [kind, label] = captureState(st);
+  const n = (st.files || []).length;
+  return `<a class="card svc-card" href="#/node/${enc(node)}/capture">
+    <div class="card-head"><span class="name">Packet capture</span><span class="muted">tcpdump / tshark</span></div>
+    <div class="svc-card-row">${badge(kind, label)}<span class="muted">${n} file${n === 1 ? "" : "s"}</span></div>
+    <div class="svc-card-foot muted"><span>monitor-mode pcap to download</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
+function capMonitorRadios() {
+  return (cap.radios || []).filter((r) => (r.allowed || []).some((s) => s.includes("monitor")));
+}
+
+async function captureCall(node, what, body) {
+  cap.busy = true;
+  setCapResult("pending", what === "start" ? "Taking over the adapter and starting the capture…" : what === "stop" ? "Stopping the capture and releasing the adapter…" : "Working…");
+  try {
+    const r = await apiSend("POST", `/api/nodes/${enc(node)}/capture/${what}`, body);
+    const notes = r?.notes?.length ? ` ${r.notes.join(". ")}.` : "";
+    setCapResult("good", what === "start" ? "Capturing. Stop it to finish the file and hand the adapter back." : what === "stop" ? `Capture stopped; the adapter is back on its Wi-Fi roles.${notes}` : "Done.");
+  } catch (err) {
+    setCapResult("critical", err.message, err.detail);
+  } finally {
+    cap.busy = false;
+    cap.fetched = 0;
+    clearTimeout(pollTimer);
+    tick();
+  }
+}
+
+function setCapResult(kind, msg, extra) {
+  const el = $("#cap-root .cap-result");
+  if (!el) return;
+  el.className = `svc-result cap-result ${kind}`;
+  el.innerHTML = esc(msg) + (extra ? `<pre class="mono out">${esc(typeof extra === "string" ? extra : JSON.stringify(extra, null, 1))}</pre>` : "");
+}
+
+function ensureCaptureLayout(node) {
+  if ($("#cap-root")?.dataset.node === node) return;
+  view.innerHTML = `<div id="cap-root" data-node="${esc(node)}">
+    <section class="panel wide">
+      <div class="svc-head"><h2>Packet capture</h2><span class="cap-status"></span><span class="spacer"></span>
+        <div class="svc-actions admin-only"><button type="button" class="btn danger cap-stop" hidden>Stop capture</button></div>
+      </div>
+      <div class="cap-confirm"></div>
+      <div class="svc-result cap-result" role="status" aria-live="polite"></div>
+      <div class="cap-notes"></div>
+      <form class="cap-form admin-only" onsubmit="return false" hidden>
+        <h3>New capture</h3>
+        <label>Tool <select name="tool"></select></label>
+        <label>Radio <select name="radio"></select></label>
+        <label>Channel <select name="channel"></select></label>
+        <button type="button" class="btn primary cap-start">Start capture…</button>
+        <div class="muted cap-adapter-note"></div>
+      </form>
+      <h3>Capture files</h3>
+      <div class="cap-files"></div>
+    </section>
+  </div>`;
+  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false });
+  const root = $("#cap-root");
+  root.querySelector(".cap-start").addEventListener("click", () => confirmCapture(root, node));
+  root.querySelector(".cap-stop").addEventListener("click", () => {
+    askConfirm(root.querySelector(".cap-confirm"), {
+      title: "Stop the capture?",
+      body: "The file is finished and the adapter is handed back to its Wi-Fi roles.",
+      action: "Stop capture", danger: true,
+    }, () => captureCall(node, "stop"));
+  });
+  root.querySelector("[name=radio]").addEventListener("change", () => fillCaptureChannels(root));
+  root.querySelector(".cap-files").addEventListener("click", (ev) => {
+    const del = ev.target.closest("button[data-del]");
+    if (!del || cap.busy) return;
+    const name = del.dataset.del;
+    askConfirm(root.querySelector(".cap-confirm"), {
+      title: "Delete this capture file?",
+      body: `<span class="mono">${esc(name)}</span> is removed from ${esc(node)}.`,
+      action: "Delete", danger: true,
+    }, () => captureCall(node, "delete", { name }));
+  });
+}
+
+function fillCaptureChannels(root) {
+  const radios = capMonitorRadios();
+  const r = radios.find((x) => x.id === root.querySelector("[name=radio]").value) || radios[0];
+  const csel = root.querySelector("[name=channel]");
+  const want = csel.value;
+  csel.innerHTML = (r?.channels || []).filter((c) => !c.disabled).map((c) => `<option value="${c.channel}"${String(c.channel) === want ? " selected" : ""}>${c.band} GHz · ch ${c.channel}</option>`).join("");
+  const defRoute = r && (r.interfaces || []).some((i) => i.default_route);
+  root.querySelector(".cap-adapter-note").innerHTML = r
+    ? `Capture takes over <b>${esc(r.primary || r.phy)}</b> in monitor mode on one channel and hands it back when you stop.${defRoute ? ' <span class="warn-text">This radio carries the node\'s default route: capturing will cut its network until you stop.</span>' : ""}`
+    : "No monitor-capable radio on this node.";
+}
+
+function confirmCapture(root, node) {
+  const tool = root.querySelector("[name=tool]").value;
+  const radio = root.querySelector("[name=radio]").value;
+  const channel = parseInt(root.querySelector("[name=channel]").value, 10);
+  if (!radio || !channel) { setCapResult("warning", "Pick a radio and channel first."); return; }
+  askConfirm(root.querySelector(".cap-confirm"), {
+    title: `Start a ${tool} capture?`,
+    body: `Takes over the adapter in monitor mode on channel ${channel}. Kismet and the Wi-Fi roles on it pause until you stop.`,
+    action: "Start capture",
+  }, () => captureCall(node, "start", { tool, radio, channel }));
+}
+
+async function renderCapturePage(node) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / Packet capture`);
+  ensureCaptureLayout(node);
+  if (cap.status && !cap.status.running && Date.now() - cap.fetched < 8000) return;
+  const [st, wifi] = await Promise.all([
+    apiSend("GET", `/api/nodes/${enc(node)}/capture`),
+    apiSend("GET", `/api/nodes/${enc(node)}/wifi`).catch(() => null),
+  ]);
+  if (cap.node !== node) return;
+  cap.status = st;
+  cap.radios = wifi?.radios || [];
+  cap.fetched = Date.now();
+  const root = $("#cap-root");
+  const [kind, label] = captureState(st);
+  root.querySelector(".cap-status").innerHTML = badge(kind, label);
+  const notes = [];
+  if (!st.can_capture) notes.push(`Neither tcpdump nor tshark is installed on ${esc(node)}. Add one from the <a href="#/node/${enc(node)}/wtools">Wireless tools</a> card first.`);
+  if (st.process_ended) notes.push(`The capture process has ended but the adapter is still held — click <b>Stop capture</b> to release it and finish the file.`);
+  if (!capMonitorRadios().length && st.can_capture) notes.push(`No monitor-capable radio is available on ${esc(node)} right now.`);
+  root.querySelector(".cap-notes").innerHTML = notes.map((n) => `<div class="warn-box">${n}</div>`).join("");
+
+  root.querySelector(".cap-stop").hidden = !st.running && !st.process_ended;
+  const form = root.querySelector(".cap-form");
+  const canStart = st.can_capture && !st.running && !st.process_ended && capMonitorRadios().length;
+  form.hidden = !canStart;
+  if (canStart) {
+    const tsel = root.querySelector("[name=tool]");
+    tsel.innerHTML = ["tcpdump", "tshark"].filter((t) => st.tools[t]).map((t) => `<option value="${t}">${t}</option>`).join("");
+    const rsel = root.querySelector("[name=radio]");
+    const radios = capMonitorRadios();
+    rsel.innerHTML = radios.map((r) => `<option value="${esc(r.id)}">${esc(r.usb?.product || r.driver || r.phy)} (${esc(r.primary || r.phy)})</option>`).join("");
+    fillCaptureChannels(root);
+  }
+
+  const cur = st.capture;
+  root.querySelector(".cap-files").innerHTML = `${cur && st.running ? `<div class="info-box">${badge("warning", "Recording")} <span class="mono">${esc(cur.file)}</span> · ${esc(cur.tool)} on ${esc(cur.interface)} ch ${esc(String(cur.channel))}</div>` : ""}
+    ${(st.files || []).length ? `<table class="wt-table"><tbody>${st.files.map((f) => `
+      <tr>
+        <td><span class="mono">${esc(f.name)}</span></td>
+        <td class="muted">${fmtBytes(f.size)}</td>
+        <td class="muted">${esc(new Date(f.mtime * 1000).toLocaleString())}</td>
+        <td class="wt-act"><a class="btn" href="/api/nodes/${enc(node)}/capture/files/${enc(f.name)}" download>Download</a>
+          <button type="button" class="btn danger admin-only" data-del="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Delete</button></td>
+      </tr>`).join("")}</tbody></table>` : `<p class="muted">No capture files yet.</p>`}`;
+  pollInterval = st.running ? 3000 : 5000;
 }
 
 loadMe().finally(route);

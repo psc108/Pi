@@ -82,3 +82,12 @@ services:
 # wtools:
 #   enabled: true
 #   state_dir: /var/lib/pimon-helper/wtools
+
+# Packet capture card: tcpdump/tshark to a pcap, sharing the adapter with
+# Kismet. Captures run until stopped; max_seconds is a safety cap.
+# capture:
+#   enabled: true
+#   state_dir: /var/lib/pimon-helper/capture
+#   out_dir: /var/lib/pimon-helper/capture/files
+#   max_seconds: 3600
+#   keep: 50

@@ -101,6 +101,10 @@ def test_roles_from_groups_and_routes() -> None:
                  "/api/nodes/pi1/stress/start", "/api/cluster/join-codes",
                  "/api/anything-new"):  # fmt: skip
         assert required_role("POST", path) == "admin"
+    # A pcap holds real traffic: downloading one is admin even as a GET, while
+    # the capture status read stays viewer.
+    assert required_role("GET", "/api/nodes/pi1/capture/files/cap-x.pcap") == "admin"
+    assert required_role("GET", "/api/nodes/pi1/capture") == "viewer"
 
 
 def test_viewer_operator_admin(app) -> None:

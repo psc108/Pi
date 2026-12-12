@@ -220,10 +220,12 @@ def test_helper_wires_kismet_and_wifi_claim(tmp_path: Path) -> None:
     )
     helper = Helper(cfg, runner=FakeSystemd(), sleep=lambda _s: None)
     assert helper.kismet is not None and helper.wifi is not None
-    assert helper.wifi.capture_claim == helper.kismet.claimed_radio
+    # The Wi-Fi card's claim view reports whatever Kismet (or a capture) holds.
+    assert helper.wifi.capture_claim() is None
     # With a claim written and the unit "active", apply on that radio is refused.
     helper.kismet._write_claim({"radio": RID})
     helper.kismet._active = lambda _u: True  # type: ignore[method-assign]
+    assert helper.wifi.capture_claim() == RID
     resp = helper.handle({"op": "wifi_apply", "radio": RID, "roles": {}})
     assert resp["code"] == "conflict" and "Kismet" in resp["message"]
 

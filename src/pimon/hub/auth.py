@@ -58,13 +58,16 @@ def verify_password(password: str, encoded: str) -> bool:
 # every other change (deploys, OS upgrades, reboots, stress tests, the
 # cluster page) for admins. Unknown changes default to admin.
 _OPERATOR_PATHS = re.compile(r"^/api/nodes/[^/]+/services/")
+# Reads that are not for everyone: a captured pcap holds real traffic, so
+# downloading one needs admin even though it is a GET.
+_ADMIN_GET_PATHS = re.compile(r"^/api/nodes/[^/]+/capture/files/")
 _RANK = {role: i for i, role in enumerate(ROLES)}
 PROXY_SECRET_HEADER = "x-pimon-proxy-secret"
 
 
 def required_role(method: str, path: str) -> str:
     if method in ("GET", "HEAD", "OPTIONS"):
-        return "viewer"
+        return "admin" if _ADMIN_GET_PATHS.match(path) else "viewer"
     if _OPERATOR_PATHS.match(path):
         return "operator"
     return "admin"

@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pimon.helper.capture import CaptureController
 from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, ServiceConfig
 from pimon.helper.deploy import Deployer
 from pimon.helper.imaging import ImageWriter
@@ -141,6 +142,7 @@ class Helper:
         wifi: Wifi | None = None,
         kismet: KismetController | None = None,
         wtools: WToolsController | None = None,
+        capture: CaptureController | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -163,9 +165,27 @@ class Helper:
         if kismet is None and cfg.kismet.enabled:
             kismet = KismetController(cfg.kismet, runner, config_path, wifi=wifi)
         self.kismet = kismet
-        # The Wi-Fi card leaves a radio Kismet has claimed alone.
-        if wifi is not None and kismet is not None:
-            wifi.capture_claim = kismet.claimed_radio
+        if capture is None and cfg.capture.enabled:
+            kismet_busy = kismet.claimed_radio if kismet is not None else (lambda: None)
+            capture = CaptureController(
+                cfg.capture, runner, config_path, wifi=wifi, kismet_busy=kismet_busy
+            )
+        self.capture = capture
+        # Kismet must refuse to start on a radio a capture holds, and vice versa.
+        if kismet is not None and capture is not None:
+            kismet.capture_busy = capture.claimed_radio
+        # The Wi-Fi card leaves a radio either tool has claimed alone.
+        if wifi is not None and (kismet is not None or capture is not None):
+
+            def _claimed() -> str | None:
+                for tool in (kismet, capture):
+                    if tool is not None:
+                        rid = tool.claimed_radio()
+                        if rid:
+                            return rid
+                return None
+
+            wifi.capture_claim = _claimed
         if wtools is None and cfg.wtools.enabled:
             wtools = WToolsController(cfg.wtools, runner, config_path)
         self.wtools = wtools
@@ -208,6 +228,10 @@ class Helper:
                 "wtools_status": self._op_wtools_status,
                 "wtools_install": self._op_wtools_install,
                 "wtools_remove": self._op_wtools_remove,
+                "capture_status": self._op_capture_status,
+                "capture_start": self._op_capture_start,
+                "capture_stop": self._op_capture_stop,
+                "capture_delete": self._op_capture_delete,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -662,6 +686,33 @@ class Helper:
         wtools = self._wtools()
         with self._lock():
             return wtools.remove(request.get("tools"))
+
+    # ------------------------------------------------------------ packet capture
+
+    def _capture(self) -> CaptureController:
+        if self.capture is None:
+            raise HelperError("forbidden", "packet capture is disabled in helper.yaml")
+        return self.capture
+
+    def _op_capture_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self.capture is None:
+            raise HelperError("forbidden", "packet capture is disabled in helper.yaml")
+        return self.capture.status()
+
+    def _op_capture_start(self, request: dict[str, Any]) -> dict[str, Any]:
+        capture = self._capture()
+        with self._lock():
+            return capture.start(request)
+
+    def _op_capture_stop(self, _: dict[str, Any]) -> dict[str, Any]:
+        capture = self._capture()
+        with self._lock():
+            return capture.stop()
+
+    def _op_capture_delete(self, request: dict[str, Any]) -> dict[str, Any]:
+        capture = self._capture()
+        with self._lock():
+            return capture.delete(request.get("name"))
 
     # ------------------------------------------------------------ write path
 

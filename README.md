@@ -891,6 +891,25 @@ you operate. They share the AWUS adapter with Kismet through the same claim
 model, so only one of Kismet or a capture tool owns monitor mode at a time.
 Capturing and auditing with them is layered on top of this install/manage card.
 
+### Packet capture
+
+The **Packet capture** card (admins) runs a passive capture with **tcpdump** or
+**tshark** and gives you the `.pcap` to download. It takes a radio the same way
+Kismet does — NetworkManager off it, its Wi-Fi roles paused — puts the
+interface into **monitor mode on one channel**, and runs the tool as a
+transient unit (`pimon-capture.service`). Only one of Kismet or a capture owns
+monitor mode at a time; each refuses to start while the other holds the
+adapter, and the Wi-Fi card leaves a claimed radio alone.
+
+Pick the tool, a monitor-capable radio and a channel, and **Start**. The
+capture runs until you **Stop** it (a `capture.max_seconds` safety cap stops a
+forgotten one); stopping finishes the file and hands the adapter back. Files
+are listed with size and time and download straight from the card; a pcap
+holds real traffic, so the download needs the admin role even though it is a
+read. Captures are kept under `capture.out_dir`
+(`/var/lib/pimon-helper/capture/files`), newest `capture.keep` pruned on stop.
+Install tcpdump/tshark from the Wireless tools card first if neither is present.
+
 ### Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -945,6 +964,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wtools`, `POST /api/v1/wtools/install` (`{"tools":[…]}`), `POST /api/v1/wtools/remove` | admin token |
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `GET /api/v1/capture/files/{name}` | admin token |
+| hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a pcap or change; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
@@ -1039,6 +1060,10 @@ dashboard hides them.
 | `kismet.user` | `null` | Unix user Kismet runs as (null = root; the package has no `kismet` user) |
 | `wtools.enabled` | `true` | Show the Wireless tools card and allow install/remove |
 | `wtools.state_dir` | `/var/lib/pimon-helper/wtools` | Job state and log for the tools installer |
+| `capture.enabled` | `true` | Show the Packet capture card and allow captures |
+| `capture.out_dir` | `/var/lib/pimon-helper/capture/files` | Where pcaps are written (agent-readable, for download) |
+| `capture.max_seconds` | `3600` | Safety cap: a running capture stops itself after this |
+| `capture.keep` | `50` | Most pcaps to keep; oldest pruned on stop |
 
 ## Security notes
 
