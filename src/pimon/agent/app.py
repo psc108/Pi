@@ -112,6 +112,15 @@ class CaptureAnalyzeRequest(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
 
 
+class CaptureKeyAddRequest(BaseModel):
+    ssid: str = Field(min_length=1, max_length=32)
+    passphrase: str = Field(min_length=8, max_length=63)
+
+
+class CaptureKeyRemoveRequest(BaseModel):
+    ssid: str = Field(min_length=1, max_length=32)
+
+
 class CaptureInspectRequest(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -406,6 +415,21 @@ def create_app(
     @app.post("/api/v1/capture/devices", dependencies=admin)
     def capture_devices(body: CaptureAnalyzeRequest) -> Any:
         return call({"op": "capture_devices", "name": body.name})
+
+    @app.get("/api/v1/capture/keys", dependencies=admin)
+    def capture_keys() -> Any:
+        return call({"op": "capture_keys_list"})
+
+    @app.post("/api/v1/capture/keys", dependencies=admin)
+    def capture_keys_add(body: CaptureKeyAddRequest) -> Any:
+        # The passphrase is deliberately not logged.
+        log.info("capture: adding a WPA decryption key")
+        return call({"op": "capture_keys_add", "ssid": body.ssid,
+                     "passphrase": body.passphrase})  # fmt: skip
+
+    @app.post("/api/v1/capture/keys/remove", dependencies=admin)
+    def capture_keys_remove(body: CaptureKeyRemoveRequest) -> Any:
+        return call({"op": "capture_keys_remove", "ssid": body.ssid})
 
     @app.post("/api/v1/capture/inspect", dependencies=admin)
     def capture_inspect(body: CaptureInspectRequest) -> Any:

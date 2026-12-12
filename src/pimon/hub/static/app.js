@@ -4476,6 +4476,54 @@ function wireMapHead(node, el) {
   if (vw) vw.onclick = () => { if (cap.map) { cap.map.view = cap.map.view === "geo" ? "graph" : "geo"; renderMap(node); } };
 }
 
+// ---- WPA decryption keys --------------------------------------------------
+
+async function refreshKeys(node) {
+  const box = $("#cap-root .cap-keys-list");
+  if (!box) return;
+  try {
+    const r = await apiGet(`/api/nodes/${enc(node)}/capture/keys`);
+    const keys = r.keys || [];
+    box.innerHTML = keys.length
+      ? keys.map((k) => `<span class="chip keychip">${esc(k.ssid)} <button type="button" class="chip-x" data-krm="${esc(k.ssid)}" title="Remove">×</button></span>`).join("")
+      : `<span class="muted">No keys stored — captures are read without decryption.</span>`;
+  } catch (err) {
+    box.innerHTML = `<span class="muted">${esc(err.message)}</span>`;
+  }
+}
+
+function setKeysResult(kind, msg) {
+  const el = $("#cap-root .cap-keys-result");
+  if (el) { el.className = `svc-result cap-keys-result ${kind}`; el.textContent = msg || ""; }
+}
+
+async function keysAdd(node) {
+  const ssid = $("#cap-root [name=kssid]").value.trim();
+  const passEl = $("#cap-root [name=kpass]");
+  const passphrase = passEl.value;
+  if (ssid.length < 1 || passphrase.length < 8) { setKeysResult("warning", "Enter an SSID and a WPA2 passphrase (8–63 characters)."); return; }
+  setKeysResult("pending", "Storing key…");
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/capture/keys`, { ssid, passphrase });
+    passEl.value = ""; $("#cap-root [name=kssid]").value = "";
+    setKeysResult("good", `Key stored for ${ssid}. Re-open Inspect/Devices to decode with it.`);
+    refreshKeys(node);
+  } catch (err) {
+    setKeysResult("critical", err.message);
+  }
+}
+
+async function keysRemove(node, ssid) {
+  setKeysResult("pending", "Removing…");
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/capture/keys/remove`, { ssid });
+    setKeysResult("good", `Removed the key for ${ssid}.`);
+    refreshKeys(node);
+  } catch (err) {
+    setKeysResult("critical", err.message);
+  }
+}
+
 // ---- Devices: what the captured stations/APs claim to be -----------------
 
 async function openDevices(node, name) {
@@ -4584,6 +4632,17 @@ function ensureCaptureLayout(node) {
         <button type="button" class="btn primary cap-start">Start capture…</button>
         <div class="muted cap-adapter-note"></div>
       </form>
+      <div class="cap-keys admin-only">
+        <h3>Decryption keys</h3>
+        <p class="muted">WPA2 passphrases for networks <b>you operate</b>. tshark uses them to decrypt that traffic in Inspect / Devices / Map, so hostnames and payload identity appear. Decryption needs the client's 4-way handshake present in the capture. Stored as a derived key, never the passphrase; WPA3 is not covered by this path.</p>
+        <div class="cap-keys-list"></div>
+        <form class="cap-keys-add" onsubmit="return false">
+          <label>SSID <input name="kssid" maxlength="32" autocomplete="off"></label>
+          <label>Passphrase <input name="kpass" type="password" minlength="8" maxlength="63" autocomplete="off"></label>
+          <button type="button" class="btn cap-keys-save">Add key</button>
+        </form>
+        <div class="svc-result cap-keys-result" role="status" aria-live="polite"></div>
+      </div>
       <h3>Capture files</h3>
       <div class="cap-files"></div>
       <div class="cap-devices"></div>
@@ -4595,6 +4654,12 @@ function ensureCaptureLayout(node) {
   const root = $("#cap-root");
   root.querySelector(".cap-start").addEventListener("click", () => confirmCapture(root, node));
   root.querySelector(".cap-livemap").addEventListener("click", () => openLiveMap(node));
+  root.querySelector(".cap-keys-save").addEventListener("click", () => keysAdd(node));
+  root.querySelector(".cap-keys-list").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-krm]");
+    if (b) keysRemove(node, b.dataset.krm);
+  });
+  refreshKeys(node);
   root.querySelector(".cap-stop").addEventListener("click", () => {
     askConfirm(root.querySelector(".cap-confirm"), {
       title: "Stop the capture?",

@@ -628,3 +628,50 @@ def test_devices_needs_tshark(
     with pytest.raises(HelperError) as e:
         c.devices("cap.pcap")
     assert "tshark" in e.value.message
+
+
+def test_keys_add_stores_pmk_not_passphrase(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    import json as _json
+
+    c, _w, _f = ctl
+    out = c.keys_add("MyNet", "sekretpass")
+    assert out == {"keys": [{"ssid": "MyNet"}]}  # no key material returned
+    stored = _json.loads((c.cfg.state_dir / "wpa_keys.json").read_text())
+    assert stored[0]["ssid"] == "MyNet"
+    assert len(stored[0]["pmk"]) == 64 and "sekretpass" not in str(stored)
+    assert (c.cfg.state_dir / "wpa_keys.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_keys_add_validates_and_dedupes(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _w, _f = ctl
+    with pytest.raises(HelperError):
+        c.keys_add("MyNet", "short")  # < 8 chars
+    c.keys_add("MyNet", "firstpass")
+    c.keys_add("MyNet", "secondpass")  # same SSID replaces
+    assert c.keys_list() == {"keys": [{"ssid": "MyNet"}]}
+    c.keys_remove("MyNet")
+    assert c.keys_list() == {"keys": []}
+
+
+def test_decrypt_opts_applied_to_tshark(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _w, _f = ctl
+    assert c._decrypt_opts() == []  # none stored → no decryption
+    c.keys_add("MyNet", "sekretpass")
+    opts = c._decrypt_opts()
+    assert "wlan.enable_decryption:TRUE" in opts
+    assert any(o.startswith('uat:80211_keys:"wpa-psk"') for o in opts)
+    seen: list[list[str]] = []
+
+    def run(cmd, t):
+        seen.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    c2 = _inspect_ctl(ctl, run)  # same controller, now with tshark + the key
+    c2.devices("cap.pcap")
+    assert "wlan.enable_decryption:TRUE" in seen[-1]

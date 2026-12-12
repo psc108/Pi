@@ -237,6 +237,9 @@ class Helper:
                 "capture_inspect": self._op_capture_inspect,
                 "capture_graph": self._op_capture_graph,
                 "capture_devices": self._op_capture_devices,
+                "capture_keys_list": self._op_capture_keys_list,
+                "capture_keys_add": self._op_capture_keys_add,
+                "capture_keys_remove": self._op_capture_keys_remove,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -735,6 +738,19 @@ class Helper:
 
     def _op_capture_devices(self, request: dict[str, Any]) -> dict[str, Any]:
         return self._capture().devices(request.get("name"))
+
+    def _op_capture_keys_list(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._capture().keys_list()
+
+    def _op_capture_keys_add(self, request: dict[str, Any]) -> dict[str, Any]:
+        capture = self._capture()
+        with self._lock():
+            return capture.keys_add(request.get("ssid"), request.get("passphrase"))
+
+    def _op_capture_keys_remove(self, request: dict[str, Any]) -> dict[str, Any]:
+        capture = self._capture()
+        with self._lock():
+            return capture.keys_remove(request.get("ssid"))
 
     # ------------------------------------------------------------ write path
 

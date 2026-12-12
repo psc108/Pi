@@ -61,7 +61,9 @@ _OPERATOR_PATHS = re.compile(r"^/api/nodes/[^/]+/services/")
 # Reads that are not for everyone: a captured pcap holds real traffic, so
 # downloading one needs admin even though it is a GET; so does the live Kismet
 # map, which lists device addresses (and locations when GPS is present).
-_ADMIN_GET_PATHS = re.compile(r"^/api/nodes/[^/]+/(capture/files/|kismet/graph$)")
+_ADMIN_GET_PATHS = re.compile(
+    r"^/api/nodes/[^/]+/(capture/files/|capture/keys$|kismet/graph$)"
+)
 _RANK = {role: i for i, role in enumerate(ROLES)}
 PROXY_SECRET_HEADER = "x-pimon-proxy-secret"
 

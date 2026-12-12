@@ -104,6 +104,15 @@ class CaptureAnalyzeBody(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
 
 
+class CaptureKeyAddBody(BaseModel):
+    ssid: str = Field(min_length=1, max_length=32)
+    passphrase: str = Field(min_length=8, max_length=63)
+
+
+class CaptureKeyRemoveBody(BaseModel):
+    ssid: str = Field(min_length=1, max_length=32)
+
+
 class CaptureInspectBody(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -636,6 +645,33 @@ def create_router(
         return await control.call(
             control.node(name), "POST", "/capture/devices", {"name": body.name}
         )
+
+    @router.get("/nodes/{name}/capture/keys")
+    async def capture_keys(name: str) -> Any:
+        # Admin-gated as a GET (see hub/auth); returns SSIDs only, never keys.
+        return await control.call(control.node(name), "GET", "/capture/keys")
+
+    @router.post("/nodes/{name}/capture/keys", dependencies=mutating)
+    async def capture_keys_add(
+        request: Request, name: str, body: CaptureKeyAddBody
+    ) -> Any:
+        # Audit records the SSID, never the passphrase.
+        state = control.node(name)
+        return await audited(
+            request, name, "capture", f"add decryption key for {body.ssid}", state,
+            "POST", "/capture/keys",
+            {"ssid": body.ssid, "passphrase": body.passphrase},
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/capture/keys/remove", dependencies=mutating)
+    async def capture_keys_remove(
+        request: Request, name: str, body: CaptureKeyRemoveBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "capture", f"remove decryption key for {body.ssid}", state,
+            "POST", "/capture/keys/remove", {"ssid": body.ssid},
+        )  # fmt: skip
 
     @router.post("/nodes/{name}/capture/inspect", dependencies=mutating)
     async def capture_inspect(

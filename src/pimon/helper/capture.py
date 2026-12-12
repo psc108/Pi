@@ -15,6 +15,7 @@ listed on the card. hcx*/aircrack analysis of them is layered on next.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import re
@@ -505,6 +506,7 @@ class CaptureController:
             raise HelperError("invalid", "packet must be a frame number")
         cmd = [
             tool, "-r", str(src), "-n", "-o", "nameres.mac_name:false",
+            *self._decrypt_opts(),
             "-Y", f"frame.number=={packet}", "-V", "-x",
         ]  # fmt: skip
         proc = self._run(cmd, 60.0)
@@ -523,7 +525,8 @@ class CaptureController:
     ) -> dict[str, Any]:
         offset = max(1, _as_int(req.get("offset"), 1))
         limit = min(1000, max(1, _as_int(req.get("limit"), 200)))
-        cmd = [tool, "-r", str(src), "-n", "-o", "nameres.mac_name:false"]
+        cmd = [tool, "-r", str(src), "-n", "-o", "nameres.mac_name:false",
+               *self._decrypt_opts()]  # fmt: skip
         if dfilter:
             cmd += ["-Y", dfilter]
         cmd += ["-T", "fields", "-E", "separator=\t"]
@@ -588,7 +591,8 @@ class CaptureController:
         src = self.cfg.out_dir / name
         if not src.is_file():
             raise HelperError("not_found", "no such capture file")
-        cmd = [tool, "-r", str(src), "-n", "-Y", "wlan", "-T", "fields",
+        cmd = [tool, "-r", str(src), "-n", *self._decrypt_opts(),
+               "-Y", "wlan", "-T", "fields",
                "-E", "separator=\t", "-E", "occurrence=f"]  # fmt: skip
         for field in _GRAPH_FIELDS:
             cmd += ["-e", field]
@@ -742,6 +746,72 @@ class CaptureController:
             "gps": {"available": False, "source": None},
         }
 
+    # ------------------------------------------------------- decryption keys
+
+    @property
+    def _keys_path(self) -> Path:
+        return self.cfg.state_dir / "wpa_keys.json"
+
+    def _read_keys(self) -> list[dict[str, str]]:
+        try:
+            data = json.loads(self._keys_path.read_text())
+        except (OSError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [
+            {"ssid": e["ssid"], "pmk": e["pmk"]}
+            for e in data
+            if isinstance(e, dict) and e.get("ssid") and e.get("pmk")
+        ]
+
+    def keys_list(self) -> dict[str, Any]:
+        # Never return the key material, only which SSIDs we hold a key for.
+        return {"keys": [{"ssid": k["ssid"]} for k in self._read_keys()]}
+
+    def keys_add(self, ssid: Any, passphrase: Any) -> dict[str, Any]:
+        if not isinstance(ssid, str) or not 1 <= len(ssid) <= 32:
+            raise HelperError("invalid", "SSID must be 1–32 characters")
+        if not isinstance(passphrase, str) or not 8 <= len(passphrase) <= 63:
+            raise HelperError("invalid", "a WPA2 passphrase is 8–63 characters")
+        if not passphrase.isascii():
+            raise HelperError("invalid", "the passphrase must be ASCII")
+        # Derive and store only the PMK; the passphrase is not kept on disk.
+        pmk = hashlib.pbkdf2_hmac(
+            "sha1", passphrase.encode(), ssid.encode(), 4096, 32
+        ).hex()
+        keys = [k for k in self._read_keys() if k["ssid"] != ssid]
+        keys.append({"ssid": ssid, "pmk": pmk})
+        self._write_keys(keys)
+        log.info("stored a WPA key for an SSID")  # no SSID/secret in the log
+        return self.keys_list()
+
+    def keys_remove(self, ssid: Any) -> dict[str, Any]:
+        if not isinstance(ssid, str):
+            raise HelperError("invalid", "ssid required")
+        keys = [k for k in self._read_keys() if k["ssid"] != ssid]
+        self._write_keys(keys)
+        return self.keys_list()
+
+    def _write_keys(self, keys: list[dict[str, str]]) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = self._keys_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(keys, indent=1))
+        tmp.chmod(0o600)
+        tmp.replace(self._keys_path)
+
+    def _decrypt_opts(self) -> list[str]:
+        """tshark options to decrypt our own WPA2 traffic with stored PMKs.
+        Harmless when no key matches; needs the 4-way handshake in the capture
+        for a session to be decryptable."""
+        keys = self._read_keys()
+        if not keys:
+            return []
+        opts = ["-o", "wlan.enable_decryption:TRUE"]
+        for k in keys:
+            opts += ["-o", f'uat:80211_keys:"wpa-psk","{k["pmk"]}"']
+        return opts
+
     def devices(self, name: Any) -> dict[str, Any]:
         """What the devices in a capture claim to be: vendor (OUI) and whether
         the MAC is randomised, advertised/probed SSIDs, WPS model/manufacturer,
@@ -759,9 +829,9 @@ class CaptureController:
         src = self.cfg.out_dir / name
         if not src.is_file():
             raise HelperError("not_found", "no such capture file")
-        cmd = [tool, "-r", str(src), "-n", "-N", "m", "-Y", "wlan",
-               "-T", "fields", "-E", "separator=\t", "-E", "occurrence=a",
-               "-E", "aggregator=,"]  # fmt: skip
+        cmd = [tool, "-r", str(src), "-n", "-N", "m", *self._decrypt_opts(),
+               "-Y", "wlan", "-T", "fields", "-E", "separator=\t",
+               "-E", "occurrence=a", "-E", "aggregator=,"]  # fmt: skip
         for field in _DEVICE_FIELDS:
             cmd += ["-e", field]
         proc = self._run(cmd, 120.0)
