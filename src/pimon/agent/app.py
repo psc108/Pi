@@ -141,6 +141,45 @@ class CaptureOwnedRemoveRequest(BaseModel):
     value: str = Field(min_length=1, max_length=32)
 
 
+class RouterConfigRequest(BaseModel):
+    host: str = Field(min_length=1, max_length=255)
+    port: int = Field(default=443, ge=1, le=65535)
+    ws_path: str = Field(default="/ws", min_length=1, max_length=128)
+    user: str = Field(default="admin", min_length=1, max_length=64)
+    scope: Literal["admin", "open"] = "admin"
+    serial: str = Field(min_length=1, max_length=64)
+    agent_id: str = Field(default="", max_length=128)
+    # Optional on update: blank keeps the stored password.
+    password: str = Field(default="", max_length=128)
+
+
+class RouterIndexEnabledRequest(BaseModel):
+    index: int = Field(ge=1, le=64)
+    enabled: bool
+
+
+class RouterSsidNameRequest(BaseModel):
+    index: int = Field(ge=1, le=64)
+    name: str = Field(min_length=1, max_length=32)
+
+
+class RouterPassphraseRequest(BaseModel):
+    index: int = Field(ge=1, le=64)
+    passphrase: str = Field(min_length=8, max_length=63)
+
+
+class RouterPortForwardRequest(BaseModel):
+    external_port: int = Field(ge=1, le=65535)
+    internal_ip: str = Field(min_length=7, max_length=15)
+    internal_port: int = Field(ge=1, le=65535)
+    protocol: Literal["TCP", "UDP"] = "TCP"
+    description: str = Field(default="", max_length=64)
+
+
+class RouterIndexRequest(BaseModel):
+    index: int = Field(ge=1, le=1000)
+
+
 class CaptureInspectRequest(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -460,6 +499,69 @@ def create_app(
     def capture_owned_remove(body: CaptureOwnedRemoveRequest) -> Any:
         return call({"op": "capture_owned_remove", "kind": body.kind,
                      "value": body.value})  # fmt: skip
+
+    # ---------------------------------------------------------------- router
+    @app.get("/api/v1/router", dependencies=admin)
+    def router_status() -> Any:
+        return call({"op": "router_status"})
+
+    @app.get("/api/v1/router/config", dependencies=admin)
+    def router_config() -> Any:
+        return call({"op": "router_config_get"})
+
+    @app.post("/api/v1/router/config", dependencies=admin)
+    def router_config_set(body: RouterConfigRequest) -> Any:
+        # The admin password is deliberately not logged.
+        return call({"op": "router_config_set", "config": body.model_dump()})
+
+    @app.post("/api/v1/router/config/clear", dependencies=admin)
+    def router_config_clear() -> Any:
+        return call({"op": "router_config_clear"})
+
+    @app.get("/api/v1/router/clients", dependencies=admin)
+    def router_clients() -> Any:
+        return call({"op": "router_clients"})
+
+    @app.get("/api/v1/router/wifi", dependencies=admin)
+    def router_wifi() -> Any:
+        return call({"op": "router_wifi"})
+
+    @app.get("/api/v1/router/portmappings", dependencies=admin)
+    def router_portmappings() -> Any:
+        return call({"op": "router_portmappings"})
+
+    @app.post("/api/v1/router/reboot", dependencies=admin)
+    def router_reboot() -> Any:
+        return call({"op": "router_reboot"})
+
+    @app.post("/api/v1/router/ssid", dependencies=admin)
+    def router_ssid(body: RouterIndexEnabledRequest) -> Any:
+        return call({"op": "router_ssid_enabled", "index": body.index,
+                     "enabled": body.enabled})  # fmt: skip
+
+    @app.post("/api/v1/router/radio", dependencies=admin)
+    def router_radio(body: RouterIndexEnabledRequest) -> Any:
+        return call({"op": "router_radio_enabled", "index": body.index,
+                     "enabled": body.enabled})  # fmt: skip
+
+    @app.post("/api/v1/router/ssid-name", dependencies=admin)
+    def router_ssid_name(body: RouterSsidNameRequest) -> Any:
+        return call({"op": "router_ssid_name", "index": body.index,
+                     "name": body.name})  # fmt: skip
+
+    @app.post("/api/v1/router/passphrase", dependencies=admin)
+    def router_passphrase(body: RouterPassphraseRequest) -> Any:
+        # The passphrase is deliberately not logged.
+        return call({"op": "router_passphrase", "index": body.index,
+                     "passphrase": body.passphrase})  # fmt: skip
+
+    @app.post("/api/v1/router/portmapping", dependencies=admin)
+    def router_pf_add(body: RouterPortForwardRequest) -> Any:
+        return call({"op": "router_pf_add", **body.model_dump()})
+
+    @app.post("/api/v1/router/portmapping/delete", dependencies=admin)
+    def router_pf_delete(body: RouterIndexRequest) -> Any:
+        return call({"op": "router_pf_delete", "index": body.index})
 
     @app.get("/api/v1/capture/keys", dependencies=admin)
     def capture_keys() -> Any:

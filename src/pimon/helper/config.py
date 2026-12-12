@@ -313,6 +313,28 @@ class CaptureConfig(BaseModel):
         return v
 
 
+class RouterConfig(BaseModel):
+    """BT/EE Smart Hub administration over USP ("Router" card).
+
+    Connection settings and the admin password are entered from the dashboard
+    and stored by the helper under `state_dir` (0600, password never returned),
+    not here. This only governs whether the feature is on and the USP timeout.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    state_dir: Path = Path("/var/lib/pimon-helper/router")
+    usp_timeout_s: float = Field(default=20.0, ge=1.0, le=120.0)
+
+    @field_validator("state_dir")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+
 class HelperConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -330,6 +352,7 @@ class HelperConfig(BaseModel):
     kismet: KismetConfig = Field(default_factory=KismetConfig)
     wtools: WToolsConfig = Field(default_factory=WToolsConfig)
     capture: CaptureConfig = Field(default_factory=CaptureConfig)
+    router: RouterConfig = Field(default_factory=RouterConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

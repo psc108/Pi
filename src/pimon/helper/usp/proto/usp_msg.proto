@@ -1,0 +1,229 @@
+syntax = "proto3";
+package usp;
+option go_package = "github.com/usp/msg";
+
+// Broadband Forum USP Message (TR-369). Subset: Get / GetResp / Error,
+// plus Set / Operate / Add / Delete request shells for later use.
+
+message Msg {
+  Header header = 1;
+  Body body = 2;
+}
+
+message Header {
+  string msg_id = 1;
+  // NOTE: this BT/EE firmware uses an older USP draft numbering for
+  // MsgType (verified against a live GUI write capture): SET=4, not the
+  // TR-369 v1.x value 9. GET/GET_RESP (1/2) happen to match the modern
+  // standard, which is why reads worked but writes were silently dropped
+  // until this enum was corrected.
+  enum MsgType {
+    ERROR = 0;
+    GET = 1;
+    GET_RESP = 2;
+    NOTIFY = 3;
+    SET = 4;
+    SET_RESP = 5;
+    OPERATE = 6;
+    OPERATE_RESP = 7;
+    ADD = 8;
+    ADD_RESP = 9;
+    DELETE = 10;
+    DELETE_RESP = 11;
+    GET_SUPPORTED_DM = 12;
+    GET_SUPPORTED_DM_RESP = 13;
+    GET_INSTANCES = 14;
+    GET_INSTANCES_RESP = 15;
+    NOTIFY_RESP = 16;
+    GET_SUPPORTED_PROTO = 17;
+    GET_SUPPORTED_PROTO_RESP = 18;
+  }
+  MsgType msg_type = 2;
+}
+
+message Body {
+  oneof msg_body {
+    Request request = 1;
+    Response response = 2;
+    Error error = 3;
+  }
+}
+
+message Request {
+  oneof req_type {
+    Get get = 1;
+    GetInstances get_instances = 3;
+    Set set = 4;
+    Add add = 5;
+    Delete delete = 6;
+    Operate operate = 7;
+  }
+}
+
+message Response {
+  oneof resp_type {
+    GetResp get_resp = 1;
+    GetInstancesResp get_instances_resp = 3;
+    SetResp set_resp = 4;
+    AddResp add_resp = 5;
+    DeleteResp delete_resp = 6;
+    OperateResp operate_resp = 7;
+  }
+}
+
+message Error {
+  fixed32 err_code = 1;
+  string err_msg = 2;
+  repeated ParamError param_errs = 3;
+  message ParamError {
+    string param_path = 1;
+    fixed32 err_code = 2;
+    string err_msg = 3;
+  }
+}
+
+// ---- Get ----
+message Get {
+  repeated string param_paths = 1;
+  uint32 max_depth = 2;
+}
+
+message GetResp {
+  repeated RequestedPathResult req_path_results = 1;
+  message RequestedPathResult {
+    string requested_path = 1;
+    fixed32 err_code = 2;
+    string err_msg = 3;
+    repeated ResolvedPathResult resolved_path_results = 4;
+  }
+  message ResolvedPathResult {
+    string resolved_path = 1;
+    map<string, string> result_params = 2;
+  }
+}
+
+// ---- GetInstances ----
+message GetInstances {
+  repeated string obj_paths = 1;
+  bool first_level_only = 2;
+}
+message GetInstancesResp {
+  repeated RequestedPathResult req_path_results = 1;
+  message RequestedPathResult {
+    string requested_path = 1;
+    fixed32 err_code = 2;
+    string err_msg = 3;
+    repeated CurrInstance curr_insts = 4;
+  }
+  message CurrInstance {
+    string instantiated_obj_path = 1;
+    map<string, string> unique_keys = 2;
+  }
+}
+
+// ---- Set ----
+message Set {
+  bool allow_partial = 1;
+  repeated UpdateObject update_objs = 2;
+  message UpdateObject {
+    string obj_path = 1;
+    repeated UpdateParamSetting param_settings = 2;
+  }
+  message UpdateParamSetting {
+    string param = 1;
+    string value = 2;
+    bool required = 3;
+  }
+}
+message SetResp {
+  repeated UpdatedObjectResult updated_obj_results = 1;
+  message UpdatedObjectResult {
+    string requested_path = 1;
+    OperationStatus oper_status = 2;
+    message OperationStatus {
+      oneof oper_status {
+        OperationFailure oper_failure = 1;
+        OperationSuccess oper_success = 2;
+      }
+      message OperationFailure { fixed32 err_code = 1; string err_msg = 2; }
+      message OperationSuccess {
+        repeated UpdatedInstanceResult updated_inst_results = 1;
+      }
+    }
+  }
+  message UpdatedInstanceResult {
+    string affected_path = 1;
+    map<string, string> updated_params = 3;
+  }
+}
+
+// ---- Add ----
+message Add {
+  bool allow_partial = 1;
+  repeated CreateObject create_objs = 2;
+  message CreateObject {
+    string obj_path = 1;
+    repeated CreateParamSetting param_settings = 2;
+  }
+  message CreateParamSetting { string param = 1; string value = 2; bool required = 3; }
+}
+message AddResp {
+  repeated CreatedObjectResult created_obj_results = 1;
+  message CreatedObjectResult {
+    string requested_path = 1;
+    OperationStatus oper_status = 2;
+    message OperationStatus {
+      oneof oper_status {
+        OperationFailure oper_failure = 1;
+        OperationSuccess oper_success = 2;
+      }
+      message OperationFailure { fixed32 err_code = 1; string err_msg = 2; }
+      message OperationSuccess {
+        string instantiated_path = 1;
+        map<string, string> unique_keys = 3;
+      }
+    }
+  }
+}
+
+// ---- Delete ----
+message Delete {
+  bool allow_partial = 1;
+  repeated string obj_paths = 2;
+}
+message DeleteResp {
+  repeated DeletedObjectResult deleted_obj_results = 1;
+  message DeletedObjectResult {
+    string requested_path = 1;
+    OperationStatus oper_status = 2;
+    message OperationStatus {
+      oneof oper_status {
+        OperationFailure oper_failure = 1;
+        OperationSuccess oper_success = 2;
+      }
+      message OperationFailure { fixed32 err_code = 1; string err_msg = 2; }
+      message OperationSuccess { repeated string affected_paths = 1; }
+    }
+  }
+}
+
+// ---- Operate ----
+message Operate {
+  string command = 1;
+  string command_key = 2;
+  bool send_resp = 3;
+  map<string, string> input_args = 4;
+}
+message OperateResp {
+  repeated OperationResult operation_results = 1;
+  message OperationResult {
+    string executed_command = 1;
+    oneof operation_resp {
+      string req_obj_path = 2;
+      OutputArgs req_output_args = 3;
+      CommandFailure cmd_failure = 4;
+    }
+    message OutputArgs { map<string, string> output_args = 1; }
+    message CommandFailure { fixed32 err_code = 1; string err_msg = 2; }
+  }
+}

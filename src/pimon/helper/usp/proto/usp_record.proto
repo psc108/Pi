@@ -1,0 +1,83 @@
+syntax = "proto3";
+package usp_record;
+option go_package = "github.com/usp/record";
+
+// Broadband Forum USP Record (TR-369). Minimal subset needed for the
+// MQTT MTP request/response flow used by the hub GUI.
+
+message Record {
+  string version = 1;
+  string to_id = 2;
+  string from_id = 3;
+
+  enum PayloadSecurity {
+    PLAINTEXT = 0;
+    TLS12 = 1;
+  }
+  PayloadSecurity payload_security = 4;
+
+  bytes mac_signature = 5;
+  bytes sender_cert = 6;
+
+  oneof record_type {
+    NoSessionContextRecord no_session_context = 7;
+    SessionContextRecord session_context = 8;
+    WebSocketConnectRecord websocket_connect = 9;
+    MQTTConnectRecord mqtt_connect = 10;
+    STOMPConnectRecord stomp_connect = 11;
+    DisconnectRecord disconnect = 12;
+    UDSConnectRecord uds_connect = 13;
+  }
+}
+
+message NoSessionContextRecord {
+  // NOTE: the Broadband Forum standard puts payload at field 1, but the
+  // BT/EE Smart Hub firmware expects (and emits) it at field 2 -- verified
+  // byte-for-byte against a live GUI capture. Field 1 is left reserved so
+  // the wire tag matches what the agent accepts.
+  reserved 1;
+  bytes payload = 2;
+}
+
+message SessionContextRecord {
+  uint64 session_id = 1;
+  uint64 sequence_id = 2;
+  uint64 expected_id = 3;
+  uint64 retransmit_id = 4;
+
+  enum PayloadSARState {
+    NONE = 0;
+    BEGIN = 1;
+    INPROCESS = 2;
+    COMPLETE = 3;
+  }
+  PayloadSARState payload_sar_state = 5;
+  PayloadSARState payloadrec_sar_state = 6;
+  repeated bytes payload = 7;
+}
+
+message WebSocketConnectRecord {}
+
+message MQTTConnectRecord {
+  enum MQTTVersion {
+    V3_1_1 = 0;
+    V5 = 1;
+  }
+  MQTTVersion version = 1;
+  string subscribed_topic = 2;
+}
+
+message STOMPConnectRecord {
+  enum STOMPVersion {
+    V1_2 = 0;
+  }
+  STOMPVersion version = 1;
+  string subscribed_destination = 2;
+}
+
+message UDSConnectRecord {}
+
+message DisconnectRecord {
+  uint32 reason = 1;
+  uint32 reason_code = 2;
+}

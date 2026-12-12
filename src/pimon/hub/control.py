@@ -133,6 +133,44 @@ class CaptureOwnedRemoveBody(BaseModel):
     value: str = Field(min_length=1, max_length=32)
 
 
+class RouterConfigBody(BaseModel):
+    host: str = Field(min_length=1, max_length=255)
+    port: int = Field(default=443, ge=1, le=65535)
+    ws_path: str = Field(default="/ws", min_length=1, max_length=128)
+    user: str = Field(default="admin", min_length=1, max_length=64)
+    scope: Literal["admin", "open"] = "admin"
+    serial: str = Field(min_length=1, max_length=64)
+    agent_id: str = Field(default="", max_length=128)
+    password: str = Field(default="", max_length=128)
+
+
+class RouterIndexEnabledBody(BaseModel):
+    index: int = Field(ge=1, le=64)
+    enabled: bool
+
+
+class RouterSsidNameBody(BaseModel):
+    index: int = Field(ge=1, le=64)
+    name: str = Field(min_length=1, max_length=32)
+
+
+class RouterPassphraseBody(BaseModel):
+    index: int = Field(ge=1, le=64)
+    passphrase: str = Field(min_length=8, max_length=63)
+
+
+class RouterPortForwardBody(BaseModel):
+    external_port: int = Field(ge=1, le=65535)
+    internal_ip: str = Field(min_length=7, max_length=15)
+    internal_port: int = Field(ge=1, le=65535)
+    protocol: Literal["TCP", "UDP"] = "TCP"
+    description: str = Field(default="", max_length=64)
+
+
+class RouterIndexBody(BaseModel):
+    index: int = Field(ge=1, le=1000)
+
+
 class CaptureInspectBody(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -709,6 +747,122 @@ def create_router(
         return await audited(
             request, name, "capture", f"unmark owned {body.kind} {body.value}", state,
             "POST", "/capture/owned/remove", body.model_dump(),
+        )  # fmt: skip
+
+    # ------------------------------------------------------------- router (USP)
+    @router.get("/nodes/{name}/router")
+    async def router_status(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/router")
+
+    @router.get("/nodes/{name}/router/config")
+    async def router_config(name: str) -> Any:
+        # Admin-gated GET (see hub/auth); never returns the password.
+        return await control.call(control.node(name), "GET", "/router/config")
+
+    @router.post("/nodes/{name}/router/config", dependencies=mutating)
+    async def router_config_set(
+        request: Request, name: str, body: RouterConfigBody
+    ) -> Any:
+        state = control.node(name)
+        # The password is in the body but never written to the audit log.
+        return await audited(
+            request, name, "router", f"configure router {body.host}", state,
+            "POST", "/router/config", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/config/clear", dependencies=mutating)
+    async def router_config_clear(request: Request, name: str) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router", "forget router", state,
+            "POST", "/router/config/clear", None,
+        )  # fmt: skip
+
+    @router.get("/nodes/{name}/router/clients")
+    async def router_clients(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/router/clients")
+
+    @router.get("/nodes/{name}/router/wifi")
+    async def router_wifi(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/router/wifi")
+
+    @router.get("/nodes/{name}/router/portmappings")
+    async def router_portmappings(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/router/portmappings")
+
+    @router.post("/nodes/{name}/router/reboot", dependencies=mutating)
+    async def router_reboot(request: Request, name: str) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router", "reboot router", state,
+            "POST", "/router/reboot", None,
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/ssid", dependencies=mutating)
+    async def router_ssid(
+        request: Request, name: str, body: RouterIndexEnabledBody
+    ) -> Any:
+        state = control.node(name)
+        verb = "enable" if body.enabled else "disable"
+        return await audited(
+            request, name, "router", f"{verb} SSID {body.index}", state,
+            "POST", "/router/ssid", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/radio", dependencies=mutating)
+    async def router_radio(
+        request: Request, name: str, body: RouterIndexEnabledBody
+    ) -> Any:
+        state = control.node(name)
+        verb = "enable" if body.enabled else "disable"
+        return await audited(
+            request, name, "router", f"{verb} radio {body.index}", state,
+            "POST", "/router/radio", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/ssid-name", dependencies=mutating)
+    async def router_ssid_name(
+        request: Request, name: str, body: RouterSsidNameBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router", f"rename SSID {body.index} to {body.name}", state,
+            "POST", "/router/ssid-name", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/passphrase", dependencies=mutating)
+    async def router_passphrase(
+        request: Request, name: str, body: RouterPassphraseBody
+    ) -> Any:
+        state = control.node(name)
+        # The passphrase is in the body but never written to the audit log.
+        return await audited(
+            request, name, "router", f"change Wi-Fi passphrase (AP {body.index})",
+            state, "POST", "/router/passphrase", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/portmapping", dependencies=mutating)
+    async def router_pf_add(
+        request: Request, name: str, body: RouterPortForwardBody
+    ) -> Any:
+        state = control.node(name)
+        desc = (
+            f"add port-forward {body.external_port} -> "
+            f"{body.internal_ip}:{body.internal_port}/{body.protocol}"
+        )
+        return await audited(
+            request, name, "router", desc, state,
+            "POST", "/router/portmapping", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/portmapping/delete", dependencies=mutating)
+    async def router_pf_delete(
+        request: Request, name: str, body: RouterIndexBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router", f"remove port-forward {body.index}", state,
+            "POST", "/router/portmapping/delete", body.model_dump(),
         )  # fmt: skip
 
     @router.get("/nodes/{name}/capture/keys")

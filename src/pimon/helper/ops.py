@@ -23,6 +23,7 @@ from pimon.helper.imaging import ImageWriter
 from pimon.helper.kismet import KismetController
 from pimon.helper.osupdate import OsUpdater
 from pimon.helper.protocol import HelperError
+from pimon.helper.router import RouterController
 from pimon.helper.stress import StressTester
 from pimon.helper.wifi import Wifi
 from pimon.helper.wtools import WToolsController
@@ -143,6 +144,7 @@ class Helper:
         kismet: KismetController | None = None,
         wtools: WToolsController | None = None,
         capture: CaptureController | None = None,
+        router: RouterController | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -189,6 +191,9 @@ class Helper:
         if wtools is None and cfg.wtools.enabled:
             wtools = WToolsController(cfg.wtools, runner, config_path)
         self.wtools = wtools
+        if router is None and cfg.router.enabled:
+            router = RouterController(cfg.router)
+        self.router = router
 
     # ------------------------------------------------------------ dispatch
 
@@ -245,6 +250,20 @@ class Helper:
                 "capture_keys_list": self._op_capture_keys_list,
                 "capture_keys_add": self._op_capture_keys_add,
                 "capture_keys_remove": self._op_capture_keys_remove,
+                "router_config_get": self._op_router_config_get,
+                "router_config_set": self._op_router_config_set,
+                "router_config_clear": self._op_router_config_clear,
+                "router_status": self._op_router_status,
+                "router_clients": self._op_router_clients,
+                "router_wifi": self._op_router_wifi,
+                "router_portmappings": self._op_router_portmappings,
+                "router_reboot": self._op_router_reboot,
+                "router_ssid_enabled": self._op_router_ssid_enabled,
+                "router_radio_enabled": self._op_router_radio_enabled,
+                "router_ssid_name": self._op_router_ssid_name,
+                "router_passphrase": self._op_router_passphrase,
+                "router_pf_add": self._op_router_pf_add,
+                "router_pf_delete": self._op_router_pf_delete,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -779,6 +798,89 @@ class Helper:
         capture = self._capture()
         with self._lock():
             return capture.keys_remove(request.get("ssid"))
+
+    # ------------------------------------------------------------ router (USP)
+
+    def _router(self) -> RouterController:
+        if self.router is None:
+            raise HelperError(
+                "forbidden", "router administration is disabled in helper.yaml"
+            )
+        return self.router
+
+    def _op_router_config_get(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._router().config_get()
+
+    def _op_router_config_set(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.config_set(request.get("config") or {})
+
+    def _op_router_config_clear(self, _: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.config_clear()
+
+    def _op_router_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._router().status()
+
+    def _op_router_clients(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._router().clients()
+
+    def _op_router_wifi(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._router().wifi()
+
+    def _op_router_portmappings(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._router().portmappings()
+
+    def _op_router_reboot(self, _: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.reboot()
+
+    def _op_router_ssid_enabled(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.set_ssid_enabled(
+                int(request.get("index")), bool(request.get("enabled"))
+            )
+
+    def _op_router_radio_enabled(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.set_radio_enabled(
+                int(request.get("index")), bool(request.get("enabled"))
+            )
+
+    def _op_router_ssid_name(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.set_ssid_name(
+                int(request.get("index")), str(request.get("name") or "")
+            )
+
+    def _op_router_passphrase(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.set_wifi_passphrase(
+                int(request.get("index")), str(request.get("passphrase") or "")
+            )
+
+    def _op_router_pf_add(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.port_forward_add(
+                external_port=int(request.get("external_port")),
+                internal_ip=str(request.get("internal_ip") or ""),
+                internal_port=int(request.get("internal_port")),
+                protocol=str(request.get("protocol") or "TCP"),
+                description=str(request.get("description") or ""),
+            )
+
+    def _op_router_pf_delete(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.port_forward_delete(int(request.get("index")))
 
     # ------------------------------------------------------------ write path
 
