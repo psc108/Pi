@@ -419,6 +419,7 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .keychip { display: inline-flex; align-items: center; gap: 4px; }
 .chip-x { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px; }
 .chip-x:hover { color: var(--g-deauth, #ef4444); }
+.cap-scan-fix { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .gmap-stage { position: relative; }
 .gmap-zoomctl { position: absolute; top: 8px; right: 8px; display: flex; flex-direction: column; gap: 4px; z-index: 1; }
 .gmap-zoomctl .btn { width: 32px; height: 32px; padding: 0; font-size: 16px; line-height: 1; display: flex; align-items: center; justify-content: center; }

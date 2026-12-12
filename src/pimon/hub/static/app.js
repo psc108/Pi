@@ -4736,10 +4736,77 @@ async function scanChannels(root, node) {
       ? `Found ${total} access point${total === 1 ? "" : "s"}. Channels now show their count, busiest first — a busier channel is where more devices are.`
       : "No access points seen on this scan. Try again, or the band may be quiet right now.");
   } catch (err) {
-    setCapResult("critical", err.message, err.detail);
+    // Scanning needs the radio's primary in managed/idle mode. If it is an AP
+    // or in monitor, offer to turn those roles off right here and rescan.
+    if (err.status === 409 && capRadioConflictRoles(radio).length) {
+      offerFreeRadio(root, node, radio);
+    } else {
+      setCapResult("critical", err.message, err.detail);
+    }
   } finally {
     btn.disabled = false; btn.textContent = label;
   }
+}
+
+// The roles on a radio that block a scan (AP or monitor), from the last status.
+function capRadioConflictRoles(radio) {
+  const r = (cap.radios || []).find((x) => x.id === radio);
+  return Object.keys(r?.config || {}).filter((x) => x === "ap" || x === "monitor");
+}
+
+function offerFreeRadio(root, node, radio) {
+  const block = capRadioConflictRoles(radio);
+  const keepClient = !!(cap.radios || []).find((x) => x.id === radio)?.config?.client;
+  const names = block.map((x) => (x === "ap" ? "access point" : "monitor")).join(" and ");
+  const el = $("#cap-root .cap-result");
+  if (!el) return;
+  el.className = "svc-result cap-result warning";
+  el.innerHTML = `<div>Scanning needs this radio in client/idle mode, but it is running <b>${esc(names)}</b>. Turn ${block.length > 1 ? "those roles" : "that role"} off to scan?${keepClient ? " Its client connection stays up." : ""}</div>
+    <div class="cap-scan-fix">
+      <button type="button" class="btn primary cap-free">Turn off ${esc(names)} &amp; scan</button>
+      <a class="btn" href="#/node/${enc(node)}/wifi">Manage Wi-Fi roles…</a>
+    </div>`;
+  el.querySelector(".cap-free").addEventListener("click", () => freeRadioAndScan(root, node, radio, false));
+}
+
+async function freeRadioAndScan(root, node, radio, force) {
+  const r = (cap.radios || []).find((x) => x.id === radio);
+  const block = capRadioConflictRoles(radio);
+  // Keep the client role as-is (psk null leaves the stored one in place); drop
+  // the AP/monitor roles by leaving them out of the payload.
+  const roles = {};
+  const c = r?.config?.client;
+  if (c) {
+    roles.client = {
+      ssid: c.ssid, security: c.security || "wpa-psk", hidden: !!c.hidden,
+      psk: null, ipv4: c.ipv4 || { method: "auto" }, route: c.route || "backup",
+    };
+  }
+  const names = block.map((x) => (x === "ap" ? "access point" : "monitor")).join(" and ");
+  setCapResult("pending", `Turning off ${names} on ${r?.primary || radio}…`);
+  try {
+    await apiSend("PUT", `/api/nodes/${enc(node)}/wifi/radios/${enc(radio)}`, { roles, force });
+  } catch (err) {
+    if (err.status === 409 && err.detail?.needs_force) {
+      askConfirm(root.querySelector(".cap-confirm"), {
+        title: `Free ${r?.primary || radio} for scanning?`,
+        body: `${err.message} This radio will briefly leave its network while scanning.`,
+        action: "Turn off and scan", danger: true,
+      }, () => freeRadioAndScan(root, node, radio, true));
+      return;
+    }
+    setCapResult("critical", err.message, err.detail);
+    return;
+  }
+  // Roles changed: refresh status so the radio list and config are current,
+  // then scan on the now-managed interface.
+  cap.fetched = 0;
+  await renderCapturePage(node);
+  const fresh = $("#cap-root");
+  if (cap.node !== node || !fresh) return;
+  const rsel = fresh.querySelector("[name=radio]");
+  if (rsel) { rsel.value = radio; fillCaptureChannels(fresh); }
+  scanChannels(fresh, node);
 }
 
 function confirmCapture(root, node) {

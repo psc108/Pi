@@ -908,7 +908,11 @@ Pick the tool, a monitor-capable radio and a channel, and **Start**. With many
 channels to choose from, **Scan channels** runs a quick scan on the selected
 radio and labels each channel with the number of nearby access points, listing
 the **busiest first** — a busier channel is where more devices are, so it is
-usually the one worth capturing on. The capture runs until you **Stop** it (a `capture.max_seconds` safety cap stops a
+usually the one worth capturing on. Scanning needs the radio in client/idle
+mode; if it is currently an access point or in monitor mode the scan offers to
+**turn that role off and rescan** right there (keeping any client connection
+up), or a link to the Wi-Fi roles page for full control. The capture runs until
+you **Stop** it (a `capture.max_seconds` safety cap stops a
 forgotten one); stopping finishes the file and hands the adapter back. Files
 are listed with size and time and download straight from the card; a pcap
 holds real traffic, so the download needs the admin role even though it is a
