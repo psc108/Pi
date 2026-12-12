@@ -323,7 +323,9 @@ class RouterConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    enabled: bool = True
+    # Off by default: enable on the one LAN node that manages the router
+    # (e.g. the front door) with `router: {enabled: true}` in its helper.yaml.
+    enabled: bool = False
     state_dir: Path = Path("/var/lib/pimon-helper/router")
     usp_timeout_s: float = Field(default=20.0, ge=1.0, le=120.0)
 

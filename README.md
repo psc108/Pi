@@ -37,6 +37,7 @@ ordered groups, with sign-in through an Authelia front door.
 | Disk images | Raspberry Pi OS (official list), uploads or your own folder of images, written to an SD card or SSD attached to any node; verified, then set up to join the cluster or to stand alone on first boot, with an optional profile of kernel, boot and system settings (SSD/NVMe boot, containers, overclock…) | [Disk images](#disk-images-writing-sd-cards-and-ssds) |
 | Wi-Fi | Each radio (onboard or USB) as a client, an access point and/or a monitor, in any combination its driver allows; network scan and channel survey; regulatory country | [Wi-Fi](#wi-fi-client-access-point-and-monitor) |
 | Kismet | Wireless capture (Wi-Fi/Bluetooth) on a node's radio, started/stopped from the dashboard and shown in a frame through the front door; Kismet owns the adapter while it runs and hands it back after | [Kismet](#kismet-wireless-capture) |
+| Router | Administer a BT/EE Smart Hub over USP (TR-369): device info, connected clients, Wi-Fi on/off/rename/password, reboot and port forwarding, from the node on its LAN | [Router](#router-btee-smart-hub) |
 | Front door | `deploy/frontdoor.sh`: HTTPS from the cluster's own CA, Authelia sign-in (password + TOTP), roles viewer/operator/admin; local-only password login as the fallback | [Front door](#front-door-https-and-sign-in) |
 
 Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
@@ -1106,6 +1107,47 @@ user-agent / SSDP hostnames) appears for encrypted networks too. Notes:
   same frames the hcx analysis looks for) — capture while a device connects;
 - this path is **WPA2-PSK**; WPA3-SAE is not covered.
 
+### Router (BT/EE Smart Hub)
+
+The **Router** card (admins) administers a BT/EE Smart Hub over **USP (TR-369)** —
+the same MQTT-over-WebSockets protocol the hub's own GUI uses. It is folded in
+from the retired HouseSentinel project. The card appears only on the node where
+router support is **enabled** (see below): that node's agent talks to the router
+over the LAN, so put it on the Pi that shares the router's network (the front
+door, `pi-dns1`).
+
+**Enabling it.** Router support is off by default. On the chosen node, set in
+`/etc/pimon/helper.yaml`:
+
+```yaml
+router:
+  enabled: true
+```
+
+**Credentials.** The root helper owns the router's admin credentials: enter the
+**host/IP** (default `192.168.1.254`), **hub serial**, **USP endpoint id** (left
+blank, it is derived as `os::012345-<serial>`; pin the real value captured from a
+live GUI session when known) and the **admin password** in the card's
+*Connection & credentials* section. They are stored on the node `0600` and the
+**password is never returned** to the browser or written to the audit log — the
+same containment as the Wi-Fi decryption keys. Every setting is editable, so the
+router can be re-pointed if the equipment moves. A short-lived USP session is
+opened per action; there is no always-on connection yet.
+
+**What it does (Phase 1).** Device info (model, firmware, serial, uptime) and
+reachability; the list of **connected devices** (name, MAC, IP, active); **Wi-Fi**
+radios and SSIDs with turn on/off, rename and set-password; **reboot**; and
+**port forwarding** (list, add, remove). Every change is admin-gated and audited.
+
+Still to come in later phases: the firewall rule editor, config backup/restore
+with drift and lockout alerts, per-device traffic history and day/night
+rankings, pause schedules and the internet speed test. Blocking a device's
+internet access arrives with the firewall phase (on this hub it is enforced with
+a firewall Drop rule, not a single USP call).
+
+Requires the `router` extra on the node (`pip install 'pimon[router]'`, i.e.
+`paho-mqtt` + `protobuf`); the helper reports it if missing.
+
 ### Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -1162,6 +1204,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"?,"hop"?,"band"?,"dwell_ms"?}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `POST /api/v1/capture/auth` (`{"name"}`), `GET /api/v1/capture/owned`, `POST /api/v1/capture/owned` (`{"kind","value","label"?}`), `POST /api/v1/capture/owned/remove` (`{"kind","value"}`), `GET /api/v1/capture/keys`, `POST /api/v1/capture/keys` (`{"ssid","passphrase"}`), `POST /api/v1/capture/keys/remove` (`{"ssid"}`), `GET /api/v1/capture/files/{name}` | admin token |
 | hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `POST …/capture/devices`, `POST …/capture/auth`, `GET …/capture/owned`, `POST …/capture/owned`, `POST …/capture/owned/remove`, `GET …/capture/keys`, `POST …/capture/keys`, `POST …/capture/keys/remove`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map, read device identities, manage decryption keys or change; `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/router`, `GET /api/v1/router/config`, `POST /api/v1/router/config` (`{"host","serial",…,"password"?}`), `POST /api/v1/router/config/clear`, `GET /api/v1/router/clients`, `GET /api/v1/router/wifi`, `GET /api/v1/router/portmappings`, `POST /api/v1/router/reboot`, `POST /api/v1/router/ssid` (`{"index","enabled"}`), `POST /api/v1/router/radio` (`{"index","enabled"}`), `POST /api/v1/router/ssid-name` (`{"index","name"}`), `POST /api/v1/router/passphrase` (`{"index","passphrase"}`), `POST /api/v1/router/portmapping` (`{"external_port","internal_ip","internal_port","protocol"?,"description"?}`), `POST /api/v1/router/portmapping/delete` (`{"index"}`) | admin token |
+| hub | `GET /api/nodes/{name}/router`, `GET …/router/config`, `POST …/router/config`, `POST …/router/config/clear`, `GET …/router/clients`, `GET …/router/wifi`, `GET …/router/portmappings`, `POST …/router/reboot`, `POST …/router/ssid`, `POST …/router/radio`, `POST …/router/ssid-name`, `POST …/router/passphrase`, `POST …/router/portmapping`, `POST …/router/portmapping/delete` | **admin** to read or change (password/passphrase never logged); `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `POST …/radios/{mac}/probe` (`{"ssid","bssid","force"}`), `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `POST …/radios/{mac}/probe`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change (probe is active and audited) |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
@@ -1260,6 +1304,9 @@ dashboard hides them.
 | `capture.out_dir` | `/var/lib/pimon-captures` | Where pcaps are written (agent-readable, for download) |
 | `capture.max_seconds` | `3600` | Safety cap: a running capture stops itself after this |
 | `capture.keep` | `50` | Most pcaps to keep; oldest pruned on stop |
+| `router.enabled` | `false` | Show the Router card; enable on the one LAN node that manages the router. Needs the `router` extra (`paho-mqtt`, `protobuf`) |
+| `router.state_dir` | `/var/lib/pimon-helper/router` | Where the router credentials are stored (`router.json`, `0600`) |
+| `router.usp_timeout_s` | `20` | USP request/connect timeout |
 
 ## Security notes
 

@@ -442,6 +442,15 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .btn.on { color: var(--g-self, #10b981); border-color: var(--g-self, #10b981); }
 tr.dev-row.owned > td:nth-child(2) { border-left: 3px solid var(--g-self, #10b981); }
 .gtarget.owned { border-left: 3px solid var(--g-self, #10b981); }
+.rtr-config { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 14px; align-items: end; margin-top: 8px; }
+.rtr-config label { display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.rtr-config input, .rtr-config select { width: 100%; }
+.rtr-config-actions { display: flex; gap: 8px; grid-column: 1 / -1; }
+.rtr-config-box { margin: 14px 0; }
+.rtr-config-box > summary { cursor: pointer; font-weight: 600; }
+.rtr-devinfo { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.rtr-pf-add { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.rtr-pf-add label { display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
 .gmap-body { display: flex; gap: 12px; align-items: flex-start; }
 .gmap-stage { position: relative; flex: 1 1 auto; min-width: 0; }
 .gmap-targets { flex: 0 0 250px; max-height: 640px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }

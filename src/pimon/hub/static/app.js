@@ -157,6 +157,7 @@ function route() {
   const km_ = hash.match(/^#\/node\/([^/]+)\/kismet$/);
   const tm = hash.match(/^#\/node\/([^/]+)\/wtools$/);
   const pm = hash.match(/^#\/node\/([^/]+)\/capture$/);
+  const rm = hash.match(/^#\/node\/([^/]+)\/router$/);
   const cm = hash === "#/cluster";
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
@@ -168,6 +169,7 @@ function route() {
           : km_ ? { kind: "kismet", name: decodeURIComponent(km_[1]) }
           : tm ? { kind: "wtools", name: decodeURIComponent(tm[1]) }
           : pm ? { kind: "capture", name: decodeURIComponent(pm[1]) }
+          : rm ? { kind: "router", name: decodeURIComponent(rm[1]) }
           : hash === "#/images" ? { kind: "images" }
           : cm ? { kind: "cluster" }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
@@ -195,6 +197,7 @@ async function tick() {
     else if (current.kind === "kismet") await renderKismetPage(current.name);
     else if (current.kind === "wtools") await renderWToolsPage(current.name);
     else if (current.kind === "capture") await renderCapturePage(current.name);
+    else if (current.kind === "router") await renderRouterPage(current.name);
     else if (current.kind === "images") await renderImagesPage();
     else if (current.kind === "cluster") await renderClusterPage();
     else await renderNode(current.name);
@@ -1273,9 +1276,9 @@ async function renderServiceCards(node) {
   };
   const admin = isAdmin();
   try {
-    const [list, os, stressSt, imageSt, deploy, wifiSt, kismetSt, wtoolsSt, captureSt] = await Promise.all([
+    const [list, os, stressSt, imageSt, deploy, wifiSt, kismetSt, wtoolsSt, captureSt, routerSt] = await Promise.all([
       fetchCard("services", "services"),
-      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy"), fetchCard("wifi", "wifi"), fetchCard("kismet", "kismet"), fetchCard("wtools", "wtools"), fetchCard("capture", "capture")] : []),
+      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy"), fetchCard("wifi", "wifi"), fetchCard("kismet", "kismet"), fetchCard("wtools", "wtools"), fetchCard("capture", "capture"), fetchCard("router", "router")] : []),
     ]);
     if (current?.kind !== "node" || current.name !== node) return;
     const cards = (list.st?.services || []).map((s) => serviceCard(node, s));
@@ -1294,6 +1297,9 @@ async function renderServiceCards(node) {
       add(kismetSt, kismetCard, "Kismet", "kismet");
       add(wtoolsSt, wtoolsCard, "Wireless tools", "wtools");
       add(captureSt, captureCard, "Packet capture", "capture");
+      // Router: shown only on the node where it is enabled (endpoint 200);
+      // the status dict is always present, even before credentials are set.
+      if (routerSt?.st) cards.push(staleNote(routerCard(node, routerSt.st), routerSt.err));
     }
     const listNote = !list.err ? "" : list.st
       ? `<div class="muted">Couldn't refresh the services just now (${esc(list.err.message)}); showing the last status.</div>`
@@ -5203,6 +5209,287 @@ async function renderCapturePage(node) {
   // The inspector lives in a sibling element and renders itself on open and on
   // each action, so poll-driven re-renders here leave it (and any typing) be.
   pollInterval = st.running ? 3000 : 5000;
+}
+
+// ---------------------------------------------------------------- Router (USP)
+
+const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, fetched: 0, busy: false };
+
+function routerState(st) {
+  if (!st || !st.configured) return ["offline", "Not set up"];
+  if (!st.reachable) return ["critical", "Unreachable"];
+  return ["good", "Online"];
+}
+
+function routerCard(node, st) {
+  const [kind, label] = routerState(st);
+  const sub = st.configured && st.reachable ? (st.model || "BT/EE Smart Hub") : "USP / TR-369";
+  return `<a class="card svc-card" href="#/node/${enc(node)}/router">
+    <div class="card-head"><span class="name">Router</span><span class="muted">BT/EE Smart Hub</span></div>
+    <div class="svc-card-row">${badge(kind, label)}<span class="muted">${esc(sub)}</span></div>
+    <div class="svc-card-foot muted"><span>manage the broadband router</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
+function ensureRouterLayout(node) {
+  if ($("#rtr-root")?.dataset.node === node) return;
+  view.innerHTML = `<div id="rtr-root" data-node="${esc(node)}">
+    <section class="panel wide">
+      <div class="svc-head"><h2>Router</h2><span class="rtr-status"></span><span class="spacer"></span>
+        <div class="svc-actions admin-only"><button type="button" class="btn danger rtr-reboot" hidden>Reboot router…</button></div>
+      </div>
+      <div class="rtr-confirm"></div>
+      <div class="svc-result rtr-result" role="status" aria-live="polite"></div>
+      <div class="rtr-notes"></div>
+      <div class="rtr-info"></div>
+      <details class="rtr-config-box admin-only"><summary>Connection &amp; credentials</summary>
+        <p class="muted">The router's admin credentials are held on <span class="mono">${esc(node)}</span> by the root helper (0600, the password is never sent back to the browser). Leave the password blank to keep the stored one. All settings are editable, so the router can be re-pointed if the kit moves.</p>
+        <form class="rtr-config" onsubmit="return false">
+          <label>Host / IP <input name="host" maxlength="255" autocomplete="off"></label>
+          <label>Port <input name="port" type="number" min="1" max="65535"></label>
+          <label>WebSocket path <input name="ws_path" maxlength="128" autocomplete="off"></label>
+          <label>Username <input name="user" maxlength="64" autocomplete="off"></label>
+          <label>Scope <select name="scope"><option value="admin">admin (read/write)</option><option value="open">open (read-mostly)</option></select></label>
+          <label>Hub serial <input name="serial" maxlength="64" autocomplete="off" placeholder=":119746:…"></label>
+          <label>USP endpoint id <input name="agent_id" maxlength="128" autocomplete="off" placeholder="blank = derive from serial"></label>
+          <label>Admin password <input name="password" type="password" maxlength="128" autocomplete="off" placeholder="unchanged"></label>
+          <div class="rtr-config-actions"><button type="button" class="btn primary rtr-save">Save connection</button><button type="button" class="btn danger rtr-forget" hidden>Forget router</button></div>
+        </form>
+      </details>
+      <div class="rtr-wifi admin-only"></div>
+      <div class="rtr-clients"></div>
+      <div class="rtr-pf admin-only"></div>
+    </section>
+  </div>`;
+  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, fetched: 0, busy: false });
+  const root = $("#rtr-root");
+  root.querySelector(".rtr-save").addEventListener("click", () => routerSaveConfig(node));
+  root.querySelector(".rtr-forget").addEventListener("click", () => routerForget(node));
+  root.querySelector(".rtr-reboot").addEventListener("click", () => routerReboot(node));
+  root.querySelector(".rtr-wifi").addEventListener("click", (ev) => routerWifiClick(node, ev));
+  root.querySelector(".rtr-pf").addEventListener("click", (ev) => routerPfClick(node, ev));
+}
+
+function setRtrResult(kind, msg, extra) {
+  const el = $("#rtr-root .rtr-result");
+  if (!el) return;
+  el.className = `svc-result rtr-result ${kind}`;
+  el.innerHTML = msg ? `${esc(msg)}${extra ? `<pre class="mono out">${esc(typeof extra === "string" ? extra : JSON.stringify(extra))}</pre>` : ""}` : "";
+}
+
+async function renderRouterPage(node) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / Router`);
+  ensureRouterLayout(node);
+  if (rtr.status && !rtr.busy && Date.now() - rtr.fetched < 8000) return;
+  const [st, cfg] = await Promise.all([
+    apiGet(`/api/nodes/${enc(node)}/router`),
+    apiGet(`/api/nodes/${enc(node)}/router/config`).catch(() => null),
+  ]);
+  if (rtr.node !== node) return;
+  rtr.status = st;
+  rtr.config = cfg;
+  if (st.configured && st.reachable) {
+    const [wifi, clients, pf] = await Promise.all([
+      apiGet(`/api/nodes/${enc(node)}/router/wifi`).catch(() => null),
+      apiGet(`/api/nodes/${enc(node)}/router/clients`).catch(() => null),
+      apiGet(`/api/nodes/${enc(node)}/router/portmappings`).catch(() => null),
+    ]);
+    if (rtr.node !== node) return;
+    rtr.wifi = wifi; rtr.clients = clients; rtr.pf = pf;
+  } else {
+    rtr.wifi = rtr.clients = rtr.pf = null;
+  }
+  rtr.fetched = Date.now();
+  renderRouter(node);
+  pollInterval = 15000;
+}
+
+function renderRouter(node) {
+  const root = $("#rtr-root");
+  if (!root) return;
+  const st = rtr.status || {};
+  const [kind, label] = routerState(st);
+  root.querySelector(".rtr-status").innerHTML = badge(kind, label);
+  root.querySelector(".rtr-reboot").hidden = !(st.configured && st.reachable);
+  root.querySelector(".rtr-forget").hidden = !(rtr.config && rtr.config.configured);
+
+  const notes = [];
+  if (!st.configured) notes.push(`This router has no credentials yet. Open <b>Connection &amp; credentials</b> below and enter the hub serial, USP endpoint id and admin password.`);
+  else if (!st.reachable) notes.push(`Configured, but the router did not answer${st.error ? `: <span class="mono">${esc(st.error)}</span>` : "."} Check it is reachable from ${esc(node)} and that the endpoint id is right.`);
+  root.querySelector(".rtr-notes").innerHTML = notes.map((n) => `<div class="warn-box">${n}</div>`).join("");
+
+  // Device info
+  root.querySelector(".rtr-info").innerHTML = (st.configured && st.reachable)
+    ? `<div class="info-box rtr-devinfo">${[
+        ["Model", st.model], ["Firmware", st.software_version], ["Serial", st.serial],
+        ["Uptime", st.uptime_s ? fmtDuration(st.uptime_s) : ""],
+      ].filter(([, v]) => v).map(([k, v]) => `<span><span class="muted">${k}</span> ${esc(String(v))}</span>`).join("")}</div>`
+    : "";
+
+  // Connection form — don't clobber values while the user is editing it.
+  const form = root.querySelector(".rtr-config");
+  if (rtr.config && !form.contains(document.activeElement)) {
+    const c = rtr.config;
+    form.host.value = c.host || ""; form.port.value = c.port || 443;
+    form.ws_path.value = c.ws_path || "/ws"; form.user.value = c.user || "admin";
+    form.scope.value = c.scope || "admin"; form.serial.value = c.serial || "";
+    form.agent_id.value = c.agent_id || "";
+    form.password.placeholder = c.has_password ? "unchanged" : "required";
+  }
+
+  renderRouterWifi(root);
+  renderRouterClients(root);
+  renderRouterPf(root);
+}
+
+function renderRouterWifi(root) {
+  const w = rtr.wifi;
+  if (!w) { root.querySelector(".rtr-wifi").innerHTML = ""; return; }
+  const radios = (w.radios || []).map((r) =>
+    `<tr><td>${esc(r.name)}</td><td class="muted">${esc(r.band || "")}${r.channel ? ` · ch ${esc(r.channel)}` : ""}</td>
+      <td>${badge(r.enabled ? "good" : "offline", r.enabled ? "on" : "off")}</td>
+      <td class="wt-act"><button type="button" class="btn" data-radio="${r.index}" data-on="${r.enabled ? 0 : 1}">${r.enabled ? "Turn off" : "Turn on"}</button></td></tr>`).join("");
+  const ssids = (w.ssids || []).map((s) =>
+    `<tr><td><span class="mono">${esc(s.ssid || "(hidden)")}</span></td>
+      <td>${badge(s.enabled ? "good" : "offline", s.enabled ? "on" : "off")}</td>
+      <td class="wt-act"><button type="button" class="btn" data-ssid="${s.index}" data-on="${s.enabled ? 0 : 1}">${s.enabled ? "Turn off" : "Turn on"}</button>
+        <button type="button" class="btn" data-rename="${s.index}" data-cur="${esc(s.ssid || "")}">Rename</button>
+        <button type="button" class="btn" data-pass="${s.index}">Set password</button></td></tr>`).join("");
+  root.querySelector(".rtr-wifi").innerHTML = `<h3>Wi-Fi</h3>
+    <div class="rtr-confirm-wifi"></div>
+    ${radios ? `<table class="wt-table"><thead><tr><th>Radio</th><th></th><th></th><th></th></tr></thead><tbody>${radios}</tbody></table>` : ""}
+    ${ssids ? `<table class="wt-table"><thead><tr><th>Network (SSID)</th><th></th><th></th></tr></thead><tbody>${ssids}</tbody></table>` : `<p class="muted">No SSIDs reported.</p>`}`;
+}
+
+function renderRouterClients(root) {
+  const c = rtr.clients;
+  if (!c) { root.querySelector(".rtr-clients").innerHTML = ""; return; }
+  const rows = (c.clients || []).map((h) =>
+    `<tr class="${h.active ? "" : "muted"}"><td>${esc(h.hostname)}</td><td class="mono">${esc(h.mac)}</td>
+      <td class="mono">${esc(h.ip || "")}</td><td>${badge(h.active ? "good" : "offline", h.active ? "active" : "idle")}</td>
+      <td class="muted">${esc(h.interface || "")}</td></tr>`).join("");
+  root.querySelector(".rtr-clients").innerHTML = `<h3>Connected devices <span class="muted">(${c.count || 0})</span></h3>
+    ${rows ? `<table class="wt-table"><thead><tr><th>Name</th><th>MAC</th><th>IP</th><th></th><th>Via</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No devices reported.</p>`}`;
+}
+
+function renderRouterPf(root) {
+  const p = rtr.pf;
+  if (!p) { root.querySelector(".rtr-pf").innerHTML = ""; return; }
+  const rows = (p.portmappings || []).map((m) =>
+    `<tr><td>${esc(m.external_port)}</td><td>${esc(m.internal_client)}:${esc(m.internal_port)}</td>
+      <td>${esc(m.protocol)}</td><td class="muted">${esc(m.description || "")}</td>
+      <td>${badge(m.enabled ? "good" : "offline", m.enabled ? "on" : "off")}</td>
+      <td class="wt-act"><button type="button" class="btn danger" data-pfdel="${m.index}">Remove</button></td></tr>`).join("");
+  root.querySelector(".rtr-pf").innerHTML = `<h3>Port forwarding</h3>
+    <div class="rtr-confirm-pf"></div>
+    ${rows ? `<table class="wt-table"><thead><tr><th>External</th><th>→ Internal</th><th>Proto</th><th>Description</th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No port forwards.</p>`}
+    <form class="rtr-pf-add" onsubmit="return false">
+      <label>External port <input name="ext" type="number" min="1" max="65535"></label>
+      <label>Internal IP <input name="ip" maxlength="15" placeholder="192.168.1.x"></label>
+      <label>Internal port <input name="iport" type="number" min="1" max="65535"></label>
+      <label>Protocol <select name="proto"><option>TCP</option><option>UDP</option></select></label>
+      <label>Description <input name="desc" maxlength="64"></label>
+      <button type="button" class="btn rtr-pf-save">Add forward</button>
+    </form>`;
+  root.querySelector(".rtr-pf-save").addEventListener("click", () => routerPfAdd(root.dataset.node || rtr.node));
+}
+
+// -- actions ---------------------------------------------------------------
+async function routerSaveConfig(node) {
+  const f = $("#rtr-root .rtr-config");
+  const body = {
+    host: f.host.value.trim(), port: Number(f.port.value) || 443,
+    ws_path: f.ws_path.value.trim() || "/ws", user: f.user.value.trim() || "admin",
+    scope: f.scope.value, serial: f.serial.value.trim(),
+    agent_id: f.agent_id.value.trim(), password: f.password.value,
+  };
+  if (!body.serial) { setRtrResult("warning", "Enter the hub serial."); return; }
+  setRtrResult("pending", "Saving the router connection…");
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/router/config`, body);
+    f.password.value = "";
+    setRtrResult("good", "Saved. Checking the router…");
+    rtr.fetched = 0; await renderRouterPage(node);
+  } catch (err) { setRtrResult("critical", err.message, err.detail?.output); }
+}
+
+function routerForget(node) {
+  askConfirm($("#rtr-root .rtr-confirm"), {
+    title: "Forget this router?",
+    body: "The stored credentials (including the admin password) are deleted from this node.",
+    action: "Forget router", danger: true,
+  }, async () => {
+    try {
+      await apiSend("POST", `/api/nodes/${enc(node)}/router/config/clear`);
+      setRtrResult("good", "Router forgotten.");
+      rtr.fetched = 0; await renderRouterPage(node);
+    } catch (err) { setRtrResult("critical", err.message); }
+  });
+}
+
+function routerReboot(node) {
+  askConfirm($("#rtr-root .rtr-confirm"), {
+    title: "Reboot the router?",
+    body: "Everyone's internet and Wi-Fi drops for a minute or two while it restarts.",
+    action: "Reboot router", danger: true,
+  }, () => routerDo(node, "/router/reboot", null, "Asking the router to reboot…"));
+}
+
+async function routerDo(node, path, body, pending) {
+  rtr.busy = true;
+  setRtrResult("pending", pending || "Working…");
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}${path}`, body);
+    setRtrResult("good", "Done.");
+    rtr.busy = false; rtr.fetched = 0; await renderRouterPage(node);
+  } catch (err) {
+    rtr.busy = false;
+    setRtrResult("critical", err.message, err.detail?.output);
+  }
+}
+
+function routerWifiClick(node, ev) {
+  const radio = ev.target.closest("button[data-radio]");
+  if (radio) { routerDo(node, "/router/radio", { index: Number(radio.dataset.radio), enabled: radio.dataset.on === "1" }, "Changing the radio…"); return; }
+  const ssid = ev.target.closest("button[data-ssid]");
+  if (ssid) { routerDo(node, "/router/ssid", { index: Number(ssid.dataset.ssid), enabled: ssid.dataset.on === "1" }, "Changing the SSID…"); return; }
+  const rn = ev.target.closest("button[data-rename]");
+  if (rn) {
+    const name = prompt("New network name (SSID):", rn.dataset.cur || "");
+    if (name && name.trim()) routerDo(node, "/router/ssid-name", { index: Number(rn.dataset.rename), name: name.trim() }, "Renaming the network…");
+    return;
+  }
+  const pass = ev.target.closest("button[data-pass]");
+  if (pass) {
+    const p = prompt("New Wi-Fi password (8–63 characters):", "");
+    if (p) {
+      if (p.length < 8 || p.length > 63) { setRtrResult("warning", "Password must be 8–63 characters."); return; }
+      routerDo(node, "/router/passphrase", { index: Number(pass.dataset.pass), passphrase: p }, "Setting the Wi-Fi password…");
+    }
+  }
+}
+
+function routerPfClick(node, ev) {
+  const del = ev.target.closest("button[data-pfdel]");
+  if (!del) return;
+  askConfirm($("#rtr-root .rtr-confirm-pf") || $("#rtr-root .rtr-confirm"), {
+    title: "Remove this port forward?",
+    body: "Inbound traffic on that external port will no longer be forwarded.",
+    action: "Remove forward", danger: true,
+  }, () => routerDo(node, "/router/portmapping/delete", { index: Number(del.dataset.pfdel) }, "Removing the port forward…"));
+}
+
+function routerPfAdd(node) {
+  const f = $("#rtr-root .rtr-pf-add");
+  const body = {
+    external_port: Number(f.ext.value), internal_ip: f.ip.value.trim(),
+    internal_port: Number(f.iport.value), protocol: f.proto.value,
+    description: f.desc.value.trim(),
+  };
+  if (!body.external_port || !body.internal_ip || !body.internal_port) {
+    setRtrResult("warning", "External port, internal IP and internal port are required."); return;
+  }
+  routerDo(node, "/router/portmapping", body, "Adding the port forward…");
 }
 
 loadMe().finally(route);
