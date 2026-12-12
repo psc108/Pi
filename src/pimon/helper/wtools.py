@@ -67,6 +67,8 @@ TOOLS: tuple[Tool, ...] = (
          "WPA handshake / PMKID capture"),
     Tool("hcxtools", "hcxtools", "hcxpcapngtool", "hcxtools", True,
          "Convert captures to hashcat-crackable formats"),
+    Tool("gpsd", "gpsd", "gpsd", "gpsd", False,
+         "GPS daemon — feeds a USB GPS to Kismet so the map can plot on the ground"),
 )  # fmt: skip
 _BY_KEY = {t.key: t for t in TOOLS}
 

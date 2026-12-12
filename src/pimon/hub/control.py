@@ -557,6 +557,12 @@ def create_router(
             request, name, "kismet", "install", state, "POST", "/kismet/install", None
         )
 
+    @router.get("/nodes/{name}/kismet/graph")
+    async def kismet_graph(name: str) -> Any:
+        # Admin-gated as a GET (see hub/auth); the live map is polled, so a GET
+        # avoids a CSRF header on every refresh.
+        return await control.call(control.node(name), "GET", "/kismet/graph")
+
     @router.get("/nodes/{name}/wtools")
     async def wtools_status(name: str) -> Any:
         return await control.call(control.node(name), "GET", "/wtools")

@@ -358,6 +358,10 @@ def create_app(
         log.info("kismet: install requested")
         return call({"op": "kismet_install"})
 
+    @app.get("/api/v1/kismet/graph", dependencies=admin)
+    def kismet_graph() -> Any:
+        return call({"op": "kismet_graph"})
+
     @app.get("/api/v1/wtools", dependencies=admin)
     def wtools_status() -> Any:
         return call({"op": "wtools_status"})

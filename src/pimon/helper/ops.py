@@ -225,6 +225,7 @@ class Helper:
                 "kismet_start": self._op_kismet_start,
                 "kismet_stop": self._op_kismet_stop,
                 "kismet_install": self._op_kismet_install,
+                "kismet_graph": self._op_kismet_graph,
                 "wtools_status": self._op_wtools_status,
                 "wtools_install": self._op_wtools_install,
                 "wtools_remove": self._op_wtools_remove,
@@ -667,6 +668,9 @@ class Helper:
         kismet = self._kismet()
         with self._lock():
             return kismet.install()
+
+    def _op_kismet_graph(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._kismet().live_graph()
 
     # ------------------------------------------------------------ wireless tools
 

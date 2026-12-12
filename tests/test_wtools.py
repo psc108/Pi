@@ -51,7 +51,14 @@ def test_status_lists_the_catalogue(
     st = c.status()
     assert st["configured"] and st["can_manage"] and st["job"] is None
     keys = {t["key"] for t in st["tools"]}
-    assert keys == {"tcpdump", "tshark", "aircrack-ng", "hcxdumptool", "hcxtools"}
+    assert keys == {
+        "tcpdump",
+        "tshark",
+        "aircrack-ng",
+        "hcxdumptool",
+        "hcxtools",
+        "gpsd",
+    }
     assert all(t["installed"] is False for t in st["tools"])
     dual = {t["key"] for t in st["tools"] if t["dual_use"]}
     assert dual == {"aircrack-ng", "hcxdumptool", "hcxtools"}

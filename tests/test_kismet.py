@@ -408,3 +408,119 @@ def test_launch_uses_homedir_not_confdir(
     assert "--confdir" not in launch
     assert "--homedir" in launch
     assert launch[launch.index("--homedir") + 1] == str(c.cfg.state_dir)
+
+
+def _write_creds(c: KismetController) -> None:
+    d = c.cfg.state_dir / ".kismet"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "kismet_httpd.conf").write_text(
+        "httpd_username=admin\nhttpd_password=secret\n"
+    )
+
+
+def test_live_graph_needs_kismet_running(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    c, _wifi, _fake, _etc = ctl
+    with pytest.raises(HelperError) as e:
+        c.live_graph()
+    assert e.value.code == "conflict"
+
+
+def test_live_graph_builds_from_kismet_devices(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    c, _wifi, fake, _etc = ctl
+    fake.active = True
+    _write_creds(c)
+    devices = [
+        {
+            "mac": "AA:BB:CC:00:00:01",
+            "type": "Wi-Fi AP",
+            "name": "Home",
+            "packets": 120,
+            "signal": -42,
+            "bssid": "",
+            "probes": {},
+            "geo": [0, 0],
+        },
+        {
+            "mac": "11:22:33:44:55:66",
+            "type": "Wi-Fi Client",
+            "name": "",
+            "packets": 30,
+            "signal": -55,
+            "bssid": "AA:BB:CC:00:00:01",
+            "probes": {"0": {"dot11.probedssid.ssid": "Cafe"}},
+            "geo": [0, 0],
+        },
+        {"mac": "99:99:99:99:99:99", "type": "BTLE", "name": "", "packets": 5},
+    ]
+    calls: list[tuple[str, bytes | None, dict[str, str]]] = []
+
+    def fetch(url: str, data: bytes | None, headers: dict[str, str]):
+        calls.append((url, data, headers))
+        if url.endswith("/devices/views/all/devices.json"):
+            return 200, __import__("json").dumps(devices)
+        return 404, ""
+
+    c._fetch = fetch
+    g = c.live_graph()
+    assert g["live"] is True and g["gps"]["source"] == "kismet"
+    nodes = {n["id"]: n for n in g["nodes"]}
+    assert nodes["aa:bb:cc:00:00:01"]["type"] == "ap"
+    assert nodes["aa:bb:cc:00:00:01"]["label"] == "Home"
+    assert nodes["11:22:33:44:55:66"]["type"] == "client"
+    assert "ssid:Cafe" in nodes and nodes["ssid:Cafe"]["type"] == "ssid"
+    assert "99:99:99:99:99:99" not in nodes  # non-Wi-Fi skipped
+    kinds = {(e["src"], e["dst"], e["kind"]) for e in g["edges"]}
+    assert ("11:22:33:44:55:66", "aa:bb:cc:00:00:01", "connected") in kinds
+    assert ("11:22:33:44:55:66", "ssid:Cafe", "probe") in kinds
+    assert g["gps"]["available"] is False  # geo was 0,0 (no fix)
+    # Device call carried HTTP Basic auth from the stored login.
+    dev_call = next(c for c in calls if c[0].endswith("devices.json"))
+    assert dev_call[2]["Authorization"].startswith("Basic ")
+
+
+def test_live_graph_marks_gps_when_located(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    c, _wifi, fake, _etc = ctl
+    fake.active = True
+    _write_creds(c)
+    devices = [
+        {
+            "mac": "AA:BB:CC:00:00:01",
+            "type": "Wi-Fi AP",
+            "name": "Home",
+            "packets": 5,
+            "signal": -40,
+            "geo": [-1.5, 52.5],
+        },
+    ]
+
+    def fetch(url: str, data: bytes | None, headers: dict[str, str]):
+        if url.endswith("/devices/views/all/devices.json"):
+            return 200, __import__("json").dumps(devices)
+        if url.endswith("/gps/location.json"):
+            return 200, '{"kismet.common.location.geopoint": [-1.5, 52.5]}'
+        return 404, ""
+
+    c._fetch = fetch
+    g = c.live_graph()
+    ap = g["nodes"][0]
+    assert ap["lat"] == 52.5 and ap["lon"] == -1.5
+    assert g["gps"]["available"] is True
+    assert g["gps"]["center"] == {"lat": 52.5, "lon": -1.5}
+
+
+def test_live_graph_rejects_bad_login(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    c, _wifi, fake, _etc = ctl
+    fake.active = True
+    _write_creds(c)
+    c._fetch = lambda url, data, headers: (401, "")
+    with pytest.raises(HelperError) as e:
+        c.live_graph()
+    assert "login" in e.value.message

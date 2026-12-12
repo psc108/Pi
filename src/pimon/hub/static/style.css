@@ -362,6 +362,7 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .wt-table tr:first-child td { border-top: none; }
 .wt-act { text-align: right; white-space: nowrap; }
 .chip { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); vertical-align: middle; }
+.chip.live { color: var(--g-deauth, #ef4444); border-color: currentColor; font-weight: 600; }
 .wt-job, .wt-notes { margin-top: 12px; }
 
 /* Packet inspector */

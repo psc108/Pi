@@ -948,11 +948,30 @@ a force-directed graph of the 802.11 devices in the file:
 
 The graph is built on the Pi from the saved file — read-only, no transmit,
 admin-gated. The busiest nodes/edges are kept on very large captures (flagged
-when truncated). **Geolocation** is seamed in but not yet live: a plain monitor
-capture carries no position, so the response reports no GPS fix; when a USB GPS
-dongle feeds `gpsd` (and Kismet), node positions fill in and the view switches
-from the logical graph to a geographic map. A live map source (Kismet's device
-API) is the next increment on the same renderer.
+when truncated).
+
+**Live map (Kismet).** The Packet capture card also has a **Live map (Kismet)**
+button that draws the same graph from what Kismet is seeing *right now*, read
+from Kismet's REST API over loopback and refreshed every few seconds (node
+positions are carried over between refreshes so the graph does not jump). It
+needs Kismet running (start it from the Kismet card). Nodes keep their place as
+devices come and go; edges are client→AP associations (`connected`) and the
+SSIDs clients probe for (`probe`).
+
+**Geolocation.** The map has a GPS seam, wired end to end on the read side:
+every graph carries a `gps` block and nodes can carry `{lat, lon}`. A plain
+monitor capture has no position, so the per-capture map reports no fix. The live
+Kismet map *does* plot on the ground the moment Kismet has a position source:
+
+1. attach a USB GPS and install **gpsd** (one click on the Wireless tools card);
+2. point Kismet at it (`gps=gpsd:host=127.0.0.1,port=2947` in
+   `kismet_site.conf`) and restart the capture;
+3. the live map gains a **Geo view** toggle and places located devices by
+   latitude/longitude (north up), falling back to the logical layout for
+   anything without a fix.
+
+No code change is needed when the dongle arrives — only the two Kismet/gpsd
+setup steps above.
 
 ### Troubleshooting
 
@@ -1004,8 +1023,8 @@ dashboard hides them.
 | hub | `GET /api/images`, `GET /api/images/catalogue`; `POST /api/images/fetch` (`{"url"}`), `POST /api/images/upload?name=…` (raw body), `DELETE /api/images/{id}`; `GET /api/nodes/{name}/disks`, `GET …/image`, `POST …/image/start`, `POST …/image/stop` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/profiles`; `POST /api/images/profiles`, `PUT /api/images/profiles/{id}`, `DELETE /api/images/profiles/{id}`; `profile_id` in `POST …/image/start` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/images/blob/{id}` | `X-Pimon-Image-Ticket` only (used by a node's helper) |
-| agent | `GET /api/v1/kismet`, `POST /api/v1/kismet/start` (`{"radio","mode","band","channel"}`), `POST /api/v1/kismet/stop`, `POST /api/v1/kismet/install` | admin token |
-| hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install` | viewer to read; admin + `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/kismet`, `POST /api/v1/kismet/start` (`{"radio","mode","band","channel"}`), `POST /api/v1/kismet/stop`, `POST /api/v1/kismet/install`, `GET /api/v1/kismet/graph` | admin token |
+| hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install`, `GET …/kismet/graph` | viewer to read status; **admin** for the live map (device addresses); admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wtools`, `POST /api/v1/wtools/install` (`{"tools":[…]}`), `POST /api/v1/wtools/remove` | admin token |
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `GET /api/v1/capture/files/{name}` | admin token |

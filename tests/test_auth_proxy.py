@@ -105,6 +105,10 @@ def test_roles_from_groups_and_routes() -> None:
     # the capture status read stays viewer.
     assert required_role("GET", "/api/nodes/pi1/capture/files/cap-x.pcap") == "admin"
     assert required_role("GET", "/api/nodes/pi1/capture") == "viewer"
+    # The live Kismet map lists device addresses: admin even as a GET, while the
+    # Kismet status read stays viewer.
+    assert required_role("GET", "/api/nodes/pi1/kismet/graph") == "admin"
+    assert required_role("GET", "/api/nodes/pi1/kismet") == "viewer"
 
 
 def test_viewer_operator_admin(app) -> None:

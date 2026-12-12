@@ -707,6 +707,20 @@ function errorMessage(data, resp) {
 }
 
 // The X-Pimon-Request header is the hub's CSRF guard on state-changing calls.
+async function apiGet(path) {
+  const resp = await fetch(path, { headers: { Accept: "application/json" } });
+  checkUiBuild(resp);
+  let data = null;
+  try { data = await resp.json(); } catch { /* non-JSON error body */ }
+  if (!resp.ok) {
+    reauthIfLapsed(resp);
+    const err = new Error(errorMessage(data, resp));
+    err.detail = data?.detail; err.status = resp.status;
+    throw err;
+  }
+  return data;
+}
+
 async function apiSend(method, path, body) {
   const resp = await fetch(path, {
     method,
@@ -4164,11 +4178,13 @@ const GMAP_KINDS = [
 ];
 
 async function openMap(node, name) {
-  if (cap.map && cap.map.name === name) { cap.map = null; renderMap(node); return; }
-  cap.map = { name, data: null, pos: null, sel: null, salt: 0, busy: true, err: null };
+  if (cap.map && cap.map.source === "capture" && cap.map.name === name) { closeMap(node); return; }
+  stopLiveMap();
+  cap.map = { source: "capture", name, data: null, pos: null, sel: null, salt: 0, view: "graph", busy: true, err: null };
   renderMap(node);
   try {
     cap.map.data = await apiSend("POST", `/api/nodes/${enc(node)}/capture/graph`, { name });
+    cap.map.view = cap.map.data.gps?.available ? "geo" : "graph";
   } catch (err) {
     cap.map.err = err.message;
   } finally {
@@ -4176,11 +4192,45 @@ async function openMap(node, name) {
   }
 }
 
-function gmapLayout(nodes, edges, salt = 0) {
+let liveTimer = null;
+function stopLiveMap() { if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; } }
+function closeMap(node) { stopLiveMap(); cap.map = null; renderMap(node); }
+
+async function openLiveMap(node) {
+  if (cap.map && cap.map.source === "live") { closeMap(node); return; }
+  stopLiveMap();
+  cap.map = { source: "live", name: "Kismet (live)", data: null, pos: null, sel: null, salt: 0, view: "graph", busy: true, err: null };
+  renderMap(node);
+  liveTick(node, true);
+}
+
+async function liveTick(node, first) {
+  if (!cap.map || cap.map.source !== "live" || !$("#cap-root")) { stopLiveMap(); return; }
+  try {
+    const data = await apiGet(`/api/nodes/${enc(node)}/kismet/graph`);
+    // Keep existing node positions so the graph doesn't jump each refresh.
+    cap.map.warm = cap.map.pos;
+    cap.map.pos = null;
+    cap.map.data = data;
+    cap.map.err = null;
+    if (first) cap.map.view = data.gps?.available ? "geo" : "graph";
+  } catch (err) {
+    cap.map.err = err.message;
+    if (first) cap.map.data = null;
+  } finally {
+    cap.map.busy = false;
+    renderMap(node);
+    if (cap.map && cap.map.source === "live") liveTimer = setTimeout(() => liveTick(node, false), 5000);
+  }
+}
+
+function gmapLayout(nodes, edges, salt = 0, warm = null) {
   let seed = (nodes.length * 7 + 13 + salt * 2654435761) & 0x7fffffff;
   const rand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
   const pos = {};
+  let warmed = 0;
   nodes.forEach((nd, i) => {
+    if (warm && warm[nd.id]) { pos[nd.id] = { x: warm[nd.id].x, y: warm[nd.id].y }; warmed++; return; }
     const a = i * 2.399;
     pos[nd.id] = { x: GMAP_W / 2 + Math.cos(a) * (40 + rand() * 300), y: GMAP_H / 2 + Math.sin(a) * (40 + rand() * 190) };
   });
@@ -4188,7 +4238,9 @@ function gmapLayout(nodes, edges, salt = 0) {
   const E = edges.filter((e) => ids.has(e.src) && ids.has(e.dst));
   const n = nodes.length;
   const k = Math.sqrt((GMAP_W * GMAP_H) / Math.max(1, n)) * 0.55;
-  const iters = Math.max(60, Math.min(300, Math.floor(40000 / Math.max(1, n))));
+  // Fewer passes when most nodes kept their place (a live refresh): just relax.
+  const full = Math.max(60, Math.min(300, Math.floor(40000 / Math.max(1, n))));
+  const iters = warmed > n * 0.6 ? Math.min(full, 50) : full;
   for (let it = 0; it < iters; it++) {
     const disp = {};
     nodes.forEach((nd) => { disp[nd.id] = { x: 0, y: 0 }; });
@@ -4222,11 +4274,12 @@ function gmapRadius(nd, maxP) {
   return 6 + 12 * Math.sqrt((nd.packets || 1) / Math.max(1, maxP));
 }
 
-function gmapNodeTitle(nd) {
+function gmapNodeTitle(nd, unit = "frames") {
   const bits = [nd.type.toUpperCase(), nd.label || nd.id];
   if (nd.type !== "ssid") bits.push(nd.id);
   if (nd.rssi != null) bits.push(`${nd.rssi} dBm`);
-  bits.push(`${nd.packets} frames`);
+  if (nd.lat != null) bits.push(`${nd.lat.toFixed(5)}, ${nd.lon.toFixed(5)}`);
+  bits.push(`${nd.packets} ${unit}`);
   return bits.join(" · ");
 }
 
@@ -4236,53 +4289,74 @@ function gmapShortLabel(nd) {
   return nd.id.slice(-8);
 }
 
+function gmapGeo(nodes) {
+  const pts = nodes.filter((n) => n.lat != null);
+  const geo = {};
+  if (!pts.length) return geo;
+  let minLa = Infinity, maxLa = -Infinity, minLo = Infinity, maxLo = -Infinity;
+  pts.forEach((n) => { minLa = Math.min(minLa, n.lat); maxLa = Math.max(maxLa, n.lat); minLo = Math.min(minLo, n.lon); maxLo = Math.max(maxLo, n.lon); });
+  const pad = 70, w = GMAP_W - 2 * pad, h = GMAP_H - 2 * pad;
+  const dLa = (maxLa - minLa) || 1e-6, dLo = (maxLo - minLo) || 1e-6;
+  pts.forEach((n) => {
+    geo[n.id] = { x: pad + ((n.lon - minLo) / dLo) * w, y: pad + (1 - (n.lat - minLa) / dLa) * h };
+  });
+  return geo;
+}
+
 function renderMap(node) {
   const el = $("#cap-root .cap-map");
   if (!el) return;
   const m = cap.map;
   if (!m) { el.innerHTML = ""; return; }
-  const head = `<div class="gmap-head"><h3>Map · <span class="mono">${esc(m.name)}</span></h3><span class="spacer"></span>
-    <button type="button" class="btn gmap-relayout" ${m.busy || !m.data ? "disabled" : ""}>Re-layout</button>
-    <button type="button" class="btn gmap-close">Close</button></div>`;
-  if (m.busy) { el.innerHTML = `<div class="gmap">${head}<p class="muted">Building map…</p></div>`; wireMapHead(node, el); return; }
-  if (m.err) { el.innerHTML = `<div class="gmap">${head}<div class="svc-result critical">${esc(m.err)}</div></div>`; wireMapHead(node, el); return; }
   const d = m.data;
-  if (!d.nodes.length) { el.innerHTML = `<div class="gmap">${head}<p class="muted">No 802.11 devices found in this capture.</p></div>`; wireMapHead(node, el); return; }
-  if (!m.pos) m.pos = gmapLayout(d.nodes, d.edges, m.salt);
-  const pos = m.pos;
+  const hasGeo = !!(d && d.gps && d.gps.available);
+  const live = m.source === "live";
+  const title = live ? `<h3>Live map <span class="chip live">● Kismet</span></h3>` : `<h3>Map · <span class="mono">${esc(m.name)}</span></h3>`;
+  const head = `<div class="gmap-head">${title}<span class="spacer"></span>
+    ${hasGeo ? `<button type="button" class="btn gmap-view">${m.view === "geo" ? "Graph view" : "Geo view"}</button>` : ""}
+    <button type="button" class="btn gmap-relayout" ${m.busy || !d ? "disabled" : ""}>Re-layout</button>
+    <button type="button" class="btn gmap-close">Close</button></div>`;
+  if (m.busy && !d) { el.innerHTML = `<div class="gmap">${head}<p class="muted">${live ? "Querying Kismet…" : "Building map…"}</p></div>`; wireMapHead(node, el); return; }
+  if (m.err && !d) { el.innerHTML = `<div class="gmap">${head}<div class="svc-result critical">${esc(m.err)}</div></div>`; wireMapHead(node, el); return; }
+  if (!d.nodes.length) { el.innerHTML = `<div class="gmap">${head}<p class="muted">${live ? "Kismet is not seeing any Wi-Fi devices yet." : "No 802.11 devices found in this capture."}</p></div>`; wireMapHead(node, el); return; }
+  if (!m.pos) m.pos = gmapLayout(d.nodes, d.edges, m.salt, m.warm);
+  const geo = m.view === "geo" && hasGeo ? gmapGeo(d.nodes) : {};
+  const place = (id) => geo[id] || m.pos[id];
   const maxP = Math.max(...d.nodes.map((nd) => nd.packets || 1));
   const rad = {}; d.nodes.forEach((nd) => { rad[nd.id] = gmapRadius(nd, maxP); });
   const sel = m.sel;
   const inc = new Set();
   if (sel) d.edges.forEach((e) => { if (e.src === sel || e.dst === sel) { inc.add(e.src); inc.add(e.dst); } });
   const dim = (id) => sel && id !== sel && !inc.has(id);
+  const unit = d.live ? "packets" : "frames";
 
   const lines = d.edges.map((e) => {
-    const a = pos[e.src], b = pos[e.dst]; if (!a || !b) return "";
+    const a = place(e.src), b = place(e.dst); if (!a || !b) return "";
     const dx = b.x - a.x, dy = b.y - a.y, dd = Math.hypot(dx, dy) || 1;
     const ex = b.x - (dx / dd) * (rad[e.dst] + 6), ey = b.y - (dy / dd) * (rad[e.dst] + 6);
     const off = sel && e.src !== sel && e.dst !== sel ? " off" : "";
-    return `<line class="gedge ${e.kind}${off}" x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${ex.toFixed(1)}" y2="${ey.toFixed(1)}" marker-end="url(#ga-${e.kind})"><title>${esc(e.src)} → ${esc(e.dst)} · ${e.kind} · ${e.packets} frames</title></line>`;
+    return `<line class="gedge ${e.kind}${off}" x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${ex.toFixed(1)}" y2="${ey.toFixed(1)}" marker-end="url(#ga-${e.kind})"><title>${esc(e.src)} → ${esc(e.dst)} · ${e.kind} · ${e.packets} ${unit}</title></line>`;
   }).join("");
 
   const dots = d.nodes.map((nd) => {
-    const p = pos[nd.id]; const r = rad[nd.id];
+    const p = place(nd.id); const r = rad[nd.id];
     const showLabel = nd.type !== "client" || nd.id === sel;
     const label = showLabel ? `<text class="glabel" x="${p.x.toFixed(1)}" y="${(p.y - r - 4).toFixed(1)}">${esc(gmapShortLabel(nd))}</text>` : "";
     return `<g class="gnode ${nd.type}${nd.id === sel ? " sel" : ""}${dim(nd.id) ? " off" : ""}" data-id="${esc(nd.id)}">
-      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}"><title>${esc(gmapNodeTitle(nd))}</title></circle>${label}</g>`;
+      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}"><title>${esc(gmapNodeTitle(nd, unit))}</title></circle>${label}</g>`;
   }).join("");
 
+  const geoNote = hasGeo ? (m.view === "geo" ? "· geographic view (Kismet GPS)" : "· GPS available — switch to geo view") : "· no GPS fix yet — logical layout (add a USB GPS → gpsd)";
   const selNode = sel ? d.nodes.find((nd) => nd.id === sel) : null;
   el.innerHTML = `<div class="gmap">${head}
-    <div class="gmap-meta muted">${d.counts.ap} APs · ${d.counts.client} clients · ${d.counts.ssid} probed SSIDs · ${d.frames} frames${d.truncated ? " · busiest only (truncated)" : ""}</div>
+    <div class="gmap-meta muted">${d.counts.ap} APs · ${d.counts.client} clients · ${d.counts.ssid} probed SSIDs · ${d.frames} ${unit}${d.truncated ? " · busiest only (truncated)" : ""}${live ? " · refreshing every 5s" : ""}</div>
     <div class="gmap-legend">
       <span class="gk ap">AP</span><span class="gk client">Client</span><span class="gk ssid">SSID</span>
       ${GMAP_KINDS.map((x) => `<span class="gk-edge ${x.kind}">${x.label}</span>`).join("")}
-      <span class="muted">· arrows point origination → destination · GPS map pending a dongle</span>
+      <span class="muted">· arrows point origination → destination ${geoNote}</span>
     </div>
-    ${selNode ? `<div class="gmap-sel">Selected: <b>${esc(selNode.label || selNode.id)}</b> <span class="muted">(${gmapNodeTitle(selNode)})</span> <button type="button" class="btn gmap-clearsel">Clear</button></div>` : ""}
-    <svg class="gmap-svg" viewBox="0 0 ${GMAP_W} ${GMAP_H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="capture relationship map">
+    ${selNode ? `<div class="gmap-sel">Selected: <b>${esc(selNode.label || selNode.id)}</b> <span class="muted">(${gmapNodeTitle(selNode, unit)})</span> <button type="button" class="btn gmap-clearsel">Clear</button></div>` : ""}
+    <svg class="gmap-svg" viewBox="0 0 ${GMAP_W} ${GMAP_H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="relationship map">
       <defs>${GMAP_KINDS.map((x) => `<marker id="ga-${x.kind}" class="garrow ${x.kind}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>`).join("")}</defs>
       ${lines}${dots}
     </svg>
@@ -4296,9 +4370,11 @@ function renderMap(node) {
 }
 
 function wireMapHead(node, el) {
-  el.querySelector(".gmap-close").onclick = () => { cap.map = null; renderMap(node); };
+  el.querySelector(".gmap-close").onclick = () => closeMap(node);
   const re = el.querySelector(".gmap-relayout");
-  if (re) re.onclick = () => { if (cap.map) { cap.map.salt++; cap.map.pos = null; renderMap(node); } };
+  if (re) re.onclick = () => { if (cap.map) { cap.map.salt++; cap.map.pos = null; cap.map.warm = null; renderMap(node); } };
+  const vw = el.querySelector(".gmap-view");
+  if (vw) vw.onclick = () => { if (cap.map) { cap.map.view = cap.map.view === "geo" ? "graph" : "geo"; renderMap(node); } };
 }
 
 function ensureCaptureLayout(node) {
@@ -4306,7 +4382,7 @@ function ensureCaptureLayout(node) {
   view.innerHTML = `<div id="cap-root" data-node="${esc(node)}">
     <section class="panel wide">
       <div class="svc-head"><h2>Packet capture</h2><span class="cap-status"></span><span class="spacer"></span>
-        <div class="svc-actions admin-only"><button type="button" class="btn danger cap-stop" hidden>Stop capture</button></div>
+        <div class="svc-actions admin-only"><button type="button" class="btn cap-livemap">Live map (Kismet)</button><button type="button" class="btn danger cap-stop" hidden>Stop capture</button></div>
       </div>
       <div class="cap-confirm"></div>
       <div class="svc-result cap-result" role="status" aria-live="polite"></div>
@@ -4328,6 +4404,7 @@ function ensureCaptureLayout(node) {
   Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null, map: null });
   const root = $("#cap-root");
   root.querySelector(".cap-start").addEventListener("click", () => confirmCapture(root, node));
+  root.querySelector(".cap-livemap").addEventListener("click", () => openLiveMap(node));
   root.querySelector(".cap-stop").addEventListener("click", () => {
     askConfirm(root.querySelector(".cap-confirm"), {
       title: "Stop the capture?",

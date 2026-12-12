@@ -35,6 +35,7 @@ READ_ONLY_OPS = frozenset(
         "wifi_scan",
         "wifi_survey",
         "kismet_status",
+        "kismet_graph",
         "wtools_status",
         "capture_status",
         # Reading a saved capture with tshark changes nothing; safe to retry.

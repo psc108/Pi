@@ -19,6 +19,7 @@ the adapter): the dashboard offers all channels, one band, or a channel lock.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import json
 import logging
@@ -29,6 +30,9 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,6 +46,8 @@ if TYPE_CHECKING:
 log = logging.getLogger("pimon.helper.kismet")
 
 Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
+# (status_code, body) from an HTTP GET/POST; injectable so tests need no socket.
+Fetcher = Callable[[str, "bytes | None", dict[str, str]], "tuple[int, str]"]
 UNIT = "pimon-kismet.service"
 INSTALL_UNIT = "pimon-kismet-install.service"
 _RADIO_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -71,6 +77,72 @@ def _port_open(host: str, port: int) -> bool:
         return False
 
 
+def _http_fetch(
+    url: str, data: bytes | None, headers: dict[str, str]
+) -> tuple[int, str]:
+    req = urllib.request.Request(
+        url, data=data, headers=headers, method="POST" if data else "GET"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310 (loopback)
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+
+
+def _as_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _mac(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    mac = value.strip().lower().split("/", 1)[0]  # strip any "/mask" suffix
+    return mac if re.fullmatch(r"[0-9a-f:]{17}", mac) else ""
+
+
+def _geopoint(value: Any) -> tuple[float | None, float | None]:
+    # Kismet geopoints are [longitude, latitude]; 0,0 means no fix.
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        try:
+            lon, lat = float(value[0]), float(value[1])
+        except (TypeError, ValueError):
+            return None, None
+        if lat or lon:
+            return lat, lon
+    return None, None
+
+
+def _probed_ssids(value: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(value, dict):
+        entries: Any = value.values()
+    elif isinstance(value, list):
+        entries = value
+    else:
+        return out
+    for entry in entries:
+        if isinstance(entry, dict):
+            ssid = entry.get("dot11.probedssid.ssid")
+            if isinstance(ssid, str) and ssid and ssid not in out:
+                out.append(ssid)
+    return out
+
+
+def _bump(
+    edges: dict[tuple[str, str, str], dict[str, Any]], s: str, d: str, kind: str
+) -> None:
+    e = edges.get((s, d, kind))
+    if e is None:
+        edges[(s, d, kind)] = {"src": s, "dst": d, "kind": kind, "packets": 1,
+                               "rssi": None}  # fmt: skip
+    else:
+        e["packets"] += 1
+
+
 def _os_codename(path: Path | None = None) -> str | None:
     try:
         text = (path or OS_RELEASE).read_text()
@@ -90,6 +162,7 @@ class KismetController:
         config_path: Path = DEFAULT_CONFIG_PATH,
         wifi: Wifi | None = None,
         which: Callable[[str], str | None] | None = None,
+        fetch: Fetcher | None = None,
     ) -> None:
         self.cfg = cfg
         self._run = runner
@@ -100,6 +173,7 @@ class KismetController:
         # Injectable so tests need not sleep or open real sockets.
         self._sleep: Callable[[float], None] = time.sleep
         self._probe: Callable[[str, int], bool] = _port_open
+        self._fetch: Fetcher = fetch or _http_fetch
         # The radio a packet capture holds, so Kismet never fights it for the
         # adapter (set by the helper; see ops.py).
         self.capture_busy: Callable[[], str | None] = lambda: None
@@ -593,6 +667,180 @@ class KismetController:
         self._write_claim(None)
         log.info("Kismet stopped; radio %s released", rid)
         return {"stopped": True, "notes": notes}
+
+    # --------------------------------------------------------- live graph
+
+    # Kismet device fields, aliased flat so the response is easy to read. Same
+    # graph shape as a capture map, so the dashboard renders both identically.
+    _DEV_FIELDS = [
+        ["kismet.device.base.macaddr", "mac"],
+        ["kismet.device.base.type", "type"],
+        ["kismet.device.base.commonname", "name"],
+        ["kismet.device.base.packets.total", "packets"],
+        ["kismet.device.base.signal/kismet.common.signal.last_signal", "signal"],
+        ["dot11.device/dot11.device.last_bssid", "bssid"],
+        ["dot11.device/dot11.device.probed_ssid_map", "probes"],
+        [
+            "kismet.device.base.location/kismet.common.location.last/"
+            "kismet.common.location.geopoint",
+            "geo",
+        ],
+    ]
+
+    def live_graph(self) -> dict[str, Any]:
+        """A relationship map of what Kismet is seeing right now: APs, clients,
+        their associations and the SSIDs clients probe for, read from Kismet's
+        REST API over loopback. Read-only. When a GPS source (gpsd) feeds
+        Kismet, devices carry locations and the map can be plotted on the
+        ground — the same seam the capture map uses."""
+        if not self.cfg.enabled:
+            raise HelperError("forbidden", "Kismet is disabled in helper.yaml")
+        if not self._active(UNIT):
+            raise HelperError("conflict", "Kismet is not running; start it first")
+        creds = self._httpd_creds()
+        devices = self._api_devices(creds)
+        location = self._api_location(creds)
+        return self._build_live_graph(devices, location)
+
+    def _kismet_base(self) -> str:
+        host, _, port = self.cfg.bind.rpartition(":")
+        return f"http://{host or '127.0.0.1'}:{port}{self.cfg.httpd_prefix}"
+
+    def _httpd_creds(self) -> tuple[str, str]:
+        """Kismet writes its first-run web login into <homedir>/.kismet/ (we set
+        --homedir to the state dir). Read it to talk to the local REST API."""
+        path = self.cfg.state_dir / ".kismet" / "kismet_httpd.conf"
+        user = password = ""
+        try:
+            for line in path.read_text().splitlines():
+                if line.startswith("httpd_username="):
+                    user = line.split("=", 1)[1].strip()
+                elif line.startswith("httpd_password="):
+                    password = line.split("=", 1)[1].strip()
+        except OSError as exc:
+            raise HelperError(
+                "failed",
+                "could not read Kismet's web login yet; give it a moment after "
+                "starting, then retry",
+            ) from exc
+        if not user or not password:
+            raise HelperError("failed", "Kismet has not set its web login yet")
+        return user, password
+
+    def _auth_headers(self, creds: tuple[str, str]) -> dict[str, str]:
+        token = base64.b64encode(f"{creds[0]}:{creds[1]}".encode()).decode()
+        return {"Authorization": f"Basic {token}"}
+
+    def _api_devices(self, creds: tuple[str, str]) -> list[dict[str, Any]]:
+        body = urllib.parse.urlencode(
+            {"json": json.dumps({"fields": self._DEV_FIELDS})}
+        ).encode()
+        headers = self._auth_headers(creds)
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        url = f"{self._kismet_base()}/devices/views/all/devices.json"
+        try:
+            status, text = self._fetch(url, body, headers)
+        except OSError as exc:
+            raise HelperError("failed", f"could not reach Kismet: {exc}") from exc
+        if status == 401:
+            raise HelperError("failed", "Kismet rejected the stored web login")
+        if status != 200:
+            raise HelperError(
+                "failed", f"Kismet returned HTTP {status} for the device list"
+            )
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise HelperError(
+                "failed", "Kismet sent an unreadable device list"
+            ) from exc
+        return data if isinstance(data, list) else []
+
+    def _api_location(self, creds: tuple[str, str]) -> dict[str, Any] | None:
+        url = f"{self._kismet_base()}/gps/location.json"
+        try:
+            status, text = self._fetch(url, None, self._auth_headers(creds))
+        except OSError:
+            return None
+        if status != 200:
+            return None
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _build_live_graph(
+        self, devices: list[dict[str, Any]], location: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        nodes: dict[str, dict[str, Any]] = {}
+        edges: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+        def put(nid: str, ntype: str, label: str, dev: dict[str, Any] | None) -> None:
+            n = nodes.get(nid)
+            if n is None:
+                n = {"id": nid, "type": ntype, "label": label or "",
+                     "packets": 0, "rssi": None}  # fmt: skip
+                nodes[nid] = n
+            if ntype == "ap":
+                n["type"] = "ap"
+                if label:
+                    n["label"] = label
+            if dev is not None:
+                n["packets"] = _as_int(dev.get("packets"), n["packets"] or 1)
+                sig = _as_int(dev.get("signal"), 0)
+                if sig and (n["rssi"] is None or sig > n["rssi"]):
+                    n["rssi"] = sig
+                lat, lon = _geopoint(dev.get("geo"))
+                if lat is not None:
+                    n["lat"], n["lon"] = lat, lon
+
+        for dev in devices:
+            dtype = str(dev.get("type") or "")
+            if not dtype.startswith("Wi-Fi"):
+                continue
+            mac = _mac(dev.get("mac"))
+            if not mac:
+                continue
+            if "AP" in dtype:
+                put(mac, "ap", str(dev.get("name") or ""), dev)
+            else:
+                put(mac, "client", "", dev)
+                bssid = _mac(dev.get("bssid"))
+                if bssid and bssid not in ("00:00:00:00:00:00",):
+                    put(bssid, "ap", "", None)
+                    _bump(edges, mac, bssid, "connected")
+                for ssid in _probed_ssids(dev.get("probes")):
+                    sid = f"ssid:{ssid}"
+                    put(sid, "ssid", ssid or "(any)", None)
+                    _bump(edges, mac, sid, "probe")
+
+        node_list = sorted(nodes.values(), key=lambda n: n["packets"], reverse=True)
+        gps_fix = _geopoint((location or {}).get("kismet.common.location.geopoint"))
+        has_pos = any("lat" in n for n in node_list)
+        counts = {
+            "ap": sum(n["type"] == "ap" for n in node_list),
+            "client": sum(n["type"] == "client" for n in node_list),
+            "ssid": sum(n["type"] == "ssid" for n in node_list),
+        }
+        return {
+            "name": "Kismet (live)",
+            "live": True,
+            "frames": sum(n["packets"] for n in node_list),
+            "truncated": False,
+            "nodes": node_list,
+            "edges": list(edges.values()),
+            "counts": counts,
+            "gps": {
+                "available": has_pos or gps_fix[0] is not None,
+                "source": "kismet",
+                "center": (
+                    {"lat": gps_fix[0], "lon": gps_fix[1]}
+                    if gps_fix[0] is not None
+                    else None
+                ),
+            },
+        }
 
     def _write_config(self, source: str) -> None:
         self.cfg.config_file.parent.mkdir(parents=True, exist_ok=True)
