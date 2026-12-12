@@ -5250,7 +5250,7 @@ function ensureRouterLayout(node) {
           <label>WebSocket path <input name="ws_path" maxlength="128" autocomplete="off"></label>
           <label>Username <input name="user" maxlength="64" autocomplete="off"></label>
           <label>Scope <select name="scope"><option value="admin">admin (read/write)</option><option value="open">open (read-mostly)</option></select></label>
-          <label>Hub serial <input name="serial" maxlength="64" autocomplete="off" placeholder="+119746+2632003198 (as the hub shows it)"></label>
+          <label>Hub serial <input name="serial" maxlength="64" autocomplete="off" placeholder=":119746:2632003198 (USP form: colons, even if the hub shows +)"></label>
           <label>USP endpoint id <input name="agent_id" maxlength="128" autocomplete="off" placeholder="blank = derive from serial"></label>
           <label>Admin password <input name="password" type="password" maxlength="128" autocomplete="off" placeholder="unchanged"></label>
           <div class="rtr-config-actions"><button type="button" class="btn primary rtr-save">Save connection</button><button type="button" class="btn danger rtr-forget" hidden>Forget router</button></div>
