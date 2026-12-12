@@ -435,6 +435,13 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .chip-x { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px; }
 .chip-x:hover { color: var(--g-deauth, #ef4444); }
 .cap-scan-fix { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.cap-owned { margin: 14px 0; }
+.cap-owned-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.cap-owned-add { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
+.chip.owned { color: var(--g-self, #10b981); border-color: var(--g-self, #10b981); }
+.btn.on { color: var(--g-self, #10b981); border-color: var(--g-self, #10b981); }
+tr.dev-row.owned > td:nth-child(2) { border-left: 3px solid var(--g-self, #10b981); }
+.gtarget.owned { border-left: 3px solid var(--g-self, #10b981); }
 .gmap-body { display: flex; gap: 12px; align-items: flex-start; }
 .gmap-stage { position: relative; flex: 1 1 auto; min-width: 0; }
 .gmap-targets { flex: 0 0 250px; max-height: 640px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }

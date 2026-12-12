@@ -1124,6 +1124,80 @@ class CaptureController:
             opts += ["-o", f'uat:80211_keys:"wpa-psk","{k["pmk"]}"']
         return opts
 
+    # -------------------------------------------------- owned assets register
+
+    @property
+    def _owned_path(self) -> Path:
+        return self.cfg.state_dir / "owned.json"
+
+    def _read_owned(self) -> list[dict[str, str]]:
+        try:
+            data = json.loads(self._owned_path.read_text())
+        except (OSError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        out = []
+        for e in data:
+            if (
+                isinstance(e, dict)
+                and e.get("kind") in ("mac", "ssid")
+                and e.get("value")
+            ):
+                out.append(
+                    {
+                        "kind": e["kind"],
+                        "value": e["value"],
+                        "label": e.get("label", ""),
+                    }
+                )
+        return out
+
+    def owned_list(self) -> dict[str, Any]:
+        """The devices/APs/SSIDs the operator has designated as their own, so
+        the UI can mark them and they can dig in with confidence."""
+        return {"owned": self._read_owned()}
+
+    def owned_add(self, kind: Any, value: Any, label: Any = "") -> dict[str, Any]:
+        if kind not in ("mac", "ssid"):
+            raise HelperError("invalid", "kind must be mac or ssid")
+        if not isinstance(value, str) or not value:
+            raise HelperError("invalid", "a value is required")
+        if kind == "mac":
+            value = value.strip().lower()
+            if not re.fullmatch(r"[0-9a-f:]{17}", value):
+                raise HelperError("invalid", "mac must be a MAC address")
+        else:
+            value = value.strip()
+            if not 1 <= len(value) <= 32:
+                raise HelperError("invalid", "ssid must be 1–32 characters")
+        label = (label or "").strip()[:64] if isinstance(label, str) else ""
+        owned = [
+            o
+            for o in self._read_owned()
+            if not (o["kind"] == kind and o["value"] == value)
+        ]
+        owned.append({"kind": kind, "value": value, "label": label})
+        self._write_owned(owned)
+        return self.owned_list()
+
+    def owned_remove(self, kind: Any, value: Any) -> dict[str, Any]:
+        if not isinstance(value, str):
+            raise HelperError("invalid", "value required")
+        v = value.strip().lower() if kind == "mac" else value.strip()
+        owned = [
+            o for o in self._read_owned() if not (o["kind"] == kind and o["value"] == v)
+        ]
+        self._write_owned(owned)
+        return self.owned_list()
+
+    def _write_owned(self, owned: list[dict[str, str]]) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = self._owned_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(owned, indent=1))
+        tmp.chmod(0o600)
+        tmp.replace(self._owned_path)
+
     def devices(self, name: Any) -> dict[str, Any]:
         """What the devices in a capture claim to be: vendor (OUI) and whether
         the MAC is randomised, advertised/probed SSIDs, WPS model/manufacturer,

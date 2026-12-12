@@ -122,6 +122,17 @@ class CaptureKeyRemoveBody(BaseModel):
     ssid: str = Field(min_length=1, max_length=32)
 
 
+class CaptureOwnedAddBody(BaseModel):
+    kind: Literal["mac", "ssid"]
+    value: str = Field(min_length=1, max_length=32)
+    label: str = Field(default="", max_length=64)
+
+
+class CaptureOwnedRemoveBody(BaseModel):
+    kind: Literal["mac", "ssid"]
+    value: str = Field(min_length=1, max_length=32)
+
+
 class CaptureInspectBody(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -675,6 +686,30 @@ def create_router(
         return await control.call(
             control.node(name), "POST", "/capture/auth", {"name": body.name}
         )
+
+    @router.get("/nodes/{name}/capture/owned")
+    async def capture_owned(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/capture/owned")
+
+    @router.post("/nodes/{name}/capture/owned", dependencies=mutating)
+    async def capture_owned_add(
+        request: Request, name: str, body: CaptureOwnedAddBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "capture", f"mark owned {body.kind} {body.value}", state,
+            "POST", "/capture/owned", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/capture/owned/remove", dependencies=mutating)
+    async def capture_owned_remove(
+        request: Request, name: str, body: CaptureOwnedRemoveBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "capture", f"unmark owned {body.kind} {body.value}", state,
+            "POST", "/capture/owned/remove", body.model_dump(),
+        )  # fmt: skip
 
     @router.get("/nodes/{name}/capture/keys")
     async def capture_keys(name: str) -> Any:

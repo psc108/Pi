@@ -130,6 +130,17 @@ class CaptureKeyRemoveRequest(BaseModel):
     ssid: str = Field(min_length=1, max_length=32)
 
 
+class CaptureOwnedAddRequest(BaseModel):
+    kind: Literal["mac", "ssid"]
+    value: str = Field(min_length=1, max_length=32)
+    label: str = Field(default="", max_length=64)
+
+
+class CaptureOwnedRemoveRequest(BaseModel):
+    kind: Literal["mac", "ssid"]
+    value: str = Field(min_length=1, max_length=32)
+
+
 class CaptureInspectRequest(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -435,6 +446,20 @@ def create_app(
     @app.post("/api/v1/capture/auth", dependencies=admin)
     def capture_auth(body: CaptureAnalyzeRequest) -> Any:
         return call({"op": "capture_auth", "name": body.name})
+
+    @app.get("/api/v1/capture/owned", dependencies=admin)
+    def capture_owned() -> Any:
+        return call({"op": "capture_owned_list"})
+
+    @app.post("/api/v1/capture/owned", dependencies=admin)
+    def capture_owned_add(body: CaptureOwnedAddRequest) -> Any:
+        return call({"op": "capture_owned_add", "kind": body.kind,
+                     "value": body.value, "label": body.label})  # fmt: skip
+
+    @app.post("/api/v1/capture/owned/remove", dependencies=admin)
+    def capture_owned_remove(body: CaptureOwnedRemoveRequest) -> Any:
+        return call({"op": "capture_owned_remove", "kind": body.kind,
+                     "value": body.value})  # fmt: skip
 
     @app.get("/api/v1/capture/keys", dependencies=admin)
     def capture_keys() -> Any:

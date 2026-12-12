@@ -718,6 +718,43 @@ def test_keys_add_validates_and_dedupes(
     assert c.keys_list() == {"keys": []}
 
 
+def test_owned_add_list_remove(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _w, _f = ctl
+    c.owned_add("mac", "AA:BB:CC:DD:EE:FF", "My doorbell")
+    c.owned_add("ssid", "Home", "")
+    owned = c.owned_list()["owned"]
+    # MAC normalised to lower-case; label kept; ssid stored verbatim.
+    assert {
+        "kind": "mac",
+        "value": "aa:bb:cc:dd:ee:ff",
+        "label": "My doorbell",
+    } in owned
+    assert {"kind": "ssid", "value": "Home", "label": ""} in owned
+    assert (c.cfg.state_dir / "owned.json").stat().st_mode & 0o777 == 0o600
+    # Re-adding the same MAC (any case) replaces rather than duplicates.
+    c.owned_add("mac", "aa:bb:cc:dd:ee:ff", "Front door")
+    macs = [o for o in c.owned_list()["owned"] if o["kind"] == "mac"]
+    assert macs == [
+        {"kind": "mac", "value": "aa:bb:cc:dd:ee:ff", "label": "Front door"}
+    ]
+    c.owned_remove("mac", "AA:BB:CC:DD:EE:FF")
+    assert [o["kind"] for o in c.owned_list()["owned"]] == ["ssid"]
+
+
+def test_owned_add_validates(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _w, _f = ctl
+    with pytest.raises(HelperError):
+        c.owned_add("mac", "not-a-mac", "")
+    with pytest.raises(HelperError):
+        c.owned_add("other", "x", "")
+    with pytest.raises(HelperError):
+        c.owned_add("ssid", "", "")
+
+
 def test_decrypt_opts_applied_to_tshark(
     ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
 ) -> None:

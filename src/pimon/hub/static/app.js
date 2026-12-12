@@ -4393,9 +4393,10 @@ function renderMap(node) {
     const isMac = nd.type !== "ssid";
     const nm = nd.label || (isMac ? nd.id.slice(-8) : "(any)");
     const meta = [nd.rssi != null ? `${nd.rssi} dBm` : "", `${nd.packets || 0} ${unit}`].filter(Boolean).join(" · ");
-    return `<button type="button" class="gtarget ${nd.type}${nd.id === sel ? " sel" : ""}" data-id="${esc(nd.id)}">
+    const own = isMac ? ownedChip(nd.id, nd.label ? [nd.label] : []) : ownedChip("", [nd.label || ""]);
+    return `<button type="button" class="gtarget ${nd.type}${nd.id === sel ? " sel" : ""}${own ? " owned" : ""}" data-id="${esc(nd.id)}">
       <span class="gk ${nd.type}">${nd.type === "self" ? "Us" : nd.type.toUpperCase()}</span>
-      <span class="gt-name">${esc(nm)}</span>
+      <span class="gt-name">${esc(nm)}${own}</span>
       ${isMac ? `<span class="gt-mac mono">${esc(nd.id)}</span>` : ""}
       <span class="gt-meta muted">${esc(meta)}</span>
     </button>`;
@@ -4535,6 +4536,85 @@ function wireMapHead(node, el) {
   if (re) re.onclick = () => { if (cap.map) { cap.map.salt++; cap.map.pos = null; cap.map.warm = null; renderMap(node); } };
   const vw = el.querySelector(".gmap-view");
   if (vw) vw.onclick = () => { if (cap.map) { cap.map.view = cap.map.view === "geo" ? "graph" : "geo"; renderMap(node); } };
+}
+
+// ---- Owned devices & networks (ownership designation) ---------------------
+
+// The owned entry matching a device by its MAC or any of its SSIDs, or null.
+function ownedEntry(mac, ssids) {
+  const list = cap.owned || [];
+  const m = (mac || "").toLowerCase();
+  const names = ssids || [];
+  return list.find((o) => (o.kind === "mac" && o.value === m) || (o.kind === "ssid" && names.includes(o.value))) || null;
+}
+
+function ownedChip(mac, ssids) {
+  const o = ownedEntry(mac, ssids);
+  return o ? `<span class="chip owned" title="${esc(o.label || "designated as yours")}">Owned</span>` : "";
+}
+
+async function refreshOwned(node) {
+  const box = $("#cap-root .cap-owned-list");
+  try {
+    const r = await apiGet(`/api/nodes/${enc(node)}/capture/owned`);
+    cap.owned = r.owned || [];
+  } catch {
+    cap.owned = [];
+  }
+  if (box) {
+    box.innerHTML = cap.owned.length
+      ? cap.owned.map((o) => `<span class="chip owned">${esc(o.label || o.value)} <span class="muted">(${o.kind === "mac" ? "device" : "network"})</span> <button type="button" class="chip-x" data-okind="${o.kind}" data-orm="${esc(o.value)}" title="Remove">×</button></span>`).join("")
+      : `<span class="muted">Nothing marked owned yet.</span>`;
+  }
+  // Re-render any open panels so their Owned badges update.
+  if (cap.devs) renderDevices(node);
+  if (cap.map) renderMap(node);
+}
+
+function setOwnedResult(kind, msg) {
+  const el = $("#cap-root .cap-owned-result");
+  if (el) { el.className = `svc-result cap-owned-result ${kind}`; el.textContent = msg || ""; }
+}
+
+async function ownedAdd(node) {
+  const kind = $("#cap-root [name=okind]").value;
+  const value = $("#cap-root [name=ovalue]").value.trim();
+  const label = $("#cap-root [name=olabel]").value.trim();
+  if (!value) { setOwnedResult("warning", "Enter a MAC address or SSID."); return; }
+  setOwnedResult("pending", "Saving…");
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/capture/owned`, { kind, value, label });
+    $("#cap-root [name=ovalue]").value = ""; $("#cap-root [name=olabel]").value = "";
+    setOwnedResult("good", `Marked ${value} as owned.`);
+    refreshOwned(node);
+  } catch (err) {
+    setOwnedResult("critical", err.message);
+  }
+}
+
+async function ownedRemove(node, kind, value) {
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/capture/owned/remove`, { kind, value });
+    setOwnedResult("good", `Unmarked ${value}.`);
+    refreshOwned(node);
+  } catch (err) {
+    setOwnedResult("critical", err.message);
+  }
+}
+
+// Toggle a device's owned status by MAC, from the Devices panel.
+async function toggleOwned(node, mac, label) {
+  const o = ownedEntry(mac, []);
+  try {
+    if (o && o.kind === "mac") {
+      await apiSend("POST", `/api/nodes/${enc(node)}/capture/owned/remove`, { kind: "mac", value: mac });
+    } else {
+      await apiSend("POST", `/api/nodes/${enc(node)}/capture/owned`, { kind: "mac", value: mac, label: label || "" });
+    }
+    refreshOwned(node);
+  } catch (err) {
+    setCapResult("critical", err.message);
+  }
 }
 
 // ---- WPA decryption keys --------------------------------------------------
@@ -4727,13 +4807,17 @@ function renderDevices(node) {
     const claim = devName(x);
     const net = x.role === "ap" ? (x.advertised.map(esc).join(", ") || "<span class='muted'>(hidden)</span>") : (x.probed.length ? `${x.probed.length}: ${x.probed.slice(0, 3).map(esc).join(", ")}${x.probed.length > 3 ? "…" : ""}` : "<span class='muted'>—</span>");
     const sec = x.role === "ap" ? `<span class="chip">${esc(x.security || "?")}</span>${x.wps_enabled ? ' <span class="chip">WPS</span>' : ""}` : "";
-    return `<tr class="dev-row" data-row="${esc(x.mac)}">
+    const owned = ownedEntry(x.mac, x.advertised);
+    const ownBtn = (owned && owned.kind === "ssid")
+      ? ""  // owned via its network; manage that in the Owned section
+      : `<button type="button" class="btn${owned ? " on" : ""}" data-own="${esc(x.mac)}" data-ownlabel="${esc(claim || x.kind || "")}" title="Designate this device as yours">${owned ? "✓ Owned" : "Mark owned"}</button>`;
+    return `<tr class="dev-row${owned ? " owned" : ""}" data-row="${esc(x.mac)}">
       <td><button type="button" class="dev-caret" aria-label="details">${open ? "▾" : "▸"}</button></td>
-      <td><span class="mono">${esc(x.mac)}</span>${x.self ? ' <span class="chip" style="color:var(--g-self);border-color:var(--g-self)">Us</span>' : ""}<div class="muted">${vendor}</div></td>
+      <td><span class="mono">${esc(x.mac)}</span>${x.self ? ' <span class="chip" style="color:var(--g-self);border-color:var(--g-self)">Us</span>' : ""}${ownedChip(x.mac, x.advertised)}<div class="muted">${vendor}</div></td>
       <td>${x.role === "ap" ? "AP" : "client"}<div class="muted">${esc(x.wifi_gen)}</div></td>
       <td>${claim ? esc(claim) : '<span class="muted">—</span>'}${x.kind ? `<div class="dev-kind">${esc(x.kind)}</div>` : ""}</td>
       <td>${x.role === "ap" ? "advertises" : "probes for"}: ${net}${sec ? `<div>${sec}</div>` : ""}</td>
-      <td class="wt-act">${x.role === "ap" && x.security === "open" ? `<button type="button" class="btn" data-probe="${esc(x.mac)}" data-ssid="${esc(x.advertised[0] || "")}" title="Join this open network and ask the device what it is (active)">Probe (active)</button>` : ""}<button type="button" class="btn" data-dpk="${esc(x.mac)}">Packets</button></td>
+      <td class="wt-act">${ownBtn}${x.role === "ap" && x.security === "open" ? `<button type="button" class="btn" data-probe="${esc(x.mac)}" data-ssid="${esc(x.advertised[0] || "")}" title="Join this open network and ask the device what it is (active)">Probe (active)</button>` : ""}<button type="button" class="btn" data-dpk="${esc(x.mac)}">Packets</button></td>
     </tr>${open ? `<tr class="dev-detail"><td></td><td colspan="5">${devDetailRows(x)}</td></tr>` : ""}`;
   }).join("");
   el.innerHTML = `<div class="gmap">${head}
@@ -4747,6 +4831,8 @@ function renderDevices(node) {
   el.querySelector(".devs-close").onclick = () => { cap.devs = null; renderDevices(node); };
   el.querySelector(".devs-probe-close")?.addEventListener("click", () => { s.probe = null; renderDevices(node); });
   el.querySelector(".devs-table")?.addEventListener("click", (ev) => {
+    const ob = ev.target.closest("button[data-own]");
+    if (ob) { toggleOwned(node, ob.dataset.own, ob.dataset.ownlabel); return; }
     const pb = ev.target.closest("button[data-probe]");
     if (pb) { probeDevice(node, pb.dataset.ssid, pb.dataset.probe, false); return; }
     const pk = ev.target.closest("button[data-dpk]");
@@ -4849,6 +4935,18 @@ function ensureCaptureLayout(node) {
         </form>
         <div class="svc-result cap-keys-result" role="status" aria-live="polite"></div>
       </div>
+      <div class="cap-owned admin-only">
+        <h3>Owned devices &amp; networks</h3>
+        <p class="muted">Designate the devices, access points and SSIDs that are <b>yours</b>. They're tagged <b>Owned</b> across the Devices panel and the map, so you know what is safe to dig into (read, hex dumps, active probe). Add a device by MAC or a whole network by SSID.</p>
+        <div class="cap-owned-list"></div>
+        <form class="cap-owned-add" onsubmit="return false">
+          <label>Type <select name="okind"><option value="mac">Device (MAC)</option><option value="ssid">Network (SSID)</option></select></label>
+          <label>Value <input name="ovalue" maxlength="32" autocomplete="off" placeholder="aa:bb:cc:dd:ee:ff or SSID"></label>
+          <label>Label <input name="olabel" maxlength="64" autocomplete="off" placeholder="e.g. My doorbell"></label>
+          <button type="button" class="btn cap-owned-save">Mark owned</button>
+        </form>
+        <div class="svc-result cap-owned-result" role="status" aria-live="polite"></div>
+      </div>
       <h3>Capture files</h3>
       <div class="cap-files"></div>
       <div class="cap-auth"></div>
@@ -4857,7 +4955,7 @@ function ensureCaptureLayout(node) {
       <div class="cap-inspect"></div>
     </section>
   </div>`;
-  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null, map: null, devs: null, auth: null, chanCounts: null });
+  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null, map: null, devs: null, auth: null, owned: [], chanCounts: null });
   const root = $("#cap-root");
   root.querySelector(".cap-start").addEventListener("click", () => confirmCapture(root, node));
   root.querySelector(".cap-scan").addEventListener("click", () => scanChannels(root, node));
@@ -4868,6 +4966,12 @@ function ensureCaptureLayout(node) {
     if (b) keysRemove(node, b.dataset.krm);
   });
   refreshKeys(node);
+  root.querySelector(".cap-owned-save").addEventListener("click", () => ownedAdd(node));
+  root.querySelector(".cap-owned-list").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-orm]");
+    if (b) ownedRemove(node, b.dataset.okind, b.dataset.orm);
+  });
+  refreshOwned(node);
   root.querySelector(".cap-stop").addEventListener("click", () => {
     askConfirm(root.querySelector(".cap-confirm"), {
       title: "Stop the capture?",

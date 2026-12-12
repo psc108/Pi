@@ -239,6 +239,9 @@ class Helper:
                 "capture_graph": self._op_capture_graph,
                 "capture_devices": self._op_capture_devices,
                 "capture_auth": self._op_capture_auth,
+                "capture_owned_list": self._op_capture_owned_list,
+                "capture_owned_add": self._op_capture_owned_add,
+                "capture_owned_remove": self._op_capture_owned_remove,
                 "capture_keys_list": self._op_capture_keys_list,
                 "capture_keys_add": self._op_capture_keys_add,
                 "capture_keys_remove": self._op_capture_keys_remove,
@@ -748,6 +751,21 @@ class Helper:
 
     def _op_capture_auth(self, request: dict[str, Any]) -> dict[str, Any]:
         return self._capture().auth(request.get("name"))
+
+    def _op_capture_owned_list(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._capture().owned_list()
+
+    def _op_capture_owned_add(self, request: dict[str, Any]) -> dict[str, Any]:
+        capture = self._capture()
+        with self._lock():
+            return capture.owned_add(
+                request.get("kind"), request.get("value"), request.get("label", "")
+            )
+
+    def _op_capture_owned_remove(self, request: dict[str, Any]) -> dict[str, Any]:
+        capture = self._capture()
+        with self._lock():
+            return capture.owned_remove(request.get("kind"), request.get("value"))
 
     def _op_capture_keys_list(self, _: dict[str, Any]) -> dict[str, Any]:
         return self._capture().keys_list()
