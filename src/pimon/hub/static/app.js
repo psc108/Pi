@@ -4480,7 +4480,7 @@ function wireMapHead(node, el) {
 
 async function openDevices(node, name) {
   if (cap.devs && cap.devs.name === name) { cap.devs = null; renderDevices(node); return; }
-  cap.devs = { name, data: null, busy: true, err: null };
+  cap.devs = { name, data: null, busy: true, err: null, open: new Set() };
   renderDevices(node);
   try {
     cap.devs.data = await apiSend("POST", `/api/nodes/${enc(node)}/capture/devices`, { name });
@@ -4500,7 +4500,31 @@ function devWps(w) {
 
 function devName(d) {
   // Best human-readable identity claim for a device.
-  return d.hostname || d.netbios || (d.wps && d.wps.device_name) || devWps(d.wps) || "";
+  const mdns = (d.mdns && d.mdns.length) ? d.mdns[0].replace(/\.local$/i, "") : "";
+  return d.hostname || d.netbios || mdns || (d.wps && d.wps.device_name) || devWps(d.wps) || "";
+}
+
+function devDetailRows(x) {
+  // Every field we have for a device, nothing elided.
+  const r = [];
+  const add = (k, v) => { if (v !== undefined && v !== null && v !== "" && !(Array.isArray(v) && !v.length)) r.push([k, v]); };
+  add("MAC", x.mac + (x.random ? "  (randomised / locally-administered)" : ""));
+  add("Vendor (OUI)", x.random ? "— (randomised MAC)" : x.vendor);
+  add("Role", x.role === "ap" ? "Access point" : "Client / station");
+  add("Wi-Fi generation", x.wifi_gen);
+  if (x.role === "ap") { add("Security", x.security); add("WPS enabled", x.wps_enabled ? "yes" : "no"); }
+  const w = x.wps || {};
+  add("WPS device name", w.device_name); add("WPS manufacturer", w.manufacturer);
+  add("WPS model name", w.model_name); add("WPS model number", w.model_number);
+  add("WPS serial", w.serial);
+  add("Advertises SSID", x.advertised.join(", "));
+  add("Probes for SSIDs", x.probed.join(", "));
+  add("DHCP hostname", x.hostname); add("DHCP vendor class", x.vendor_class);
+  add("NetBIOS name", x.netbios);
+  add("mDNS / Bonjour", x.mdns.join(", "));
+  add("HTTP user-agent", x.user_agent); add("SSDP / UPnP server", x.ssdp);
+  add("Frames seen", x.packets);
+  return r.map(([k, v]) => `<div class="dev-kv"><span class="dev-k">${esc(k)}</span><span class="dev-v mono">${esc(String(v))}</span></div>`).join("");
 }
 
 function renderDevices(node) {
@@ -4513,27 +4537,32 @@ function renderDevices(node) {
   if (s.err) { el.innerHTML = `<div class="gmap">${head}<div class="svc-result critical">${esc(s.err)}</div></div>`; el.querySelector(".devs-close").onclick = () => { cap.devs = null; renderDevices(node); }; return; }
   const d = s.data;
   const rows = d.devices.map((x) => {
+    const open = s.open.has(x.mac);
     const vendor = x.random ? '<span class="chip">randomised</span>' : esc(x.vendor || "—");
     const claim = devName(x);
-    const net = x.role === "ap" ? (x.advertised.map(esc).join(", ") || "<span class='muted'>(hidden)</span>") : (x.probed.length ? x.probed.map(esc).join(", ") : "<span class='muted'>—</span>");
+    const net = x.role === "ap" ? (x.advertised.map(esc).join(", ") || "<span class='muted'>(hidden)</span>") : (x.probed.length ? `${x.probed.length}: ${x.probed.slice(0, 3).map(esc).join(", ")}${x.probed.length > 3 ? "…" : ""}` : "<span class='muted'>—</span>");
     const sec = x.role === "ap" ? `<span class="chip">${esc(x.security || "?")}</span>${x.wps_enabled ? ' <span class="chip">WPS</span>' : ""}` : "";
-    return `<tr>
+    return `<tr class="dev-row" data-row="${esc(x.mac)}">
+      <td><button type="button" class="dev-caret" aria-label="details">${open ? "▾" : "▸"}</button></td>
       <td><span class="mono">${esc(x.mac)}</span>${x.self ? ' <span class="chip" style="color:var(--g-self);border-color:var(--g-self)">Us</span>' : ""}<div class="muted">${vendor}</div></td>
       <td>${x.role === "ap" ? "AP" : "client"}<div class="muted">${esc(x.wifi_gen)}</div></td>
-      <td>${claim ? esc(claim) : '<span class="muted">—</span>'}${x.wps && devWps(x.wps) && devWps(x.wps) !== claim ? `<div class="muted">${esc(devWps(x.wps))}</div>` : ""}</td>
+      <td>${claim ? esc(claim) : '<span class="muted">—</span>'}</td>
       <td>${x.role === "ap" ? "advertises" : "probes for"}: ${net}${sec ? `<div>${sec}</div>` : ""}</td>
       <td class="wt-act"><button type="button" class="btn" data-dpk="${esc(x.mac)}">Packets</button></td>
-    </tr>`;
+    </tr>${open ? `<tr class="dev-detail"><td></td><td colspan="5">${devDetailRows(x)}</td></tr>` : ""}`;
   }).join("");
   el.innerHTML = `<div class="gmap">${head}
-    <div class="gmap-meta muted">${d.count} devices${d.truncated ? " (busiest shown)" : ""}${d.open_net_data ? " · open-network hostnames decoded" : " · management-frame data only (encrypted payloads not read)"}</div>
-    <table class="wt-table devs-table"><thead><tr><th>Device</th><th>Type</th><th>Claims to be</th><th>Networks / security</th><th></th></tr></thead>
-    <tbody>${rows || `<tr><td colspan="5" class="muted">No Wi-Fi devices found.</td></tr>`}</tbody></table>
+    <div class="gmap-meta muted">${d.count} devices${d.truncated ? " (busiest shown)" : ""} · click a row for everything captured about it</div>
+    <div class="info-box">${d.open_net_data ? "Open-network payloads were present: DHCP / NetBIOS / mDNS / user-agent decoded where seen." : "Encrypted network: only unencrypted management-frame data is shown (hostnames and payload identity are not readable without the key)."} Randomised MACs are flagged; the Wi-Fi generation / WPS fingerprint still identifies them.</div>
+    <table class="wt-table devs-table"><thead><tr><th></th><th>Device</th><th>Type</th><th>Claims to be</th><th>Networks / security</th><th></th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="6" class="muted">No Wi-Fi devices found.</td></tr>`}</tbody></table>
   </div>`;
   el.querySelector(".devs-close").onclick = () => { cap.devs = null; renderDevices(node); };
   el.querySelector(".devs-table")?.addEventListener("click", (ev) => {
-    const b = ev.target.closest("button[data-dpk]");
-    if (b) openInspector(node, s.name, `wlan.addr==${b.dataset.dpk}`);
+    const pk = ev.target.closest("button[data-dpk]");
+    if (pk) { openInspector(node, s.name, `wlan.addr==${pk.dataset.dpk}`); return; }
+    const row = ev.target.closest(".dev-row");
+    if (row) { const mac = row.dataset.row; s.open.has(mac) ? s.open.delete(mac) : s.open.add(mac); renderDevices(node); }
   });
 }
 

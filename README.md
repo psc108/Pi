@@ -990,16 +990,19 @@ unencrypted management frames so it works on encrypted networks:
 - **vendor** from the MAC OUI, with a **randomised-MAC** flag where the address
   is locally administered;
 - **what it claims to be** — the **WPS** Device Name / Manufacturer / Model, and
-  on **open** networks the DHCP hostname / vendor class and NetBIOS name;
+  on **open** networks the DHCP hostname / vendor class, NetBIOS name, mDNS /
+  Bonjour names, HTTP user-agent and SSDP / UPnP server string;
 - **networks** — SSIDs an AP advertises, or the SSIDs a client probes for (its
   preferred-network list);
 - **Wi-Fi generation** (HT/VHT/HE/EHT → Wi-Fi 4/5/6/7) as a capability
   fingerprint that survives MAC randomisation, and **AP security**
   (WPA2/WPA2-Enterprise/WPA3/open, and whether WPS is on);
 
-each row has a **Packets** button that opens the inspector filtered to that MAC,
-and our own radio is tagged **Us**. On encrypted networks the DHCP/NetBIOS
-columns stay empty (payloads aren't readable); the card says which applies.
+Click any row to expand **everything captured about that device** (nothing
+elided); each row also has a **Packets** button that opens the inspector
+filtered to that MAC, and our own radio is tagged **Us**. On encrypted networks
+the payload-derived fields stay empty (not readable without the key); the card
+states which regime applies.
 
 ### Troubleshooting
 

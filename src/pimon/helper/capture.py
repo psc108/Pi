@@ -93,6 +93,11 @@ _DEVICE_FIELDS = (
     "dhcp.option.hostname",
     "dhcp.option.vendor_class_id",
     "nbns.name",
+    "dns.resp.name",
+    "dns.ptr.domain_name",
+    "dns.srv.target",
+    "http.user_agent",
+    "http.server",
 )
 _GRAPH_MAX_NODES = 400
 _GRAPH_MAX_EDGES = 800
@@ -782,6 +787,7 @@ class CaptureController:
                     "ht": False, "vht": False, "he": False, "eht": False,
                     "security": None, "wps_enabled": False,
                     "hostname": None, "vendor_class": None, "netbios": None,
+                    "mdns": set(), "user_agent": None, "ssdp": None,
                     "packets": 0,
                 }  # fmt: skip
                 devs[mac] = d
@@ -792,7 +798,8 @@ class CaptureController:
             f = line.split("\t")
             f += [""] * (len(_DEVICE_FIELDS) - len(f))
             (ts, sa, sar, bssid, ssid, wname, wmanuf, wmodel, wmodeln, wserial,
-             tags, exttags, akms, rsnver, host, vclass, nbios) = f[:17]  # fmt: skip
+             tags, exttags, akms, rsnver, host, vclass, nbios,
+             dresp, dptr, dsrv, uagent, server) = f[:22]  # fmt: skip
             sa = sa.strip().lower()
             if not re.fullmatch(r"[0-9a-f:]{17}", sa):
                 continue
@@ -838,7 +845,18 @@ class CaptureController:
                 open_seen = True  # noqa: E702
             if nbios:
                 d["netbios"] = nbios
-                open_seen = True  # noqa: E702
+                open_seen = True
+            for names in (dresp, dptr, dsrv):
+                for n in names.split(",") if names else ():
+                    if n.lower().endswith(".local") and len(d["mdns"]) < 12:
+                        d["mdns"].add(n)
+                        open_seen = True
+            if uagent and not d["user_agent"]:
+                d["user_agent"] = uagent[:200]
+                open_seen = True
+            if server and not d["ssdp"]:
+                d["ssdp"] = server[:200]
+                open_seen = True
 
         for mac, d in devs.items():
             d["role"] = "ap" if mac in ap_macs else "client"
@@ -846,6 +864,7 @@ class CaptureController:
             d["wifi_gen"] = _wifi_gen(d)
             d["advertised"] = sorted(d["advertised"])
             d["probed"] = sorted(d["probed"])
+            d["mdns"] = sorted(d["mdns"])
             if d["role"] == "ap" and d["security"] is None:
                 d["security"] = "open"
         out_list = sorted(devs.values(), key=lambda x: x["packets"], reverse=True)

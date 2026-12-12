@@ -513,9 +513,33 @@ def _dev_line(
     host="",
     vclass="",
     nbios="",
+    dresp="",
+    dptr="",
+    dsrv="",
+    uagent="",
+    server="",
 ):
     return "\t".join(
-        (ts, sa, sar, bssid, ssid, *wps, tags, ext, akms, rsnver, host, vclass, nbios)
+        (
+            ts,
+            sa,
+            sar,
+            bssid,
+            ssid,
+            *wps,
+            tags,
+            ext,
+            akms,
+            rsnver,
+            host,
+            vclass,
+            nbios,
+            dresp,
+            dptr,
+            dsrv,
+            uagent,
+            server,
+        )
     )
 
 
@@ -565,7 +589,14 @@ def test_devices_reads_open_network_hostnames(
     sta = "11:22:33:44:55:66"
     line = (
         _dev_line(
-            "0x0020", sta, host="scotts-laptop", vclass="MSFT 5.0", nbios="SCOTTS-PC"
+            "0x0020",
+            sta,
+            host="scotts-laptop",
+            vclass="MSFT 5.0",
+            nbios="SCOTTS-PC",
+            dresp="Scotts-Apple-TV.local,x._airplay._tcp.local",
+            uagent="iPhone14,2 iOS/17",
+            server="Linux/5 UPnP/1.0 MiniDLNA/1.3",
         )
         + "\n"
     )
@@ -574,6 +605,8 @@ def test_devices_reads_open_network_hostnames(
     sta_d = d["devices"][0]
     assert sta_d["hostname"] == "scotts-laptop" and sta_d["netbios"] == "SCOTTS-PC"
     assert sta_d["vendor_class"] == "MSFT 5.0" and d["open_net_data"] is True
+    assert "Scotts-Apple-TV.local" in sta_d["mdns"]
+    assert sta_d["user_agent"].startswith("iPhone14") and "UPnP" in sta_d["ssdp"]
 
 
 def test_devices_marks_us(
