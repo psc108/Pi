@@ -4082,11 +4082,20 @@ const INSPECT_QUICK = [
   { label: "ARP", filter: "arp" },
 ];
 
-function openInspector(node, name) {
-  if (cap.insp && cap.insp.name === name) { cap.insp = null; renderInspect(node); return; }
-  cap.insp = { name, offset: 1, limit: 200, filter: "", list: null, detail: null, busy: false, err: null };
+function openInspector(node, name, filter) {
+  // With an explicit filter (opened from the map), (re)apply it; otherwise a
+  // click on an already-open inspector toggles it shut.
+  if (cap.insp && cap.insp.name === name) {
+    if (filter === undefined) { cap.insp = null; renderInspect(node); return; }
+    cap.insp.filter = filter; cap.insp.offset = 1; cap.insp.detail = null;
+    renderInspect(node); inspectList(node);
+    $("#cap-root .cap-inspect")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  cap.insp = { name, offset: 1, limit: 200, filter: filter || "", list: null, detail: null, busy: false, err: null };
   renderInspect(node);
   inspectList(node);
+  if (filter) $("#cap-root .cap-inspect")?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 async function inspectCall(node, body) {
@@ -4237,7 +4246,7 @@ function gmapLayout(nodes, edges, salt = 0, warm = null) {
   const ids = new Set(nodes.map((nd) => nd.id));
   const E = edges.filter((e) => ids.has(e.src) && ids.has(e.dst));
   const n = nodes.length;
-  const k = Math.sqrt((GMAP_W * GMAP_H) / Math.max(1, n)) * 0.55;
+  const k = Math.sqrt((GMAP_W * GMAP_H) / Math.max(1, n)) * 0.82;
   // Fewer passes when most nodes kept their place (a live refresh): just relax.
   const full = Math.max(60, Math.min(300, Math.floor(40000 / Math.max(1, n))));
   const iters = warmed > n * 0.6 ? Math.min(full, 50) : full;
@@ -4284,9 +4293,21 @@ function gmapNodeTitle(nd, unit = "frames") {
 }
 
 function gmapShortLabel(nd) {
-  if (nd.type === "ap") return nd.label || nd.id.slice(-8);
-  if (nd.type === "ssid") return nd.label;
-  return nd.id.slice(-8);
+  let s;
+  if (nd.type === "ap") s = nd.label || nd.id.slice(-8);
+  else if (nd.type === "ssid") s = nd.label;
+  else s = nd.id.slice(-8);
+  return s.length > 20 ? s.slice(0, 19) + "…" : s;
+}
+
+// A tshark display filter for the packets involving a selected map node, or
+// null when it can't be expressed safely (the backend also re-validates).
+function gmapNodeFilter(nd) {
+  if (nd.type === "ssid") {
+    const name = nd.label;
+    return /^[A-Za-z0-9 ._-]{1,32}$/.test(name) ? `wlan.ssid=="${name}"` : null;
+  }
+  return /^[0-9a-f:]{17}$/.test(nd.id) ? `wlan.addr==${nd.id}` : null;
 }
 
 function gmapGeo(nodes) {
@@ -4330,6 +4351,16 @@ function renderMap(node) {
   const dim = (id) => sel && id !== sel && !inc.has(id);
   const unit = d.live ? "packets" : "frames";
 
+  // Which nodes get a text label: keep it sparse so labels don't pile up. With
+  // a selection, only the selected node and its neighbours; otherwise the named
+  // things (APs, SSIDs), and if there are a lot, just the busiest.
+  const labelled = new Set();
+  if (sel) { labelled.add(sel); inc.forEach((id) => labelled.add(id)); }
+  else {
+    const named = d.nodes.filter((nd) => nd.type !== "client");
+    (named.length > 24 ? named.slice(0, 24) : named).forEach((nd) => labelled.add(nd.id));
+  }
+
   const lines = d.edges.map((e) => {
     const a = place(e.src), b = place(e.dst); if (!a || !b) return "";
     const dx = b.x - a.x, dy = b.y - a.y, dd = Math.hypot(dx, dy) || 1;
@@ -4340,8 +4371,7 @@ function renderMap(node) {
 
   const dots = d.nodes.map((nd) => {
     const p = place(nd.id); const r = rad[nd.id];
-    const showLabel = nd.type !== "client" || nd.id === sel;
-    const label = showLabel ? `<text class="glabel" x="${p.x.toFixed(1)}" y="${(p.y - r - 4).toFixed(1)}">${esc(gmapShortLabel(nd))}</text>` : "";
+    const label = labelled.has(nd.id) ? `<text class="glabel" x="${p.x.toFixed(1)}" y="${(p.y - r - 4).toFixed(1)}">${esc(gmapShortLabel(nd))}</text>` : "";
     return `<g class="gnode ${nd.type}${nd.id === sel ? " sel" : ""}${dim(nd.id) ? " off" : ""}" data-id="${esc(nd.id)}">
       <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}"><title>${esc(gmapNodeTitle(nd, unit))}</title></circle>${label}</g>`;
   }).join("");
@@ -4355,7 +4385,9 @@ function renderMap(node) {
       ${GMAP_KINDS.map((x) => `<span class="gk-edge ${x.kind}">${x.label}</span>`).join("")}
       <span class="muted">· arrows point origination → destination ${geoNote}</span>
     </div>
-    ${selNode ? `<div class="gmap-sel">Selected: <b>${esc(selNode.label || selNode.id)}</b> <span class="muted">(${gmapNodeTitle(selNode, unit)})</span> <button type="button" class="btn gmap-clearsel">Clear</button></div>` : ""}
+    ${selNode ? `<div class="gmap-sel">Selected: <b>${esc(selNode.label || selNode.id)}</b> <span class="muted">(${gmapNodeTitle(selNode, unit)})</span>
+      ${!live && gmapNodeFilter(selNode) ? `<button type="button" class="btn gmap-packets">Show packets from this device</button>` : ""}
+      <button type="button" class="btn gmap-clearsel">Clear</button></div>` : ""}
     <svg class="gmap-svg" viewBox="0 0 ${GMAP_W} ${GMAP_H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="relationship map">
       <defs>${GMAP_KINDS.map((x) => `<marker id="ga-${x.kind}" class="garrow ${x.kind}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>`).join("")}</defs>
       ${lines}${dots}
@@ -4367,6 +4399,10 @@ function renderMap(node) {
     m.sel = g ? g.dataset.id : null; renderMap(node);
   });
   el.querySelector(".gmap-clearsel")?.addEventListener("click", () => { m.sel = null; renderMap(node); });
+  el.querySelector(".gmap-packets")?.addEventListener("click", () => {
+    const nd = selNode && gmapNodeFilter(selNode);
+    if (nd) openInspector(node, m.name, nd);
+  });
 }
 
 function wireMapHead(node, el) {

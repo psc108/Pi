@@ -415,7 +415,8 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .gnode.ssid circle { fill: var(--g-ssid); }
 .gnode.sel circle { stroke: #fff; stroke-width: 2.5; }
 .gnode.off { opacity: 0.15; }
-.glabel { font-size: 11px; fill: var(--text, #ddd); text-anchor: middle; pointer-events: none; }
+.glabel { font-size: 11px; fill: var(--text, #ddd); text-anchor: middle; pointer-events: none;
+  paint-order: stroke; stroke: var(--surface-0); stroke-width: 3.5px; stroke-linejoin: round; }
 .gedge { stroke-width: 1.5; fill: none; }
 .gedge.connected { stroke: var(--g-connected); }
 .gedge.attempt { stroke: var(--g-attempt); stroke-dasharray: 6 4; }

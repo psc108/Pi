@@ -944,7 +944,9 @@ a force-directed graph of the 802.11 devices in the file:
   `attempt` (association/auth request), `probe` (a client looking for an SSID
   it is not joined to), and `deauth`/disassoc;
 - **signal strength (dBm)** rides along on nodes and edges as a proximity cue
-  (hover for details; click a node to isolate its links).
+  (hover for details; click a node to isolate its links). On a saved-capture
+  map, a selected device offers **Show packets from this device**, which opens
+  the inspector filtered to that MAC (or SSID) — the packets captured from it.
 
 The graph is built on the Pi from the saved file — read-only, no transmit,
 admin-gated. The busiest nodes/edges are kept on very large captures (flagged
