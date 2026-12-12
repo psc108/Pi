@@ -4059,6 +4059,15 @@ function setCapResult(kind, msg, extra) {
 
 // ---- Packet inspector: tshark-dissected view of a saved capture ----------
 
+const INSPECT_QUICK = [
+  { label: "All", filter: "" },
+  { label: "Beacons", filter: "wlan.fc.type_subtype==0x08" },
+  { label: "Probes", filter: "wlan.fc.type_subtype==0x04 || wlan.fc.type_subtype==0x05" },
+  { label: "Data", filter: "wlan.fc.type==2" },
+  { label: "EAPOL", filter: "eapol" },
+  { label: "ARP", filter: "arp" },
+];
+
 function openInspector(node, name) {
   if (cap.insp && cap.insp.name === name) { cap.insp = null; renderInspect(node); return; }
   cap.insp = { name, offset: 1, limit: 200, filter: "", list: null, detail: null, busy: false, err: null };
@@ -4107,6 +4116,7 @@ function renderInspect(node) {
       <span class="spacer"></span>
       <button type="button" class="btn insp-close">Close</button>
     </div>
+    <div class="insp-quick">${INSPECT_QUICK.map((q) => `<button type="button" class="btn${i.filter === q.filter ? " on" : ""}" data-qf="${esc(q.filter)}" ${i.busy ? "disabled" : ""}>${esc(q.label)}</button>`).join("")}</div>
     <form class="insp-filter" onsubmit="return false">
       <label>Display filter <input name="filter" placeholder="e.g. wlan.fc.type_subtype==0x08 or eapol or arp" value="${esc(i.filter)}" ${i.busy ? "disabled" : ""}></label>
       <button type="button" class="btn insp-apply" ${i.busy ? "disabled" : ""}>Apply</button>
@@ -4132,6 +4142,10 @@ function renderInspect(node) {
   el.querySelector(".insp-apply").onclick = apply;
   el.querySelector("[name=filter]").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); apply(); } });
   el.querySelector(".insp-clear")?.addEventListener("click", () => { i.filter = ""; i.offset = 1; inspectList(node); });
+  el.querySelector(".insp-quick").addEventListener("click", (ev) => {
+    const q = ev.target.closest("button[data-qf]"); if (!q || i.busy) return;
+    i.filter = q.dataset.qf; i.offset = 1; inspectList(node);
+  });
   el.querySelector(".insp-prev")?.addEventListener("click", () => { i.offset = Math.max(1, i.offset - i.limit); inspectList(node); });
   el.querySelector(".insp-next")?.addEventListener("click", () => { i.offset = i.offset + i.limit; inspectList(node); });
   el.querySelector(".insp-table")?.addEventListener("click", (ev) => {

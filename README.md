@@ -925,7 +925,8 @@ when it is, it drops a `.pcapng` here that the same Analyze step converts.)
 - a **paged packet list** — frame number, relative time, source, destination,
   protocol, length and summary info, so you can see propagation (who talks to
   whom, and when);
-- a **display-filter** box using tshark/Wireshark syntax (e.g.
+- one-click **quick filters** (All, Beacons, Probes, Data, EAPOL, ARP) above a
+  **display-filter** box that takes any tshark/Wireshark syntax (e.g.
   `wlan.fc.type_subtype==0x08` for beacons, `eapol`, `arp`, `ip.addr==…`);
 - click any packet for its **full dissection and hex** (content) — tshark
   `-V -x` on that one frame.
