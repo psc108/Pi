@@ -410,13 +410,16 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .gmap-svg { width: 100%; height: auto; background: var(--surface-0); border: 1px solid var(--border); border-radius: 8px; cursor: grab; touch-action: none; }
 .gmap-svg.panning { cursor: grabbing; }
 :root {
-  --g-ap: #3b82f6; --g-client: #10b981; --g-ssid: #f59e0b;
+  --g-ap: #3b82f6; --g-client: #10b981; --g-ssid: #f59e0b; --g-self: #a855f7;
   --g-connected: #10b981; --g-attempt: #f59e0b; --g-probe: #9ca3af; --g-deauth: #ef4444;
 }
 .gnode circle { stroke: var(--surface-0); stroke-width: 1.5; cursor: pointer; }
 .gnode.ap circle { fill: var(--g-ap); }
 .gnode.client circle { fill: var(--g-client); }
 .gnode.ssid circle { fill: var(--g-ssid); }
+.gnode.self circle { fill: var(--g-self); stroke: #fff; stroke-width: 2.5; }
+.gnode.self .glabel { font-weight: 700; }
+.gmap-legend .gk.self::before { background: var(--g-self); }
 .gnode.sel circle { stroke: #fff; stroke-width: 2.5; }
 .gnode.off { opacity: 0.15; }
 .glabel { font-size: 11px; fill: var(--text, #ddd); text-anchor: middle; pointer-events: none;

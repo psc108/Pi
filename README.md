@@ -951,6 +951,11 @@ a force-directed graph of the 802.11 devices in the file:
 Scroll to **zoom** (toward the cursor), drag to **pan**, and use the on-canvas
 `+` / `−` / reset controls; a plain click still selects a device.
 
+Our own radio is marked **Us** (a distinct node), so you can see where on the
+map we are watching from. In monitor mode the capturing adapter is silent and
+won't appear as a device, so the marker is added from the Wi-Fi inventory; if
+our MAC does show up (e.g. on the live map), that node is the one labelled Us.
+
 The graph is built on the Pi from the saved file — read-only, no transmit,
 admin-gated. The busiest nodes/edges are kept on very large captures (flagged
 when truncated).

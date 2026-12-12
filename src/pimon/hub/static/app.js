@@ -4280,6 +4280,7 @@ function gmapLayout(nodes, edges, salt = 0, warm = null) {
 }
 
 function gmapRadius(nd, maxP) {
+  if (nd.type === "self") return 11;
   return 6 + 12 * Math.sqrt((nd.packets || 1) / Math.max(1, maxP));
 }
 
@@ -4294,7 +4295,8 @@ function gmapNodeTitle(nd, unit = "frames") {
 
 function gmapShortLabel(nd) {
   let s;
-  if (nd.type === "ap") s = nd.label || nd.id.slice(-8);
+  if (nd.type === "self") s = nd.label || "Us";
+  else if (nd.type === "ap") s = nd.label || nd.id.slice(-8);
   else if (nd.type === "ssid") s = nd.label;
   else s = nd.id.slice(-8);
   return s.length > 20 ? s.slice(0, 19) + "…" : s;
@@ -4360,6 +4362,7 @@ function renderMap(node) {
     const named = d.nodes.filter((nd) => nd.type !== "client");
     (named.length > 24 ? named.slice(0, 24) : named).forEach((nd) => labelled.add(nd.id));
   }
+  d.nodes.forEach((nd) => { if (nd.type === "self") labelled.add(nd.id); });  // always show "Us"
 
   const lines = d.edges.map((e) => {
     const a = place(e.src), b = place(e.dst); if (!a || !b) return "";
@@ -4381,7 +4384,7 @@ function renderMap(node) {
   el.innerHTML = `<div class="gmap">${head}
     <div class="gmap-meta muted">${d.counts.ap} APs · ${d.counts.client} clients · ${d.counts.ssid} probed SSIDs · ${d.frames} ${unit}${d.truncated ? " · busiest only (truncated)" : ""}${live ? " · refreshing every 5s" : ""}</div>
     <div class="gmap-legend">
-      <span class="gk ap">AP</span><span class="gk client">Client</span><span class="gk ssid">SSID</span>
+      <span class="gk self">Us</span><span class="gk ap">AP</span><span class="gk client">Client</span><span class="gk ssid">SSID</span>
       ${GMAP_KINDS.map((x) => `<span class="gk-edge ${x.kind}">${x.label}</span>`).join("")}
       <span class="muted">· arrows point origination → destination ${geoNote}</span>
     </div>
@@ -4449,8 +4452,11 @@ function wireMapZoomPan(node, el, m) {
   const endPan = (ev) => {
     if (!last) return;
     last = null; svg.classList.remove("panning");
+    if (svg.hasPointerCapture?.(ev.pointerId)) svg.releasePointerCapture(ev.pointerId);
     if (!moved) {
-      const g = ev.target.closest(".gnode");
+      // Pointer capture makes ev.target the <svg>, so find the node under the
+      // cursor by hit-test instead.
+      const g = document.elementFromPoint(ev.clientX, ev.clientY)?.closest(".gnode");
       m.sel = g ? g.dataset.id : null; renderMap(node);
     }
   };

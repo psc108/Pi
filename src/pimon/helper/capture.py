@@ -539,9 +539,54 @@ class CaptureController:
                 "failed", "tshark could not read that capture",
                 {"output": (proc.stderr or "").strip()[-4000:] or "(no output)"},
             )  # fmt: skip
-        return self._build_graph(name, proc.stdout or "")
+        selves, primary = self._self_identities()
+        return self._build_graph(name, proc.stdout or "", selves, primary)
 
-    def _build_graph(self, name: str, out: str) -> dict[str, Any]:
+    def _self_identities(self) -> tuple[set[str], str | None]:
+        """Our own radio MACs, so the map can mark where we are watching from.
+        The capturing adapter is silent in monitor mode, so it rarely shows up
+        as a device — we add an 'Us' marker for it regardless."""
+        macs: set[str] = set()
+        primary: str | None = None
+        if self.wifi is None:
+            return macs, primary
+        try:
+            inventory = self.wifi.inventory()
+        except Exception:  # noqa: BLE001 - a map must not fail over inventory
+            return macs, primary
+        for radio in inventory:
+            mac = str(radio.get("mac", "")).lower()
+            if re.fullmatch(r"[0-9a-f:]{17}", mac):
+                macs.add(mac)
+                if primary is None:
+                    primary = mac
+        return macs, primary
+
+    def _mark_self(
+        self,
+        nodes: dict[str, dict[str, Any]],
+        selves: set[str],
+        primary: str | None,
+    ) -> list[str]:
+        """Relabel our own radios as 'Us', or add a marker if none appeared.
+        Returns the node ids to keep regardless of traffic."""
+        present = [m for m in selves if m in nodes]
+        for m in present:
+            nodes[m]["type"] = "self"
+            nodes[m]["label"] = "Us"
+        if not present and primary:
+            nodes[primary] = {"id": primary, "type": "self", "label": "Us",
+                              "packets": 0, "rssi": None}  # fmt: skip
+            present = [primary]
+        return present
+
+    def _build_graph(
+        self,
+        name: str,
+        out: str,
+        selves: set[str] | None = None,
+        primary: str | None = None,
+    ) -> dict[str, Any]:
         nodes: dict[str, dict[str, Any]] = {}
         edges: dict[tuple[str, str, str], dict[str, Any]] = {}
         ap_macs: set[str] = set()
@@ -611,9 +656,10 @@ class CaptureController:
         for mac in ap_macs:
             if mac in nodes:
                 nodes[mac]["type"] = "ap"
+        self_ids = self._mark_self(nodes, selves or set(), primary)
         node_list = sorted(nodes.values(), key=lambda n: n["packets"], reverse=True)
         edge_list = sorted(edges.values(), key=lambda e: e["packets"], reverse=True)
-        kept = {n["id"] for n in node_list[:_GRAPH_MAX_NODES]}
+        kept = {n["id"] for n in node_list[:_GRAPH_MAX_NODES]} | set(self_ids)
         edge_list = [e for e in edge_list if e["src"] in kept and e["dst"] in kept]
         truncated = (
             len(node_list) > _GRAPH_MAX_NODES or len(edge_list) > _GRAPH_MAX_EDGES

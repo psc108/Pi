@@ -33,6 +33,10 @@ class FakeWifi:
         self.released.append(rid)
         return ["client reconnected"]
 
+    def inventory(self) -> list[dict[str, Any]]:
+        return [{"id": RID, "primary": "wlan1", "mac": "00:c0:ca:b1:23:45",
+                 "phy": "phy1", "allowed": [["monitor"]]}]  # fmt: skip
+
 
 class FakeSystemd:
     def __init__(self) -> None:
@@ -524,3 +528,31 @@ def test_live_graph_rejects_bad_login(
     with pytest.raises(HelperError) as e:
         c.live_graph()
     assert "login" in e.value.message
+
+
+def test_live_graph_marks_our_radio_as_us(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    c, _wifi, fake, _etc = ctl
+    fake.active = True
+    _write_creds(c)
+    devices = [
+        {
+            "mac": "AA:BB:CC:00:00:01",
+            "type": "Wi-Fi AP",
+            "name": "Home",
+            "packets": 9,
+            "signal": -40,
+        },
+    ]
+
+    def fetch(url: str, data: bytes | None, headers: dict[str, str]):
+        if url.endswith("/devices/views/all/devices.json"):
+            return 200, __import__("json").dumps(devices)
+        return 404, ""
+
+    c._fetch = fetch
+    g = c.live_graph()
+    us = [n for n in g["nodes"] if n["type"] == "self"]
+    assert len(us) == 1 and us[0]["label"] == "Us"
+    assert us[0]["id"] == "00:c0:ca:b1:23:45"

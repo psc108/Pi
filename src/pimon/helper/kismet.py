@@ -702,6 +702,24 @@ class KismetController:
         location = self._api_location(creds)
         return self._build_live_graph(devices, location)
 
+    def _self_identities(self) -> tuple[set[str], str | None]:
+        """Our own radio MACs, to mark where we are watching from on the map."""
+        macs: set[str] = set()
+        primary: str | None = None
+        if self.wifi is None:
+            return macs, primary
+        try:
+            inventory = self.wifi.inventory()
+        except Exception:  # noqa: BLE001 - a map must not fail over inventory
+            return macs, primary
+        for radio in inventory:
+            mac = str(radio.get("mac", "")).lower()
+            if re.fullmatch(r"[0-9a-f:]{17}", mac):
+                macs.add(mac)
+                if primary is None:
+                    primary = mac
+        return macs, primary
+
     def _kismet_base(self) -> str:
         host, _, port = self.cfg.bind.rpartition(":")
         return f"http://{host or '127.0.0.1'}:{port}{self.cfg.httpd_prefix}"
@@ -815,8 +833,19 @@ class KismetController:
                     put(sid, "ssid", ssid or "(any)", None)
                     _bump(edges, mac, sid, "probe")
 
-        node_list = sorted(nodes.values(), key=lambda n: n["packets"], reverse=True)
         gps_fix = _geopoint((location or {}).get("kismet.common.location.geopoint"))
+        selves, primary = self._self_identities()
+        present = [m for m in selves if m in nodes]
+        for m in present:
+            nodes[m]["type"] = "self"
+            nodes[m]["label"] = "Us"
+        if not present and primary:
+            us = {"id": primary, "type": "self", "label": "Us", "packets": 0,
+                  "rssi": None}  # fmt: skip
+            if gps_fix[0] is not None:
+                us["lat"], us["lon"] = gps_fix
+            nodes[primary] = us
+        node_list = sorted(nodes.values(), key=lambda n: n["packets"], reverse=True)
         has_pos = any("lat" in n for n in node_list)
         counts = {
             "ap": sum(n["type"] == "ap" for n in node_list),

@@ -471,3 +471,28 @@ def test_status_reports_map_capability(
     assert c.status()["can_map"] is False
     c._which = lambda n: "/usr/bin/tshark" if n == "tshark" else None
     assert c.status()["can_map"] is True
+
+
+def test_graph_injects_us_marker_for_our_silent_radio(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    # Our monitor adapter is silent, so it isn't a device in the capture; the
+    # map still gets an "Us" marker from the Wi-Fi inventory.
+    c = _inspect_ctl(
+        ctl, lambda cmd, t: subprocess.CompletedProcess(cmd, 0, _graph_lines(), "")
+    )
+    g = c.graph("cap.pcap")
+    us = [n for n in g["nodes"] if n["type"] == "self"]
+    assert len(us) == 1 and us[0]["label"] == "Us"
+    assert us[0]["id"] == "00:c0:ca:b1:23:45"
+
+
+def test_graph_relabels_our_radio_when_it_appears(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    our = "00:c0:ca:b1:23:45"
+    line = "\t".join(("0x0020", our, _AP, _AP, "", "-50")) + "\n"
+    c = _inspect_ctl(ctl, lambda cmd, t: subprocess.CompletedProcess(cmd, 0, line, ""))
+    g = c.graph("cap.pcap")
+    ours = [n for n in g["nodes"] if n["id"] == our]
+    assert len(ours) == 1 and ours[0]["type"] == "self" and ours[0]["label"] == "Us"
