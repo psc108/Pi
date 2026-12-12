@@ -291,24 +291,29 @@ class RouterController:
             usp_timeout_s=self.cfg.usp_timeout_s,
         )
 
-    def _client(self):
-        """Open a USP session to the configured hub, mapping transport and
-        import failures to HelperError. Caller must close it."""
-        transport = self._transport()
+    @staticmethod
+    def _usp():
+        """Import the vendored USP client, turning a missing optional dependency
+        (paho-mqtt / protobuf) into a clean HelperError rather than a 500."""
         try:
-            from pimon.helper.usp.client import UspClient
+            from pimon.helper.usp import client as mod
         except Exception as exc:  # noqa: BLE001 - optional dependency
             raise HelperError(
                 "failed",
                 "router support is not installed on this node "
-                "(pip install 'pimon[router]')",
+                "(run install.sh --with-router, or pip install 'pimon[router]')",
             ) from exc
-        from pimon.helper.usp.client import UspTimeout
+        return mod
 
-        client = UspClient(transport)
+    def _client(self):
+        """Open a USP session to the configured hub, mapping transport and
+        import failures to HelperError. Caller must close it."""
+        transport = self._transport()
+        mod = self._usp()
+        client = mod.UspClient(transport)
         try:
             client.connect()
-        except UspTimeout as exc:
+        except mod.UspTimeout as exc:
             raise HelperError("timeout", f"the router did not respond ({exc})") from exc
         except (ConnectionError, OSError) as exc:
             raise HelperError("failed", f"could not reach the router: {exc}") from exc
@@ -317,14 +322,13 @@ class RouterController:
     def _call(self, fn):
         """Run ``fn(client)`` inside a short-lived USP session, translating
         USP-level errors to HelperError."""
-        from pimon.helper.usp.client import UspError, UspTimeout
-
+        mod = self._usp()
         client = self._client()
         try:
             return fn(client)
-        except UspTimeout as exc:
+        except mod.UspTimeout as exc:
             raise HelperError("timeout", f"the router did not respond ({exc})") from exc
-        except UspError as exc:
+        except mod.UspError as exc:
             raise HelperError("failed", f"router rejected the request: {exc}") from exc
         finally:
             client.close()

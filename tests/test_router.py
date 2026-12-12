@@ -91,6 +91,22 @@ def test_status_not_configured_does_not_connect(rc: RouterController) -> None:
     assert st == {"configured": False, "reachable": False}
 
 
+def test_status_reports_missing_deps_cleanly(
+    rc: RouterController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # When paho/protobuf aren't installed, status() must degrade to an inline
+    # "unreachable" with the reason, never raise an internal error.
+    rc.config_set(dict(_GOOD))
+
+    def _boom():
+        raise HelperError("failed", "router support is not installed on this node")
+
+    monkeypatch.setattr(rc, "_usp", _boom)
+    st = rc.status()
+    assert st["configured"] is True and st["reachable"] is False
+    assert "not installed" in st["error"]
+
+
 # --------------------------------------------------------------- USP ops (fake)
 class FakeUsp:
     """Stand-in for usp.client.UspClient. Returns canned flat Get results and
