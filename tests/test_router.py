@@ -71,6 +71,14 @@ def test_config_set_validates(rc: RouterController) -> None:
             rc.config_set(bad)
 
 
+def test_config_accepts_plus_separated_serial(rc: RouterController) -> None:
+    # BT/EE hubs show the serial with '+' separators.
+    out = rc.config_set({**_GOOD, "serial": "+119746+2632003198", "agent_id": ""})
+    assert out["serial"] == "+119746+2632003198"
+    assert out["agent_id"] == "os::012345-+119746+2632003198"
+    assert out["configured"] is True
+
+
 def test_config_clear(rc: RouterController) -> None:
     rc.config_set(dict(_GOOD))
     out = rc.config_clear()

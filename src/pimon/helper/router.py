@@ -33,8 +33,11 @@ CMD_REBOOT = "Device.Reboot()"
 
 _SCOPES = ("admin", "open")
 _PROTOCOLS = ("TCP", "UDP")
-_SERIAL_RE = re.compile(r"^[A-Za-z0-9:_-]{1,64}$")
-_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9:_.-]{1,128}$")
+# BT/EE hubs render the serial with '+' separators (e.g. +119746+2632003198);
+# other firmwares show ':' — both are accepted and stored (and used in the USP
+# topics) verbatim.
+_SERIAL_RE = re.compile(r"^[A-Za-z0-9:+._-]{1,64}$")
+_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9:+._-]{1,128}$")
 
 
 # --- flat-Get parsing helpers (from HouseSentinel datamodel) ---------------
