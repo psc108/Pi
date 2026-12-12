@@ -707,3 +707,88 @@ def test_ap_pick_avoids_overlap() -> None:
     # Only 1/6/11 are candidates; 11 has just one faint neighbour.
     assert res["recommend"]["ap"]["channel"] == 11
     assert res["recommend"]["monitor"]["channel"] in (1, 4)
+
+
+# ---------------------------------------------------------- active probe
+
+
+def test_wifi_probe_identifies_device(
+    node: tuple[Helper, FakeNode, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper, fake, _etc = node
+    orig = fake.__call__
+
+    def runner(cmd: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(cmd)
+        if cmd[:4] == ["nmcli", "device", "wifi", "connect"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["nmcli", "-g", "IP4.GATEWAY,IP4.ADDRESS"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, "192.168.4.1\n192.168.4.22/24\n", ""
+            )
+        return orig(cmd, timeout)
+
+    helper.wifi._run_cmd = runner  # type: ignore[union-attr]
+    monkeypatch.setattr(
+        helper.wifi,
+        "_http_banner",
+        lambda ip: {
+            "url": f"http://{ip}/",
+            "status": 200,
+            "server": "lighttpd",
+            "title": "Ring",
+        },
+    )
+    monkeypatch.setattr(
+        helper.wifi,
+        "_ssdp_locations",
+        lambda iface, timeout=3.0: ["http://192.168.4.1:8080/desc.xml"],
+    )
+    monkeypatch.setattr(
+        helper.wifi,
+        "_fetch_url",
+        lambda url: (
+            b"<root xmlns='urn:schemas-upnp-org:device-1-0'><device>"
+            b"<friendlyName>Ring Video Doorbell</friendlyName>"
+            b"<manufacturer>Ring</manufacturer><modelName>8VR1S7</modelName>"
+            b"</device></root>"
+        ),
+    )
+    monkeypatch.setattr(helper.wifi, "_avahi_browse", lambda iface: None)
+
+    res = _ok(
+        helper.handle(
+            {
+                "op": "wifi_probe",
+                "radio": RID,
+                "ssid": "Ring Setup fc",
+                "bssid": "f0:45:da:f0:d7:fd",
+            }
+        )
+    )
+    assert res["connected"] and res["gateway"] == "192.168.4.1"
+    f = res["findings"]
+    assert f["http"]["server"] == "lighttpd"
+    assert f["upnp"][0]["model_name"] == "8VR1S7"
+    assert f["upnp"][0]["manufacturer"] == "Ring"
+    # The temporary connection is torn down afterwards.
+    assert ["nmcli", "connection", "delete", "pimon-probe-b12345"] in fake.calls
+
+
+def test_wifi_probe_refuses_secured_network(
+    node: tuple[Helper, FakeNode, Path],
+) -> None:
+    helper, fake, _etc = node
+    orig = fake.__call__
+
+    def runner(cmd: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(cmd)
+        if cmd[:4] == ["nmcli", "device", "wifi", "connect"]:
+            return subprocess.CompletedProcess(
+                cmd, 4, "", "Error: 802-11-wireless-security.psk: property is missing"
+            )
+        return orig(cmd, timeout)
+
+    helper.wifi._run_cmd = runner  # type: ignore[union-attr]
+    resp = helper.handle({"op": "wifi_probe", "radio": RID, "ssid": "SecuredNet"})
+    assert resp["code"] == "invalid" and "open" in resp["message"]

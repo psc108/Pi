@@ -36,14 +36,18 @@ import logging
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import time
+import urllib.request
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
+from pimon.helper import wifiprobe
 from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, WifiConfig
 from pimon.helper.protocol import HelperError
 from pimon.helper.wifisurvey import (
@@ -908,6 +912,198 @@ class Wifi:
             "at": time.time(),
             "took_s": round(time.time() - started, 1),
         }
+
+    # ------------------------------------------------------- active probe
+
+    def probe(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Identify a device by joining its OPEN network and asking it directly:
+        the HTTP banner on its gateway, its UPnP/SSDP description and mDNS
+        records. Active — it associates, runs DHCP and sends those queries — so
+        it is admin-only, open networks only, and refuses the node's own uplink
+        radio without force. Always disconnects and restores on the way out."""
+        ssid = request.get("ssid")
+        if not isinstance(ssid, str) or not 1 <= len(ssid) <= 32:
+            raise HelperError("invalid", "probe needs the open network's SSID")
+        bssid = request.get("bssid")
+        if bssid is not None and (
+            not isinstance(bssid, str)
+            or not re.fullmatch(r"[0-9a-f:]{17}", bssid.lower())
+        ):
+            raise HelperError("invalid", "bssid must be a MAC address")
+        if not self._nm_running():
+            raise HelperError("failed", "probing needs NetworkManager running")
+        rid = request.get("radio")
+        if self.capture_claim() == rid:
+            raise HelperError(
+                "conflict", "Kismet is capturing on this radio; stop it first"
+            )
+        radio, prim = self._scan_iface(rid)  # managed primary; same UI conflict
+        iface = prim["name"]
+        if self._default_route_dev() == iface and not request.get("force"):
+            raise HelperError(
+                "conflict",
+                f"{iface} carries this node's default route; joining another "
+                "network to probe would cut the node. Use a separate adapter, "
+                "or confirm to go ahead.",
+                {"needs_force": True},
+            )
+        tmp = f"pimon-probe-{radio['id'][-6:]}"
+        prev = [n for n, dev in self._active_connections().items() if dev == iface]
+        log.info(
+            "active probe: joining an open network on %s to identify a device", iface
+        )
+        result: dict[str, Any] = {"ssid": ssid, "interface": iface, "connected": False}
+        try:
+            self._probe_connect(iface, ssid, bssid, tmp)
+            gw, ip = self._probe_ipv4(iface)
+            result.update(connected=True, gateway=gw, our_ip=ip)
+            result["findings"] = wifiprobe.collect(
+                gw,
+                fetch_http=lambda h: self._http_banner(h),
+                discover_ssdp=lambda: self._ssdp_locations(iface),
+                fetch_url=lambda u: self._fetch_url(u),
+                browse_mdns=lambda: self._avahi_browse(iface),
+            )
+        finally:
+            self._probe_teardown(iface, tmp, prev)
+        result["at"] = time.time()
+        return result
+
+    def _probe_connect(
+        self, iface: str, ssid: str, bssid: str | None, name: str
+    ) -> None:
+        # Open networks only: no password is passed, so a secured SSID fails
+        # here and we report it rather than ever prompting for a key.
+        self._try(["nmcli", "connection", "delete", name], 10.0)
+        cmd = [
+            "nmcli",
+            "device",
+            "wifi",
+            "connect",
+            ssid,
+            "ifname",
+            iface,
+            "name",
+            name,
+        ]
+        if bssid:
+            cmd += ["bssid", bssid]
+        proc = self._run(cmd, 30.0)
+        if proc.returncode != 0:
+            out = ((proc.stderr or "") + (proc.stdout or "")).strip().lower()
+            if (
+                "secret" in out
+                or "password" in out
+                or "802-11-wireless-security" in out
+            ):
+                raise HelperError(
+                    "invalid",
+                    "that network is not open; this probe only joins open "
+                    "networks (no passphrase is sent)",
+                )
+            raise HelperError(
+                "failed", f"could not join {ssid}",
+                {"output": (proc.stderr or proc.stdout or "").strip()[-2000:]},
+            )  # fmt: skip
+        # Don't let it linger or autoconnect; teardown deletes it regardless.
+        self._try(
+            ["nmcli", "connection", "modify", name, "connection.autoconnect", "no"],
+            10.0,
+        )
+
+    def _probe_ipv4(self, iface: str) -> tuple[str | None, str | None]:
+        out = (
+            self._try(
+                ["nmcli", "-g", "IP4.GATEWAY,IP4.ADDRESS", "device", "show", iface],
+                15.0,
+            )
+            or ""
+        )
+        lines = [p.strip() for p in out.splitlines()]
+        gw = lines[0] if lines and lines[0] else None
+        ip = lines[1] if len(lines) > 1 and lines[1] else None
+        if not gw and not ip:
+            raise HelperError(
+                "failed", "joined the network but got no IPv4 address (no DHCP?)"
+            )
+        return gw, ip
+
+    def _probe_teardown(self, iface: str, name: str, prev: list[str]) -> None:
+        self._try(["nmcli", "connection", "down", name], 15.0)
+        self._try(["nmcli", "connection", "delete", name], 15.0)
+        for cid in prev:  # best-effort: bring back what was on the interface
+            self._try(["nmcli", "connection", "up", cid, "ifname", iface], 20.0)
+
+    def _http_banner(self, ip: str) -> dict[str, Any] | None:
+        for scheme in ("http", "https"):
+            host = f"[{ip}]" if ":" in ip else ip
+            url = f"{scheme}://{host}/"
+            try:
+                ctx = ssl._create_unverified_context() if scheme == "https" else None
+                req = urllib.request.Request(url, headers={"User-Agent": "pimon-probe"})
+                with urllib.request.urlopen(
+                    req, timeout=5, context=ctx
+                ) as r:  # noqa: S310
+                    body = r.read(65536).decode("utf-8", "replace")
+                    return {
+                        "url": r.geturl(),
+                        "status": getattr(r, "status", None),
+                        "server": r.headers.get("Server"),
+                        "title": wifiprobe.html_title(body),
+                    }
+            except Exception:  # noqa: BLE001 - any failure just means no banner
+                continue
+        return None
+
+    def _fetch_url(self, url: str) -> bytes | None:
+        if not url.lower().startswith(("http://", "https://")):
+            return None
+        try:
+            ctx = ssl._create_unverified_context() if url.startswith("https") else None
+            req = urllib.request.Request(url, headers={"User-Agent": "pimon-probe"})
+            with urllib.request.urlopen(req, timeout=5, context=ctx) as r:  # noqa: S310
+                return r.read(131072)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _ssdp_locations(self, iface: str, timeout: float = 3.0) -> list[str]:
+        msg = (
+            b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+            b'MAN: "ssdp:discover"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n'
+        )
+        locations: list[str] = []
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        except OSError:
+            return locations
+        try:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode()
+                )
+            sock.settimeout(timeout)
+            sock.sendto(msg, ("239.255.255.250", 1900))
+            end = time.time() + timeout
+            while time.time() < end:
+                try:
+                    data, _ = sock.recvfrom(4096)
+                except (TimeoutError, OSError):
+                    break
+                for line in data.decode("latin1").splitlines():
+                    if line.lower().startswith("location:"):
+                        loc = line.split(":", 1)[1].strip()
+                        if loc and loc not in locations:
+                            locations.append(loc)
+        finally:
+            sock.close()
+        return locations
+
+    def _avahi_browse(self, iface: str) -> str | None:
+        if not self._which("avahi-browse"):
+            return None
+        return self._try(
+            ["avahi-browse", "-ptrl", "-a", "--resolve", "--no-db-lookup"], 6.0
+        )
 
     # ------------------------------------------------------------ country
 

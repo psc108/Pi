@@ -414,6 +414,12 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .dev-k { flex: 0 0 180px; color: var(--muted); }
 .dev-v { flex: 1; word-break: break-word; }
 .dev-kind { margin-top: 2px; font-size: 12px; font-weight: 600; color: var(--g-ssid); }
+.probe-box { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin: 10px 0; background: var(--surface-0); }
+.probe-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.probe-sec { margin-top: 8px; }
+.probe-sec h4 { margin: 0 0 4px; font-size: 13px; }
+.probe-dev { padding: 4px 0; border-top: 1px dashed var(--border); }
+.probe-dev:first-child { border-top: none; }
 .cap-keys { margin: 14px 0; }
 .cap-keys-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .cap-keys-add { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }

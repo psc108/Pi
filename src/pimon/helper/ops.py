@@ -221,6 +221,7 @@ class Helper:
                 "wifi_survey": self._op_wifi_survey,
                 "wifi_apply": self._op_wifi_apply,
                 "wifi_country": self._op_wifi_country,
+                "wifi_probe": self._op_wifi_probe,
                 "kismet_status": self._op_kismet_status,
                 "kismet_start": self._op_kismet_start,
                 "kismet_stop": self._op_kismet_stop,
@@ -645,6 +646,11 @@ class Helper:
         wifi = self._wifi()
         with self._lock():
             return wifi.set_country(request.get("country"))
+
+    def _op_wifi_probe(self, request: dict[str, Any]) -> dict[str, Any]:
+        wifi = self._wifi()
+        with self._lock():
+            return wifi.probe(request)
 
     # ------------------------------------------------------------ Kismet
 

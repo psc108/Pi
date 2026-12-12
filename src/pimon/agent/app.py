@@ -85,6 +85,12 @@ class WifiCountryRequest(BaseModel):
     country: str = Field(pattern=r"^[A-Z]{2}$")
 
 
+class WifiProbeRequest(BaseModel):
+    ssid: str = Field(min_length=1, max_length=32)
+    bssid: str | None = Field(default=None, pattern=r"^[0-9a-f:]{17}$")
+    force: bool = False
+
+
 class KismetStartRequest(BaseModel):
     radio: str = Field(pattern=r"^[0-9a-f]{12}$")
     mode: Literal["hop", "band", "lock"] = "hop"
@@ -329,6 +335,12 @@ def create_app(
     def wifi_survey(radio: RadioId, passes: int = Query(3, ge=1, le=6)) -> Any:
         log.info("wifi: survey on %s (%d passes) requested", radio, passes)
         return call({"op": "wifi_survey", "radio": radio, "passes": passes})
+
+    @app.post("/api/v1/wifi/radios/{radio}/probe", dependencies=admin)
+    def wifi_probe(radio: RadioId, body: WifiProbeRequest) -> Any:
+        log.info("wifi: active device probe on %s requested", radio)
+        return call({"op": "wifi_probe", "radio": radio, "ssid": body.ssid,
+                     "bssid": body.bssid, "force": body.force})  # fmt: skip
 
     @app.put("/api/v1/wifi/radios/{radio}", dependencies=admin)
     def wifi_apply(radio: RadioId, body: WifiApplyRequest) -> Any:

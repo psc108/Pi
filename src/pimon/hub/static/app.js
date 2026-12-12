@@ -4454,7 +4454,7 @@ function renderMap(node) {
 // opening it if closed and expanding (and scrolling to) that MAC's row.
 async function focusDevice(node, name, mac) {
   if (!(cap.devs && cap.devs.name === name)) {
-    cap.devs = { name, data: null, busy: true, err: null, open: new Set([mac]) };
+    cap.devs = { name, data: null, busy: true, err: null, open: new Set([mac]), probe: null };
     renderDevices(node);
     try {
       cap.devs.data = await apiSend("POST", `/api/nodes/${enc(node)}/capture/devices`, { name });
@@ -4587,7 +4587,7 @@ async function keysRemove(node, ssid) {
 
 async function openDevices(node, name) {
   if (cap.devs && cap.devs.name === name) { cap.devs = null; renderDevices(node); return; }
-  cap.devs = { name, data: null, busy: true, err: null, open: new Set() };
+  cap.devs = { name, data: null, busy: true, err: null, open: new Set(), probe: null };
   renderDevices(node);
   try {
     cap.devs.data = await apiSend("POST", `/api/nodes/${enc(node)}/capture/devices`, { name });
@@ -4657,22 +4657,87 @@ function renderDevices(node) {
       <td>${x.role === "ap" ? "AP" : "client"}<div class="muted">${esc(x.wifi_gen)}</div></td>
       <td>${claim ? esc(claim) : '<span class="muted">—</span>'}${x.kind ? `<div class="dev-kind">${esc(x.kind)}</div>` : ""}</td>
       <td>${x.role === "ap" ? "advertises" : "probes for"}: ${net}${sec ? `<div>${sec}</div>` : ""}</td>
-      <td class="wt-act"><button type="button" class="btn" data-dpk="${esc(x.mac)}">Packets</button></td>
+      <td class="wt-act">${x.role === "ap" && x.security === "open" ? `<button type="button" class="btn" data-probe="${esc(x.mac)}" data-ssid="${esc(x.advertised[0] || "")}" title="Join this open network and ask the device what it is (active)">Probe (active)</button>` : ""}<button type="button" class="btn" data-dpk="${esc(x.mac)}">Packets</button></td>
     </tr>${open ? `<tr class="dev-detail"><td></td><td colspan="5">${devDetailRows(x)}</td></tr>` : ""}`;
   }).join("");
   el.innerHTML = `<div class="gmap">${head}
+    <div class="cap-confirm devs-confirm"></div>
     <div class="gmap-meta muted">${d.count} devices${d.truncated ? " (busiest shown)" : ""} · click a row for everything captured about it</div>
     <div class="info-box">${d.open_net_data ? "Open-network payloads were present: DHCP / NetBIOS / mDNS / user-agent decoded where seen." : "Encrypted network: only unencrypted management-frame data is shown (hostnames and payload identity are not readable without the key)."} Randomised MACs are flagged; the Wi-Fi generation / WPS fingerprint still identifies them.</div>
+    ${renderProbe()}
     <table class="wt-table devs-table"><thead><tr><th></th><th>Device</th><th>Type</th><th>Claims to be</th><th>Networks / security</th><th></th></tr></thead>
     <tbody>${rows || `<tr><td colspan="6" class="muted">No Wi-Fi devices found.</td></tr>`}</tbody></table>
   </div>`;
   el.querySelector(".devs-close").onclick = () => { cap.devs = null; renderDevices(node); };
+  el.querySelector(".devs-probe-close")?.addEventListener("click", () => { s.probe = null; renderDevices(node); });
   el.querySelector(".devs-table")?.addEventListener("click", (ev) => {
+    const pb = ev.target.closest("button[data-probe]");
+    if (pb) { probeDevice(node, pb.dataset.ssid, pb.dataset.probe, false); return; }
     const pk = ev.target.closest("button[data-dpk]");
     if (pk) { openInspector(node, s.name, `wlan.addr==${pk.dataset.dpk}`); return; }
     const row = ev.target.closest(".dev-row");
     if (row) { const mac = row.dataset.row; s.open.has(mac) ? s.open.delete(mac) : s.open.add(mac); renderDevices(node); }
   });
+}
+
+// ---- Active device probe: join an open network and ask the device ---------
+
+function probeRadio() {
+  // Prefer the radio chosen in the capture form, else the first on the node.
+  return $("#cap-root [name=radio]")?.value || (cap.radios || [])[0]?.id || "";
+}
+
+async function probeDevice(node, ssid, bssid, force) {
+  const radio = probeRadio();
+  if (!radio) { setCapResult("warning", "No Wi-Fi radio on this node to probe with."); return; }
+  if (!ssid) { setCapResult("warning", "That AP has no advertised SSID to join."); return; }
+  const run = () => doProbe(node, radio, ssid, bssid, force);
+  if (force) { run(); return; }
+  askConfirm($("#cap-root .devs-confirm"), {
+    title: `Actively probe “${ssid}”?`,
+    body: `This is not passive: the radio will <b>join the open network ${esc(ssid)}</b>, get an address, and query the device (HTTP, UPnP/SSDP, mDNS) to identify it, then disconnect. Only do this for a device you are entitled to probe.`,
+    action: "Join and probe", danger: true,
+  }, run);
+}
+
+async function doProbe(node, radio, ssid, bssid, force) {
+  const s = cap.devs; if (!s) return;
+  s.probe = { ssid, busy: true, err: null, data: null };
+  renderDevices(node);
+  try {
+    s.probe.data = await apiSend("POST", `/api/nodes/${enc(node)}/wifi/radios/${enc(radio)}/probe`, { ssid, bssid: bssid || null, force });
+  } catch (err) {
+    if (err.status === 409 && err.detail?.needs_force) {
+      s.probe = null;
+      askConfirm($("#cap-root .devs-confirm"), {
+        title: "Probe the node's own uplink radio?",
+        body: `${esc(err.message)}`,
+        action: "Probe anyway", danger: true,
+      }, () => doProbe(node, radio, ssid, bssid, true));
+      return;
+    }
+    s.probe.err = err.message;
+  } finally {
+    if (s.probe) s.probe.busy = false;
+    renderDevices(node);
+  }
+}
+
+function renderProbe() {
+  const p = cap.devs?.probe;
+  if (!p) return "";
+  const head = `<div class="probe-head"><b>Active probe · ${esc(p.ssid)}</b><span class="spacer"></span><button type="button" class="btn devs-probe-close">Close</button></div>`;
+  if (p.busy) return `<div class="probe-box">${head}<p class="muted">Joining ${esc(p.ssid)} and querying the device…</p></div>`;
+  if (p.err) return `<div class="probe-box">${head}<div class="svc-result critical">${esc(p.err)}</div></div>`;
+  const d = p.data || {};
+  if (!d.connected) return `<div class="probe-box">${head}<div class="svc-result warning">Could not join ${esc(p.ssid)}.</div></div>`;
+  const f = d.findings || {};
+  const kv = (k, v) => v ? `<div class="dev-kv"><span class="dev-k">${esc(k)}</span><span class="dev-v mono">${esc(String(v))}</span></div>` : "";
+  const http = f.http ? `<div class="probe-sec"><h4>HTTP (${esc(f.http.url || "")})</h4>${kv("Status", f.http.status)}${kv("Server", f.http.server)}${kv("Page title", f.http.title)}</div>` : "";
+  const upnp = (f.upnp || []).length ? `<div class="probe-sec"><h4>UPnP / SSDP</h4>${f.upnp.map((u) => `<div class="probe-dev">${kv("Name", u.friendly_name)}${kv("Manufacturer", u.manufacturer)}${kv("Model", [u.model_name, u.model_number].filter(Boolean).join(" "))}${kv("Description", u.model_description)}${kv("Type", u.device_type)}${kv("Serial", u.serial)}</div>`).join("")}</div>` : "";
+  const mdns = (f.mdns || []).length ? `<div class="probe-sec"><h4>mDNS / Bonjour</h4>${f.mdns.map((m) => `<div class="dev-kv"><span class="dev-k mono">${esc(m.type)}</span><span class="dev-v">${esc(m.name)}${m.model ? ` — ${esc(m.model)}` : ""}</span></div>`).join("")}</div>` : "";
+  const body = http + upnp + mdns || `<p class="muted">Joined ${esc(p.ssid)} (gateway ${esc(d.gateway || "?")}), but the device returned no HTTP banner, UPnP description or mDNS records.</p>`;
+  return `<div class="probe-box">${head}<div class="muted">Joined as ${esc(d.our_ip || "?")}, device at ${esc(d.gateway || "?")}.</div>${body}</div>`;
 }
 
 function ensureCaptureLayout(node) {

@@ -77,6 +77,12 @@ class WifiCountryBody(BaseModel):
     country: str = Field(pattern=r"^[A-Z]{2}$")
 
 
+class WifiProbeBody(BaseModel):
+    ssid: str = Field(min_length=1, max_length=32)
+    bssid: str | None = Field(default=None, pattern=r"^[0-9a-f:]{17}$")
+    force: bool = False
+
+
 class KismetStartBody(BaseModel):
     radio: str = Field(pattern=r"^[0-9a-f]{12}$")
     mode: Literal["hop", "band", "lock"] = "hop"
@@ -502,6 +508,18 @@ def create_router(
         return await control.call(
             control.node(name), "POST", f"/wifi/radios/{radio}/survey?passes={passes}"
         )
+
+    @router.post("/nodes/{name}/wifi/radios/{radio}/probe", dependencies=mutating)
+    async def wifi_probe(
+        request: Request, name: str, radio: RadioId, body: WifiProbeBody
+    ) -> Any:
+        # Active: joins an open network to identify a device. Audited.
+        state = control.node(name)
+        return await audited(
+            request, name, f"wifi {radio}",
+            f"active probe of open network {body.ssid}", state,
+            "POST", f"/wifi/radios/{radio}/probe", body.model_dump(),
+        )  # fmt: skip
 
     @router.put("/nodes/{name}/wifi/radios/{radio}", dependencies=mutating)
     async def wifi_apply(

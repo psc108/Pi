@@ -1037,14 +1037,24 @@ filtered to that MAC, and our own radio is tagged **Us**. On encrypted networks
 the payload-derived fields stay empty (not readable without the key); the card
 states which regime applies.
 
-The ceiling here is **passive, broadcast-only**: monitor mode sees what a device
-puts on the air (beacons, probes, and the occasional WPS/DHCP/mDNS detail) and
-no more. To learn the exact model and services of a device on an **open** or
-**your-own** network, the next step is **active**: switch the radio to client
-mode, join the network and query the device over IP (its HTTP page, UPnP/SSDP
-device description, mDNS TXT records). That is a transmit action against the
-target, so it is not wired in by default — ask and it can be added as an
-explicit, opt-in probe for your own devices.
+Passive monitor mode sees only what a device puts on the air. To learn the
+exact model and services of a device on an **open** network, each open AP in
+the Devices panel has a **Probe (active)** button. This is *not* passive: the
+chosen radio **joins the open network**, gets an address over DHCP, and asks
+the device directly —
+
+- the **HTTP banner** on its gateway (server string and page title),
+- its **UPnP / SSDP device description** (friendly name, manufacturer, model
+  name/number, device type, serial), discovered by an SSDP `M-SEARCH`,
+- its **mDNS / Bonjour** service records (via `avahi-browse` if installed),
+
+— then **disconnects and restores** whatever was on the interface. For the
+`Ring Setup fc` example this typically returns the exact doorbell model. It is
+**admin-only and confirmed**, audited (the SSID is recorded), **open networks
+only** (no passphrase is ever sent — a secured network is refused), and it
+**refuses the node's own uplink radio** unless you force it (joining another
+network would cut the node). Use a spare adapter and only probe devices you are
+entitled to. WPA/your-own networks are not joined by this path.
 
 **Decrypting your own traffic.** The Packet capture card has a **Decryption
 keys** section: add an **SSID + WPA2 passphrase** for a network you operate and
@@ -1113,8 +1123,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `GET /api/v1/capture/keys`, `POST /api/v1/capture/keys` (`{"ssid","passphrase"}`), `POST /api/v1/capture/keys/remove` (`{"ssid"}`), `GET /api/v1/capture/files/{name}` | admin token |
 | hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `POST …/capture/devices`, `GET …/capture/keys`, `POST …/capture/keys`, `POST …/capture/keys/remove`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map, read device identities, manage decryption keys or change; `X-Pimon-Request: 1` to change |
-| agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
-| hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `POST …/radios/{mac}/probe` (`{"ssid","bssid","force"}`), `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
+| hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `POST …/radios/{mac}/probe`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change (probe is active and audited) |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
 
 ## Configuration reference
