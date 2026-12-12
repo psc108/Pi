@@ -948,6 +948,9 @@ a force-directed graph of the 802.11 devices in the file:
   map, a selected device offers **Show packets from this device**, which opens
   the inspector filtered to that MAC (or SSID) — the packets captured from it.
 
+Scroll to **zoom** (toward the cursor), drag to **pan**, and use the on-canvas
+`+` / `−` / reset controls; a plain click still selects a device.
+
 The graph is built on the Pi from the saved file — read-only, no transmit,
 admin-gated. The busiest nodes/edges are kept on very large captures (flagged
 when truncated).

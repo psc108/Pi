@@ -4189,7 +4189,7 @@ const GMAP_KINDS = [
 async function openMap(node, name) {
   if (cap.map && cap.map.source === "capture" && cap.map.name === name) { closeMap(node); return; }
   stopLiveMap();
-  cap.map = { source: "capture", name, data: null, pos: null, sel: null, salt: 0, view: "graph", busy: true, err: null };
+  cap.map = { source: "capture", name, data: null, pos: null, sel: null, salt: 0, view: "graph", zoom: { s: 1, tx: 0, ty: 0 }, busy: true, err: null };
   renderMap(node);
   try {
     cap.map.data = await apiSend("POST", `/api/nodes/${enc(node)}/capture/graph`, { name });
@@ -4208,7 +4208,7 @@ function closeMap(node) { stopLiveMap(); cap.map = null; renderMap(node); }
 async function openLiveMap(node) {
   if (cap.map && cap.map.source === "live") { closeMap(node); return; }
   stopLiveMap();
-  cap.map = { source: "live", name: "Kismet (live)", data: null, pos: null, sel: null, salt: 0, view: "graph", busy: true, err: null };
+  cap.map = { source: "live", name: "Kismet (live)", data: null, pos: null, sel: null, salt: 0, view: "graph", zoom: { s: 1, tx: 0, ty: 0 }, busy: true, err: null };
   renderMap(node);
   liveTick(node, true);
 }
@@ -4388,21 +4388,78 @@ function renderMap(node) {
     ${selNode ? `<div class="gmap-sel">Selected: <b>${esc(selNode.label || selNode.id)}</b> <span class="muted">(${gmapNodeTitle(selNode, unit)})</span>
       ${!live && gmapNodeFilter(selNode) ? `<button type="button" class="btn gmap-packets">Show packets from this device</button>` : ""}
       <button type="button" class="btn gmap-clearsel">Clear</button></div>` : ""}
-    <svg class="gmap-svg" viewBox="0 0 ${GMAP_W} ${GMAP_H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="relationship map">
-      <defs>${GMAP_KINDS.map((x) => `<marker id="ga-${x.kind}" class="garrow ${x.kind}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>`).join("")}</defs>
-      ${lines}${dots}
-    </svg>
+    <div class="gmap-stage">
+      <div class="gmap-zoomctl">
+        <button type="button" class="btn gmap-zin" title="Zoom in">+</button>
+        <button type="button" class="btn gmap-zout" title="Zoom out">−</button>
+        <button type="button" class="btn gmap-zreset" title="Reset view">⤢</button>
+      </div>
+      <svg class="gmap-svg" viewBox="0 0 ${GMAP_W} ${GMAP_H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="relationship map">
+        <defs>${GMAP_KINDS.map((x) => `<marker id="ga-${x.kind}" class="garrow ${x.kind}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>`).join("")}</defs>
+        <g class="gmap-vp" transform="translate(${m.zoom.tx.toFixed(2)},${m.zoom.ty.toFixed(2)}) scale(${m.zoom.s.toFixed(4)})">${lines}${dots}</g>
+      </svg>
+    </div>
   </div>`;
   wireMapHead(node, el);
-  el.querySelector(".gmap-svg")?.addEventListener("click", (ev) => {
-    const g = ev.target.closest(".gnode");
-    m.sel = g ? g.dataset.id : null; renderMap(node);
-  });
+  wireMapZoomPan(node, el, m);
   el.querySelector(".gmap-clearsel")?.addEventListener("click", () => { m.sel = null; renderMap(node); });
   el.querySelector(".gmap-packets")?.addEventListener("click", () => {
     const nd = selNode && gmapNodeFilter(selNode);
     if (nd) openInspector(node, m.name, nd);
   });
+}
+
+function gmapSvgPoint(svg, clientX, clientY) {
+  const p = svg.createSVGPoint(); p.x = clientX; p.y = clientY;
+  const ctm = svg.getScreenCTM();
+  if (!ctm) return { x: 0, y: 0 };
+  const q = p.matrixTransform(ctm.inverse());
+  return { x: q.x, y: q.y };
+}
+
+function wireMapZoomPan(node, el, m) {
+  const svg = el.querySelector(".gmap-svg");
+  const vp = el.querySelector(".gmap-vp");
+  if (!svg || !vp) return;
+  const apply = () => { vp.setAttribute("transform", `translate(${m.zoom.tx},${m.zoom.ty}) scale(${m.zoom.s})`); };
+  const zoomAt = (vb, factor) => {
+    const ns = Math.max(0.3, Math.min(8, m.zoom.s * factor));
+    m.zoom.tx = vb.x - (vb.x - m.zoom.tx) * (ns / m.zoom.s);
+    m.zoom.ty = vb.y - (vb.y - m.zoom.ty) * (ns / m.zoom.s);
+    m.zoom.s = ns; apply();
+  };
+  svg.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    zoomAt(gmapSvgPoint(svg, ev.clientX, ev.clientY), ev.deltaY < 0 ? 1.12 : 1 / 1.12);
+  }, { passive: false });
+
+  let last = null, moved = false;
+  svg.addEventListener("pointerdown", (ev) => {
+    last = gmapSvgPoint(svg, ev.clientX, ev.clientY); moved = false;
+    svg.setPointerCapture(ev.pointerId); svg.classList.add("panning");
+  });
+  svg.addEventListener("pointermove", (ev) => {
+    if (!last) return;
+    const now = gmapSvgPoint(svg, ev.clientX, ev.clientY);
+    const dx = now.x - last.x, dy = now.y - last.y;
+    if (!moved && Math.hypot(dx, dy) < 3) return;
+    moved = true;
+    m.zoom.tx += dx; m.zoom.ty += dy; last = now; apply();
+  });
+  const endPan = (ev) => {
+    if (!last) return;
+    last = null; svg.classList.remove("panning");
+    if (!moved) {
+      const g = ev.target.closest(".gnode");
+      m.sel = g ? g.dataset.id : null; renderMap(node);
+    }
+  };
+  svg.addEventListener("pointerup", endPan);
+  svg.addEventListener("pointercancel", () => { last = null; svg.classList.remove("panning"); });
+
+  el.querySelector(".gmap-zin")?.addEventListener("click", () => zoomAt({ x: GMAP_W / 2, y: GMAP_H / 2 }, 1.25));
+  el.querySelector(".gmap-zout")?.addEventListener("click", () => zoomAt({ x: GMAP_W / 2, y: GMAP_H / 2 }, 1 / 1.25));
+  el.querySelector(".gmap-zreset")?.addEventListener("click", () => { m.zoom = { s: 1, tx: 0, ty: 0 }; apply(); });
 }
 
 function wireMapHead(node, el) {
