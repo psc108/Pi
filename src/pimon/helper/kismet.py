@@ -539,10 +539,15 @@ class KismetController:
     def _launch_cmd(self, kismet: str, run_user: str | None) -> list[str]:
         """A transient systemd unit that runs Kismet until it is stopped.
 
-        Kismet reads /etc/kismet/kismet_site.conf (its default site override),
-        where pimon has written the source and httpd settings; --confdir points
-        its per-user files (the web login it sets on first run) at pimon's
-        state dir so they survive and are not in root's home."""
+        Kismet reads its base config and everything it `include=`s from the
+        packaged config dir (/etc/kismet), and auto-loads kismet_site.conf
+        there last — that is the file pimon writes the source and httpd
+        settings into. We deliberately do NOT pass --confdir: since Kismet
+        2026-10-R1 that moves the whole config dir, so the shipped kismet.conf's
+        hard include of kismet_httpd.conf would resolve into pimon's state dir
+        (where it does not exist) and Kismet would exit. --homedir is enough:
+        it relocates ${HOME}, so the web login Kismet writes on first run lands
+        in <state_dir>/.kismet/ and survives restarts, not in root's home."""
         unit = [
             "systemd-run",
             f"--unit={UNIT}",
@@ -561,8 +566,6 @@ class KismetController:
             kismet,
             "--no-ncurses",
             "--homedir",
-            str(self.cfg.state_dir),
-            "--confdir",
             str(self.cfg.state_dir),
         ]
 

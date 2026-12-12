@@ -392,3 +392,17 @@ def test_start_notes_when_web_port_is_slow(
     assert st["running"] is True
     assert any("has not answered yet" in n for n in st.get("notes", []))
     assert c.claim_file.exists()
+
+
+def test_launch_uses_homedir_not_confdir(
+    ctl: tuple[KismetController, FakeWifi, FakeSystemd, Path],
+) -> None:
+    # --confdir would move Kismet's whole config dir (2026-10-R1+) and break
+    # the shipped kismet.conf's include of kismet_httpd.conf; --homedir only
+    # relocates the generated web login.
+    c, _wifi, fake, _etc = ctl
+    c.start({"radio": RID, "mode": "hop"})
+    launch = next(x for x in fake.calls if x and x[0] == "systemd-run")
+    assert "--confdir" not in launch
+    assert "--homedir" in launch
+    assert launch[launch.index("--homedir") + 1] == str(c.cfg.state_dir)
