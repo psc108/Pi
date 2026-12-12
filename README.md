@@ -935,6 +935,25 @@ It is read-only on the capture and transmits nothing; it is admin-gated, since
 packet contents are sensitive. The list reads at most the first 50,000 frames of
 a very long capture and says so when that cap is hit.
 
+**Relationship map.** Each capture also has a **Map** button (tshark) that draws
+a force-directed graph of the 802.11 devices in the file:
+
+- **nodes** — access points (BSSID, labelled by SSID), clients, and the SSIDs
+  clients are probing for; node size scales with how much each was seen;
+- **directed edges, origination → destination** — `connected` (data traffic),
+  `attempt` (association/auth request), `probe` (a client looking for an SSID
+  it is not joined to), and `deauth`/disassoc;
+- **signal strength (dBm)** rides along on nodes and edges as a proximity cue
+  (hover for details; click a node to isolate its links).
+
+The graph is built on the Pi from the saved file — read-only, no transmit,
+admin-gated. The busiest nodes/edges are kept on very large captures (flagged
+when truncated). **Geolocation** is seamed in but not yet live: a plain monitor
+capture carries no position, so the response reports no GPS fix; when a USB GPS
+dongle feeds `gpsd` (and Kismet), node positions fill in and the view switches
+from the logical graph to a geographic map. A live map source (Kismet's device
+API) is the next increment on the same renderer.
+
 ### Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -989,8 +1008,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wtools`, `POST /api/v1/wtools/install` (`{"tools":[…]}`), `POST /api/v1/wtools/remove` | admin token |
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
-| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `GET /api/v1/capture/files/{name}` | admin token |
-| hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets or change; `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `GET /api/v1/capture/files/{name}` | admin token |
+| hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map or change; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |

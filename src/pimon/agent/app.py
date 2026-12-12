@@ -395,6 +395,10 @@ def create_app(
         log.info("capture: analyze %s", body.name)
         return call({"op": "capture_analyze", "name": body.name})
 
+    @app.post("/api/v1/capture/graph", dependencies=admin)
+    def capture_graph(body: CaptureAnalyzeRequest) -> Any:
+        return call({"op": "capture_graph", "name": body.name})
+
     @app.post("/api/v1/capture/inspect", dependencies=admin)
     def capture_inspect(body: CaptureInspectRequest) -> Any:
         return call(

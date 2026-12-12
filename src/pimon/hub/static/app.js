@@ -4153,6 +4153,154 @@ function renderInspect(node) {
   });
 }
 
+// ---- Relationship map: force-directed graph of a capture -----------------
+
+const GMAP_W = 1000, GMAP_H = 620;
+const GMAP_KINDS = [
+  { kind: "connected", label: "Connected (data)" },
+  { kind: "attempt", label: "Connect attempt" },
+  { kind: "probe", label: "Probing for SSID" },
+  { kind: "deauth", label: "Deauth / disassoc" },
+];
+
+async function openMap(node, name) {
+  if (cap.map && cap.map.name === name) { cap.map = null; renderMap(node); return; }
+  cap.map = { name, data: null, pos: null, sel: null, salt: 0, busy: true, err: null };
+  renderMap(node);
+  try {
+    cap.map.data = await apiSend("POST", `/api/nodes/${enc(node)}/capture/graph`, { name });
+  } catch (err) {
+    cap.map.err = err.message;
+  } finally {
+    cap.map.busy = false; renderMap(node);
+  }
+}
+
+function gmapLayout(nodes, edges, salt = 0) {
+  let seed = (nodes.length * 7 + 13 + salt * 2654435761) & 0x7fffffff;
+  const rand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  const pos = {};
+  nodes.forEach((nd, i) => {
+    const a = i * 2.399;
+    pos[nd.id] = { x: GMAP_W / 2 + Math.cos(a) * (40 + rand() * 300), y: GMAP_H / 2 + Math.sin(a) * (40 + rand() * 190) };
+  });
+  const ids = new Set(nodes.map((nd) => nd.id));
+  const E = edges.filter((e) => ids.has(e.src) && ids.has(e.dst));
+  const n = nodes.length;
+  const k = Math.sqrt((GMAP_W * GMAP_H) / Math.max(1, n)) * 0.55;
+  const iters = Math.max(60, Math.min(300, Math.floor(40000 / Math.max(1, n))));
+  for (let it = 0; it < iters; it++) {
+    const disp = {};
+    nodes.forEach((nd) => { disp[nd.id] = { x: 0, y: 0 }; });
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const a = pos[nodes[i].id], b = pos[nodes[j].id];
+        let dx = a.x - b.x, dy = a.y - b.y; const dd = Math.hypot(dx, dy) || 0.01;
+        const f = (k * k) / dd, ux = dx / dd, uy = dy / dd;
+        disp[nodes[i].id].x += ux * f; disp[nodes[i].id].y += uy * f;
+        disp[nodes[j].id].x -= ux * f; disp[nodes[j].id].y -= uy * f;
+      }
+    }
+    E.forEach((e) => {
+      const a = pos[e.src], b = pos[e.dst];
+      let dx = a.x - b.x, dy = a.y - b.y; const dd = Math.hypot(dx, dy) || 0.01;
+      const f = (dd * dd) / k, ux = dx / dd, uy = dy / dd;
+      disp[e.src].x -= ux * f; disp[e.src].y -= uy * f;
+      disp[e.dst].x += ux * f; disp[e.dst].y += uy * f;
+    });
+    const t = Math.max(2, 32 * (1 - it / iters));
+    nodes.forEach((nd) => {
+      const dp = disp[nd.id], p = pos[nd.id], dd = Math.hypot(dp.x, dp.y) || 0.01;
+      p.x += (dp.x / dd) * Math.min(dd, t); p.y += (dp.y / dd) * Math.min(dd, t);
+      p.x = Math.max(24, Math.min(GMAP_W - 24, p.x)); p.y = Math.max(24, Math.min(GMAP_H - 24, p.y));
+    });
+  }
+  return pos;
+}
+
+function gmapRadius(nd, maxP) {
+  return 6 + 12 * Math.sqrt((nd.packets || 1) / Math.max(1, maxP));
+}
+
+function gmapNodeTitle(nd) {
+  const bits = [nd.type.toUpperCase(), nd.label || nd.id];
+  if (nd.type !== "ssid") bits.push(nd.id);
+  if (nd.rssi != null) bits.push(`${nd.rssi} dBm`);
+  bits.push(`${nd.packets} frames`);
+  return bits.join(" · ");
+}
+
+function gmapShortLabel(nd) {
+  if (nd.type === "ap") return nd.label || nd.id.slice(-8);
+  if (nd.type === "ssid") return nd.label;
+  return nd.id.slice(-8);
+}
+
+function renderMap(node) {
+  const el = $("#cap-root .cap-map");
+  if (!el) return;
+  const m = cap.map;
+  if (!m) { el.innerHTML = ""; return; }
+  const head = `<div class="gmap-head"><h3>Map · <span class="mono">${esc(m.name)}</span></h3><span class="spacer"></span>
+    <button type="button" class="btn gmap-relayout" ${m.busy || !m.data ? "disabled" : ""}>Re-layout</button>
+    <button type="button" class="btn gmap-close">Close</button></div>`;
+  if (m.busy) { el.innerHTML = `<div class="gmap">${head}<p class="muted">Building map…</p></div>`; wireMapHead(node, el); return; }
+  if (m.err) { el.innerHTML = `<div class="gmap">${head}<div class="svc-result critical">${esc(m.err)}</div></div>`; wireMapHead(node, el); return; }
+  const d = m.data;
+  if (!d.nodes.length) { el.innerHTML = `<div class="gmap">${head}<p class="muted">No 802.11 devices found in this capture.</p></div>`; wireMapHead(node, el); return; }
+  if (!m.pos) m.pos = gmapLayout(d.nodes, d.edges, m.salt);
+  const pos = m.pos;
+  const maxP = Math.max(...d.nodes.map((nd) => nd.packets || 1));
+  const rad = {}; d.nodes.forEach((nd) => { rad[nd.id] = gmapRadius(nd, maxP); });
+  const sel = m.sel;
+  const inc = new Set();
+  if (sel) d.edges.forEach((e) => { if (e.src === sel || e.dst === sel) { inc.add(e.src); inc.add(e.dst); } });
+  const dim = (id) => sel && id !== sel && !inc.has(id);
+
+  const lines = d.edges.map((e) => {
+    const a = pos[e.src], b = pos[e.dst]; if (!a || !b) return "";
+    const dx = b.x - a.x, dy = b.y - a.y, dd = Math.hypot(dx, dy) || 1;
+    const ex = b.x - (dx / dd) * (rad[e.dst] + 6), ey = b.y - (dy / dd) * (rad[e.dst] + 6);
+    const off = sel && e.src !== sel && e.dst !== sel ? " off" : "";
+    return `<line class="gedge ${e.kind}${off}" x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${ex.toFixed(1)}" y2="${ey.toFixed(1)}" marker-end="url(#ga-${e.kind})"><title>${esc(e.src)} → ${esc(e.dst)} · ${e.kind} · ${e.packets} frames</title></line>`;
+  }).join("");
+
+  const dots = d.nodes.map((nd) => {
+    const p = pos[nd.id]; const r = rad[nd.id];
+    const showLabel = nd.type !== "client" || nd.id === sel;
+    const label = showLabel ? `<text class="glabel" x="${p.x.toFixed(1)}" y="${(p.y - r - 4).toFixed(1)}">${esc(gmapShortLabel(nd))}</text>` : "";
+    return `<g class="gnode ${nd.type}${nd.id === sel ? " sel" : ""}${dim(nd.id) ? " off" : ""}" data-id="${esc(nd.id)}">
+      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}"><title>${esc(gmapNodeTitle(nd))}</title></circle>${label}</g>`;
+  }).join("");
+
+  const selNode = sel ? d.nodes.find((nd) => nd.id === sel) : null;
+  el.innerHTML = `<div class="gmap">${head}
+    <div class="gmap-meta muted">${d.counts.ap} APs · ${d.counts.client} clients · ${d.counts.ssid} probed SSIDs · ${d.frames} frames${d.truncated ? " · busiest only (truncated)" : ""}</div>
+    <div class="gmap-legend">
+      <span class="gk ap">AP</span><span class="gk client">Client</span><span class="gk ssid">SSID</span>
+      ${GMAP_KINDS.map((x) => `<span class="gk-edge ${x.kind}">${x.label}</span>`).join("")}
+      <span class="muted">· arrows point origination → destination · GPS map pending a dongle</span>
+    </div>
+    ${selNode ? `<div class="gmap-sel">Selected: <b>${esc(selNode.label || selNode.id)}</b> <span class="muted">(${gmapNodeTitle(selNode)})</span> <button type="button" class="btn gmap-clearsel">Clear</button></div>` : ""}
+    <svg class="gmap-svg" viewBox="0 0 ${GMAP_W} ${GMAP_H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="capture relationship map">
+      <defs>${GMAP_KINDS.map((x) => `<marker id="ga-${x.kind}" class="garrow ${x.kind}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>`).join("")}</defs>
+      ${lines}${dots}
+    </svg>
+  </div>`;
+  wireMapHead(node, el);
+  el.querySelector(".gmap-svg")?.addEventListener("click", (ev) => {
+    const g = ev.target.closest(".gnode");
+    m.sel = g ? g.dataset.id : null; renderMap(node);
+  });
+  el.querySelector(".gmap-clearsel")?.addEventListener("click", () => { m.sel = null; renderMap(node); });
+}
+
+function wireMapHead(node, el) {
+  el.querySelector(".gmap-close").onclick = () => { cap.map = null; renderMap(node); };
+  const re = el.querySelector(".gmap-relayout");
+  if (re) re.onclick = () => { if (cap.map) { cap.map.salt++; cap.map.pos = null; renderMap(node); } };
+}
+
 function ensureCaptureLayout(node) {
   if ($("#cap-root")?.dataset.node === node) return;
   view.innerHTML = `<div id="cap-root" data-node="${esc(node)}">
@@ -4173,10 +4321,11 @@ function ensureCaptureLayout(node) {
       </form>
       <h3>Capture files</h3>
       <div class="cap-files"></div>
+      <div class="cap-map"></div>
       <div class="cap-inspect"></div>
     </section>
   </div>`;
-  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null });
+  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null, map: null });
   const root = $("#cap-root");
   root.querySelector(".cap-start").addEventListener("click", () => confirmCapture(root, node));
   root.querySelector(".cap-stop").addEventListener("click", () => {
@@ -4192,6 +4341,8 @@ function ensureCaptureLayout(node) {
     if (dl) { downloadCapture(node, dl.dataset.dl, dl); return; }
     const an = ev.target.closest("button[data-analyze]");
     if (an) { if (!cap.busy) captureCall(node, "analyze", { name: an.dataset.analyze }); return; }
+    const mp = ev.target.closest("button[data-map]");
+    if (mp) { openMap(node, mp.dataset.map); return; }
     const ins = ev.target.closest("button[data-inspect]");
     if (ins) { openInspector(node, ins.dataset.inspect); return; }
     const del = ev.target.closest("button[data-del]");
@@ -4270,7 +4421,8 @@ async function renderCapturePage(node) {
         <td><span class="mono">${esc(f.name)}</span>${f.kind === "hashes" ? ' <span class="chip">hashcat</span>' : ""}</td>
         <td class="muted">${fmtBytes(f.size)}</td>
         <td class="muted">${esc(new Date(f.mtime * 1000).toLocaleString())}</td>
-        <td class="wt-act">${f.kind === "capture" && st.can_inspect ? `<button type="button" class="btn admin-only" data-inspect="${esc(f.name)}">Inspect</button>` : ""}
+        <td class="wt-act">${f.kind === "capture" && st.can_map ? `<button type="button" class="btn admin-only" data-map="${esc(f.name)}">Map</button>` : ""}
+          ${f.kind === "capture" && st.can_inspect ? `<button type="button" class="btn admin-only" data-inspect="${esc(f.name)}">Inspect</button>` : ""}
           ${f.kind === "capture" && st.can_analyze ? `<button type="button" class="btn admin-only" data-analyze="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Analyze</button>` : ""}
           <button type="button" class="btn" data-dl="${esc(f.name)}">Download</button>
           <button type="button" class="btn danger admin-only" data-del="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Delete</button></td>

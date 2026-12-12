@@ -39,6 +39,7 @@ READ_ONLY_OPS = frozenset(
         "capture_status",
         # Reading a saved capture with tshark changes nothing; safe to retry.
         "capture_inspect",
+        "capture_graph",
     }
 )
 # systemd closes connections past the socket's MaxConnections at once; a page

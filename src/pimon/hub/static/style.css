@@ -385,3 +385,44 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .insp-detail { margin-top: 12px; }
 .insp-detail h4 { margin: 0 0 4px; }
 .insp-detail pre.out { max-height: 420px; }
+
+/* Relationship map */
+.gmap { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
+.gmap-head { display: flex; align-items: center; gap: 8px; }
+.gmap-head h3 { margin: 0; }
+.gmap-meta { margin: 6px 0; }
+.gmap-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 12px; margin: 6px 0 8px; }
+.gmap-legend .gk, .gmap-legend .gk-edge { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+.gmap-legend .gk::before { content: ""; width: 11px; height: 11px; border-radius: 50%; }
+.gmap-legend .gk.ap::before { background: var(--g-ap); }
+.gmap-legend .gk.client::before { background: var(--g-client); }
+.gmap-legend .gk.ssid::before { background: var(--g-ssid); }
+.gmap-legend .gk-edge::before { content: ""; width: 20px; height: 0; border-top-width: 2px; border-top-style: solid; }
+.gmap-legend .gk-edge.connected::before { border-color: var(--g-connected); }
+.gmap-legend .gk-edge.attempt::before { border-color: var(--g-attempt); border-top-style: dashed; }
+.gmap-legend .gk-edge.probe::before { border-color: var(--g-probe); border-top-style: dotted; }
+.gmap-legend .gk-edge.deauth::before { border-color: var(--g-deauth); }
+.gmap-sel { margin: 6px 0; font-size: 13px; }
+.gmap-svg { width: 100%; height: auto; background: var(--surface-0); border: 1px solid var(--border); border-radius: 8px; }
+:root {
+  --g-ap: #3b82f6; --g-client: #10b981; --g-ssid: #f59e0b;
+  --g-connected: #10b981; --g-attempt: #f59e0b; --g-probe: #9ca3af; --g-deauth: #ef4444;
+}
+.gnode circle { stroke: var(--surface-0); stroke-width: 1.5; cursor: pointer; }
+.gnode.ap circle { fill: var(--g-ap); }
+.gnode.client circle { fill: var(--g-client); }
+.gnode.ssid circle { fill: var(--g-ssid); }
+.gnode.sel circle { stroke: #fff; stroke-width: 2.5; }
+.gnode.off { opacity: 0.15; }
+.glabel { font-size: 11px; fill: var(--text, #ddd); text-anchor: middle; pointer-events: none; }
+.gedge { stroke-width: 1.5; fill: none; }
+.gedge.connected { stroke: var(--g-connected); }
+.gedge.attempt { stroke: var(--g-attempt); stroke-dasharray: 6 4; }
+.gedge.probe { stroke: var(--g-probe); stroke-dasharray: 2 4; }
+.gedge.deauth { stroke: var(--g-deauth); stroke-width: 2; }
+.gedge.off { opacity: 0.08; }
+.garrow path { fill: var(--g-probe); }
+.garrow.connected path { fill: var(--g-connected); }
+.garrow.attempt path { fill: var(--g-attempt); }
+.garrow.probe path { fill: var(--g-probe); }
+.garrow.deauth path { fill: var(--g-deauth); }

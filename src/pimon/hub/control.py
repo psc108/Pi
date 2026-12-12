@@ -613,6 +613,16 @@ def create_router(
             "/capture/analyze", {"name": body.name},
         )  # fmt: skip
 
+    @router.post("/nodes/{name}/capture/graph", dependencies=mutating)
+    async def capture_graph(
+        request: Request, name: str, body: CaptureAnalyzeBody
+    ) -> Any:
+        # Read-only on the capture; admin + CSRF (addresses are sensitive), not
+        # audited (opening the map is a read, not a change).
+        return await control.call(
+            control.node(name), "POST", "/capture/graph", {"name": body.name}
+        )
+
     @router.post("/nodes/{name}/capture/inspect", dependencies=mutating)
     async def capture_inspect(
         request: Request, name: str, body: CaptureInspectBody

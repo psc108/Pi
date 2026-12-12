@@ -63,6 +63,21 @@ _INSPECT_FIELDS = (
 # long capture; the inspector pages within this and says when it is hit.
 _INSPECT_MAX = 50000
 
+# Fields for the relationship map: enough 802.11 addressing to see who talks to
+# (or probes for) whom, plus SSID and signal for labels and a proximity cue.
+_GRAPH_FIELDS = (
+    "wlan.fc.type_subtype",
+    "wlan.sa",
+    "wlan.da",
+    "wlan.bssid",
+    "wlan.ssid",
+    "wlan_radio.signal_dbm",
+)
+_GRAPH_MAX_NODES = 400
+_GRAPH_MAX_EDGES = 800
+# Addresses that are not a real peer to draw an edge to.
+_SKIP_DST = frozenset({"", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"})
+
 
 def _now() -> float:
     return time.time()
@@ -73,6 +88,19 @@ def _as_int(value: Any, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _as_rssi(value: str) -> int | None:
+    # signal_dbm may be comma-separated per antenna; take the strongest.
+    best: int | None = None
+    for part in value.split(","):
+        try:
+            dbm = int(part)
+        except ValueError:
+            continue
+        if best is None or dbm > best:
+            best = dbm
+    return best
 
 
 class CaptureController:
@@ -166,6 +194,7 @@ class CaptureController:
             "can_capture": any(tools.values()),
             "can_analyze": bool(self._which("hcxpcapngtool")),
             "can_inspect": bool(self._which("tshark")),
+            "can_map": bool(self._which("tshark")),
             "tools": tools,
             "running": running,
             "capture": (claim or None) if claim else None,
@@ -478,6 +507,134 @@ class CaptureController:
             "proto": proto,
             "len": _as_int(length, 0),
             "info": info,
+        }
+
+    def graph(self, name: Any) -> dict[str, Any]:
+        """A relationship map of a saved capture: APs, clients and probed-for
+        SSIDs as nodes, with directed origination→destination edges (data =
+        connected, assoc/auth = connect-attempt, probe req = probe, deauth).
+        Signal (dBm) rides along as a proximity cue. Read-only; no transmit.
+
+        The `gps` block is the seam for geolocation: it reports no fix today
+        (a plain monitor capture carries none), and when a GPS source lands
+        (gpsd / Kismet) node positions fill in and the UI switches to a map."""
+        if not isinstance(name, str) or not _CAPTURE_RE.match(name):
+            raise HelperError("invalid", "the map needs a .pcap or .pcapng capture")
+        tool = self._which("tshark")
+        if not tool:
+            raise HelperError(
+                "failed",
+                "tshark is not installed; add it from the Wireless tools card first",
+            )
+        src = self.cfg.out_dir / name
+        if not src.is_file():
+            raise HelperError("not_found", "no such capture file")
+        cmd = [tool, "-r", str(src), "-n", "-Y", "wlan", "-T", "fields",
+               "-E", "separator=\t", "-E", "occurrence=f"]  # fmt: skip
+        for field in _GRAPH_FIELDS:
+            cmd += ["-e", field]
+        proc = self._run(cmd, 120.0)
+        if proc.returncode != 0 and not proc.stdout:
+            raise HelperError(
+                "failed", "tshark could not read that capture",
+                {"output": (proc.stderr or "").strip()[-4000:] or "(no output)"},
+            )  # fmt: skip
+        return self._build_graph(name, proc.stdout or "")
+
+    def _build_graph(self, name: str, out: str) -> dict[str, Any]:
+        nodes: dict[str, dict[str, Any]] = {}
+        edges: dict[tuple[str, str, str], dict[str, Any]] = {}
+        ap_macs: set[str] = set()
+        rows = out.splitlines()
+        frames = min(len(rows), _INSPECT_MAX)
+
+        def node(nid: str, ntype: str, label: str, rssi: int | None) -> None:
+            n = nodes.get(nid)
+            if n is None:
+                n = {"id": nid, "type": ntype, "label": label, "packets": 0,
+                     "rssi": None}  # fmt: skip
+                nodes[nid] = n
+            n["packets"] += 1
+            if ntype == "ap":  # an AP label (SSID) wins over a bare MAC
+                n["type"] = "ap"
+                if label:
+                    n["label"] = label
+            if rssi is not None and (n["rssi"] is None or rssi > n["rssi"]):
+                n["rssi"] = rssi
+
+        def edge(s: str, d: str, kind: str, rssi: int | None) -> None:
+            e = edges.get((s, d, kind))
+            if e is None:
+                e = {"src": s, "dst": d, "kind": kind, "packets": 0, "rssi": None}
+                edges[(s, d, kind)] = e
+            e["packets"] += 1
+            if rssi is not None and (e["rssi"] is None or rssi > e["rssi"]):
+                e["rssi"] = rssi
+
+        for line in rows[:_INSPECT_MAX]:
+            parts = line.split("\t")
+            parts += [""] * (len(_GRAPH_FIELDS) - len(parts))
+            ts, sa, da, bssid, ssid, sig = (p.strip() for p in parts[:6])
+            rssi = _as_rssi(sig)
+            try:
+                code = int(ts, 0) if ts else -1
+            except ValueError:
+                code = -1
+            typ, sub = code >> 4, code & 0xF
+            if typ == 0 and sub in (8, 5):  # beacon / probe response
+                ap = bssid or sa
+                if ap:
+                    ap_macs.add(ap)
+                    node(ap, "ap", ssid, rssi)
+            elif typ == 0 and sub == 4:  # probe request: client → SSID it wants
+                if sa:
+                    node(sa, "client", "", rssi)
+                    sid = f"ssid:{ssid}" if ssid else "ssid:(wildcard)"
+                    node(sid, "ssid", ssid or "(any)", None)
+                    edge(sa, sid, "probe", rssi)
+            elif typ == 0 and sub in (0, 2, 11):  # assoc/reassoc/auth request
+                if sa and bssid:
+                    ap_macs.add(bssid)
+                    node(sa, "client", "", rssi)
+                    node(bssid, "ap", "", rssi)
+                    edge(sa, bssid, "attempt", rssi)
+            elif typ == 0 and sub in (10, 12):  # disassoc / deauth
+                if sa and da not in _SKIP_DST:
+                    node(sa, "client", "", rssi)
+                    node(da, "client", "", rssi)
+                    edge(sa, da, "deauth", rssi)
+            elif typ == 2 and sa and da not in _SKIP_DST:  # data: established
+                node(sa, "client", "", rssi)
+                node(da, "client", "", rssi)
+                edge(sa, da, "connected", rssi)
+
+        for mac in ap_macs:
+            if mac in nodes:
+                nodes[mac]["type"] = "ap"
+        node_list = sorted(nodes.values(), key=lambda n: n["packets"], reverse=True)
+        edge_list = sorted(edges.values(), key=lambda e: e["packets"], reverse=True)
+        kept = {n["id"] for n in node_list[:_GRAPH_MAX_NODES]}
+        edge_list = [e for e in edge_list if e["src"] in kept and e["dst"] in kept]
+        truncated = (
+            len(node_list) > _GRAPH_MAX_NODES or len(edge_list) > _GRAPH_MAX_EDGES
+        )
+        node_list = [n for n in node_list if n["id"] in kept]
+        edge_list = edge_list[:_GRAPH_MAX_EDGES]
+        counts = {
+            "ap": sum(n["type"] == "ap" for n in node_list),
+            "client": sum(n["type"] == "client" for n in node_list),
+            "ssid": sum(n["type"] == "ssid" for n in node_list),
+        }
+        return {
+            "name": name,
+            "frames": frames,
+            "truncated": truncated,
+            "nodes": node_list,
+            "edges": edge_list,
+            "counts": counts,
+            # Geolocation seam: no position source yet. When gpsd / Kismet
+            # supply fixes, set available=true and give nodes {lat, lon}.
+            "gps": {"available": False, "source": None},
         }
 
     def file_path(self, name: str) -> Path:

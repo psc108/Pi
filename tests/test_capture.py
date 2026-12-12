@@ -399,3 +399,75 @@ def test_inspect_rejects_hashes_file(
     c._which = lambda n: "/usr/bin/tshark" if n == "tshark" else None
     with pytest.raises(HelperError):
         c.inspect({"name": "cap.hc22000"})
+
+
+_AP = "aa:bb:cc:00:00:01"
+_CLIENT = "11:22:33:44:55:66"
+_BCAST = "ff:ff:ff:ff:ff:ff"
+
+
+def _graph_lines() -> str:
+    rows = [
+        ("0x0008", _AP, _BCAST, _AP, "Home", "-40"),  # beacon
+        ("0x0004", _CLIENT, _BCAST, _BCAST, "Home", "-55"),  # probe request
+        ("0x0000", _CLIENT, _AP, _AP, "", "-53"),  # assoc request
+        ("0x0020", _CLIENT, _AP, _AP, "", "-50"),  # data
+        ("0x000c", _AP, _CLIENT, _AP, "", "-45"),  # deauth
+    ]
+    return "\n".join("\t".join(r) for r in rows) + "\n"
+
+
+def test_graph_builds_nodes_edges_and_gps_seam(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c = _inspect_ctl(
+        ctl, lambda cmd, t: subprocess.CompletedProcess(cmd, 0, _graph_lines(), "")
+    )
+    g = c.graph("cap.pcap")
+    nodes = {n["id"]: n for n in g["nodes"]}
+    assert nodes[_AP]["type"] == "ap" and nodes[_AP]["label"] == "Home"
+    assert nodes[_CLIENT]["type"] == "client"
+    assert (
+        nodes["ssid:Home"]["type"] == "ssid" and nodes["ssid:Home"]["label"] == "Home"
+    )
+    assert nodes[_AP]["rssi"] == -40 and nodes[_CLIENT]["rssi"] == -45
+    kinds = {(e["src"], e["dst"], e["kind"]) for e in g["edges"]}
+    assert (_CLIENT, "ssid:Home", "probe") in kinds
+    assert (_CLIENT, _AP, "attempt") in kinds
+    assert (_CLIENT, _AP, "connected") in kinds
+    assert (_AP, _CLIENT, "deauth") in kinds
+    assert g["counts"] == {"ap": 1, "client": 1, "ssid": 1}
+    assert g["gps"] == {"available": False, "source": None}
+    assert g["truncated"] is False
+
+
+def test_graph_skips_broadcast_edges(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    line = "\t".join(("0x0020", _CLIENT, _BCAST, _AP, "", "-50")) + "\n"
+    c = _inspect_ctl(ctl, lambda cmd, t: subprocess.CompletedProcess(cmd, 0, line, ""))
+    g = c.graph("cap.pcap")
+    assert all(e["dst"] != _BCAST for e in g["edges"])
+
+
+def test_graph_needs_tshark_and_a_real_capture(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    c.cfg.out_dir.mkdir(parents=True)
+    (c.cfg.out_dir / "cap.pcap").write_bytes(b"x")
+    with pytest.raises(HelperError) as e:
+        c.graph("cap.pcap")
+    assert "tshark" in e.value.message
+    c._which = lambda n: "/usr/bin/tshark" if n == "tshark" else None
+    with pytest.raises(HelperError):
+        c.graph("cap.hc22000")
+
+
+def test_status_reports_map_capability(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    assert c.status()["can_map"] is False
+    c._which = lambda n: "/usr/bin/tshark" if n == "tshark" else None
+    assert c.status()["can_map"] is True
