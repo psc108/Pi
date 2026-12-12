@@ -16,6 +16,7 @@ ALLOW_FROM=""
 FIREWALL=1
 ENABLE_CONTROL=0
 WITH_KISMET=0
+WITH_ROUTER=0
 JOIN_URL=""
 JOIN_CODE=""
 JOIN_NAME=""
@@ -42,6 +43,8 @@ Usage: sudo $(basename "$0") --role agent|hub [--allow-from ADDR] [--no-firewall
                      /etc/pimon/helper.yaml (e.g. unbound)
   --with-kismet      also install Kismet from the kismetwireless.net apt repo
                      for the Kismet card (implies --enable-control)
+  --with-router      also install the router (BT/EE Smart Hub) deps and enable
+                     the Router card on this node (implies --enable-control)
   --join HUB-URL     add this Pi to a hub, e.g. --join http://192.168.1.182:8080
   --code CODE        the join code from the dashboard (Cluster > Add Pis);
                      implies --role agent --enable-control and opens the
@@ -81,6 +84,7 @@ parse_args() {
             --no-firewall) FIREWALL=0; shift ;;
             --enable-control) ENABLE_CONTROL=1; shift ;;
             --with-kismet) WITH_KISMET=1; shift ;;
+            --with-router) WITH_ROUTER=1; shift ;;
             --join) JOIN_URL="${2:-}"; shift 2 ;;
             --code) JOIN_CODE="${2:-}"; shift 2 ;;
             --name) JOIN_NAME="${2:-}"; shift 2 ;;
@@ -98,7 +102,7 @@ parse_args() {
         usage
         exit 64
     fi
-    if [[ "${WITH_KISMET}" -eq 1 ]]; then
+    if [[ "${WITH_KISMET}" -eq 1 || "${WITH_ROUTER}" -eq 1 ]]; then
         ENABLE_CONTROL=1
     fi
     if [[ "${ENABLE_CONTROL}" -eq 1 && "${ROLE}" != "agent" ]]; then
@@ -159,14 +163,18 @@ install_package() {
     if [[ ! -x "${PREFIX}/venv/bin/python" ]]; then
         run python3 -m venv "${PREFIX}/venv"
     fi
+    # Router support (USP to a BT/EE Smart Hub) is an extra, installed only when
+    # asked, so the common agent stays lean.
+    local extras="${ROLE}"
+    [[ "${WITH_ROUTER}" -eq 1 ]] && extras="${extras},router"
     if [[ -n "${WHEELHOUSE}" ]]; then
         # Offline: every package comes from the wheelhouse. Force-reinstall so a
         # rebuilt wheel with an unchanged version number still replaces the old one.
         run "${PREFIX}/venv/bin/pip" install --quiet --no-index \
-            --find-links "${WHEELHOUSE}" --force-reinstall "pimon[${ROLE}]"
+            --find-links "${WHEELHOUSE}" --force-reinstall "pimon[${extras}]"
     else
         run "${PREFIX}/venv/bin/pip" install --quiet --upgrade pip
-        run "${PREFIX}/venv/bin/pip" install --quiet --upgrade "${SRC_DIR}[${ROLE}]"
+        run "${PREFIX}/venv/bin/pip" install --quiet --upgrade "${SRC_DIR}[${extras}]"
     fi
 }
 
@@ -439,6 +447,14 @@ install_control() {
         run install -m 644 -o root -g root "${SCRIPT_DIR}/config/helper.yaml.example" "${helper_cfg}"
     fi
     add_deploy_config "${helper_cfg}"
+    # Turn the Router card on in helper.yaml (idempotent: only if not present).
+    if [[ "${WITH_ROUTER}" -eq 1 ]] && ! grep -qE '^router:' "${helper_cfg}"; then
+        log "enabling the router card in ${helper_cfg}"
+        if [[ "${DRY_RUN}" -eq 0 ]]; then
+            printf '\n# Added by install.sh --with-router\nrouter:\n  enabled: true\n' \
+                >>"${helper_cfg}"
+        fi
+    fi
     if [[ -f "${agent_cfg}" ]] && grep -qE '^admin_token_file:' "${agent_cfg}"; then
         log "keeping admin_token_file already set in ${agent_cfg}"
     else

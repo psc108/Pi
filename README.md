@@ -150,6 +150,8 @@ service itself is listening.
 | `--allow-from ADDR` | hub: LAN subnet; agent: none | Source IP/CIDR for the ufw rule |
 | `--no-firewall` | off | Leave ufw untouched |
 | `--enable-control` | off | Agent only: install the root helper and an admin token (see [Service control](#service-control-unbound)) |
+| `--with-kismet` | off | Also install Kismet for the Kismet card (implies `--enable-control`) |
+| `--with-router` | off | Also install the router deps and enable the Router card (implies `--enable-control`); see [Router](#router-btee-smart-hub) |
 | `--wheelhouse DIR` | unset | Offline install from a wheelhouse |
 | `--join URL` / `--code CODE` / `--name NAME` | unset | Add this Pi to a hub with a join code (see [Groups and adding Pis](#groups-and-adding-pis)) |
 | `--ca-fingerprint SHA256` | unset | With an `https://` join URL: fetch the cluster CA from `http://<hub>/ca.crt`, check its fingerprint, and trust it |
@@ -1116,13 +1118,26 @@ router support is **enabled** (see below): that node's agent talks to the router
 over the LAN, so put it on the Pi that shares the router's network (the front
 door, `pi-dns1`).
 
-**Enabling it.** Router support is off by default. On the chosen node, set in
-`/etc/pimon/helper.yaml`:
+**Enabling it.** Router support is off by default. The clean way is to install
+the chosen node's agent with the flag, which pulls in the deps and turns the
+card on in `helper.yaml`:
 
-```yaml
+```bash
+sudo deploy/install.sh --role agent --enable-control --with-router
+```
+
+On a node already installed, add the deps to pimon's venv and enable it by hand:
+
+```bash
+sudo /opt/pimon/venv/bin/pip install 'paho-mqtt>=2.1' 'protobuf>=7.35.1'
+# then in /etc/pimon/helper.yaml:
 router:
   enabled: true
+sudo systemctl restart pimon-helper.socket pimon-agent
 ```
+
+The deps live in the venv and `helper.yaml` is preserved, so both survive later
+dashboard deploys (which reuse the venv and keep the config).
 
 **Credentials.** The root helper owns the router's admin credentials: enter the
 **host/IP** (default `192.168.1.254`), **hub serial**, **USP endpoint id** (left
@@ -1145,8 +1160,6 @@ rankings, pause schedules and the internet speed test. Blocking a device's
 internet access arrives with the firewall phase (on this hub it is enforced with
 a firewall Drop rule, not a single USP call).
 
-Requires the `router` extra on the node (`pip install 'pimon[router]'`, i.e.
-`paho-mqtt` + `protobuf`); the helper reports it if missing.
 
 ### Troubleshooting
 

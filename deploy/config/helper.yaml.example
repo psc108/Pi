@@ -92,3 +92,13 @@ services:
 #                                      # the agent can stream pcaps for download
 #   max_seconds: 3600
 #   keep: 50
+
+# Router card: administer a BT/EE Smart Hub over USP (TR-369). Off by default;
+# enable on the ONE LAN node that manages the router (e.g. the front door).
+# Needs the router extra (install.sh --with-router installs it and flips this on).
+# Credentials are entered from the dashboard and stored by the helper under
+# state_dir (router.json, 0600, password never returned).
+# router:
+#   enabled: true
+#   state_dir: /var/lib/pimon-helper/router
+#   usp_timeout_s: 20
