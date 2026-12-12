@@ -966,6 +966,15 @@ a force-directed graph of the 802.11 devices in the file:
   map, a selected device offers **Show packets from this device**, which opens
   the inspector filtered to that MAC (or SSID) — the packets captured from it.
 
+Beside the graph is the full **Targets** list — every node on the map (**Us**,
+APs, clients and probed SSIDs), busiest first, with its MAC, signal and count.
+The selected target is highlighted in both places, so the list and the graph
+stay in step. **Clicking a target** selects it and opens **its full details**:
+for a device that is the Devices panel entry for that MAC (vendor, randomised-MAC
+flag, advertised/probed SSIDs, WPS, security, hostnames, mDNS/user-agent/SSDP —
+expanded and scrolled to); for a probed SSID it is the inspector filtered to
+that SSID. The selected-device line also carries a **Device details** button.
+
 Scroll to **zoom** (toward the cursor), drag to **pan**, and use the on-canvas
 `+` / `−` / reset controls; a plain click still selects a device.
 

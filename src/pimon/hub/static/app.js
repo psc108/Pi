@@ -4381,6 +4381,23 @@ function renderMap(node) {
 
   const geoNote = hasGeo ? (m.view === "geo" ? "· geographic view (Kismet GPS)" : "· GPS available — switch to geo view") : "· no GPS fix yet — logical layout (add a USB GPS → gpsd)";
   const selNode = sel ? d.nodes.find((nd) => nd.id === sel) : null;
+
+  // The full target list beside the map: everything the map shows, grouped
+  // Us → APs → clients → SSIDs and busiest-first within each. A row selects
+  // its node on the map and (for a capture) opens that device's full details.
+  const tOrder = { self: 0, ap: 1, client: 2, ssid: 3 };
+  const targets = d.nodes.slice().sort((a, b) => (tOrder[a.type] - tOrder[b.type]) || ((b.packets || 0) - (a.packets || 0)));
+  const targetRows = targets.map((nd) => {
+    const isMac = nd.type !== "ssid";
+    const nm = nd.label || (isMac ? nd.id.slice(-8) : "(any)");
+    const meta = [nd.rssi != null ? `${nd.rssi} dBm` : "", `${nd.packets || 0} ${unit}`].filter(Boolean).join(" · ");
+    return `<button type="button" class="gtarget ${nd.type}${nd.id === sel ? " sel" : ""}" data-id="${esc(nd.id)}">
+      <span class="gk ${nd.type}">${nd.type === "self" ? "Us" : nd.type.toUpperCase()}</span>
+      <span class="gt-name">${esc(nm)}</span>
+      ${isMac ? `<span class="gt-mac mono">${esc(nd.id)}</span>` : ""}
+      <span class="gt-meta muted">${esc(meta)}</span>
+    </button>`;
+  }).join("");
   el.innerHTML = `<div class="gmap">${head}
     <div class="gmap-meta muted">${d.counts.ap} APs · ${d.counts.client} clients · ${d.counts.ssid} probed SSIDs · ${d.frames} ${unit}${d.truncated ? " · busiest only (truncated)" : ""}${live ? " · refreshing every 5s" : ""}</div>
     <div class="gmap-legend">
@@ -4389,18 +4406,26 @@ function renderMap(node) {
       <span class="muted">· arrows point origination → destination ${geoNote}</span>
     </div>
     ${selNode ? `<div class="gmap-sel">Selected: <b>${esc(selNode.label || selNode.id)}</b> <span class="muted">(${gmapNodeTitle(selNode, unit)})</span>
+      ${!live && /^[0-9a-f:]{17}$/.test(selNode.id) ? `<button type="button" class="btn gmap-devinfo">Device details</button>` : ""}
       ${!live && gmapNodeFilter(selNode) ? `<button type="button" class="btn gmap-packets">Show packets from this device</button>` : ""}
       <button type="button" class="btn gmap-clearsel">Clear</button></div>` : ""}
-    <div class="gmap-stage">
-      <div class="gmap-zoomctl">
-        <button type="button" class="btn gmap-zin" title="Zoom in">+</button>
-        <button type="button" class="btn gmap-zout" title="Zoom out">−</button>
-        <button type="button" class="btn gmap-zreset" title="Reset view">⤢</button>
+    <div class="gmap-body">
+      <div class="gmap-stage">
+        <div class="gmap-zoomctl">
+          <button type="button" class="btn gmap-zin" title="Zoom in">+</button>
+          <button type="button" class="btn gmap-zout" title="Zoom out">−</button>
+          <button type="button" class="btn gmap-zreset" title="Reset view">⤢</button>
+        </div>
+        <svg class="gmap-svg" viewBox="0 0 ${GMAP_W} ${GMAP_H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="relationship map">
+          <defs>${GMAP_KINDS.map((x) => `<marker id="ga-${x.kind}" class="garrow ${x.kind}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>`).join("")}</defs>
+          <g class="gmap-vp" transform="translate(${m.zoom.tx.toFixed(2)},${m.zoom.ty.toFixed(2)}) scale(${m.zoom.s.toFixed(4)})">${lines}${dots}</g>
+        </svg>
       </div>
-      <svg class="gmap-svg" viewBox="0 0 ${GMAP_W} ${GMAP_H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="relationship map">
-        <defs>${GMAP_KINDS.map((x) => `<marker id="ga-${x.kind}" class="garrow ${x.kind}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>`).join("")}</defs>
-        <g class="gmap-vp" transform="translate(${m.zoom.tx.toFixed(2)},${m.zoom.ty.toFixed(2)}) scale(${m.zoom.s.toFixed(4)})">${lines}${dots}</g>
-      </svg>
+      <aside class="gmap-targets">
+        <div class="gt-head">Targets <span class="muted">(${targets.length})</span></div>
+        ${targetRows}
+        ${!live ? `<div class="gt-tip muted">Click a target for its full details.</div>` : ""}
+      </aside>
     </div>
   </div>`;
   wireMapHead(node, el);
@@ -4410,6 +4435,40 @@ function renderMap(node) {
     const nd = selNode && gmapNodeFilter(selNode);
     if (nd) openInspector(node, m.name, nd);
   });
+  el.querySelector(".gmap-devinfo")?.addEventListener("click", () => {
+    if (selNode) focusDevice(node, m.name, selNode.id);
+  });
+  el.querySelector(".gmap-targets")?.addEventListener("click", (ev) => {
+    const b = ev.target.closest(".gtarget"); if (!b) return;
+    const id = b.dataset.id;
+    m.sel = id; renderMap(node);
+    if (live) return;  // live map has no saved capture to detail against
+    const nd = d.nodes.find((n) => n.id === id);
+    if (!nd) return;
+    if (/^[0-9a-f:]{17}$/.test(nd.id)) focusDevice(node, m.name, nd.id);
+    else { const f = gmapNodeFilter(nd); if (f) openInspector(node, m.name, f); }
+  });
+}
+
+// Open the Devices panel for a capture and jump to one device's full detail,
+// opening it if closed and expanding (and scrolling to) that MAC's row.
+async function focusDevice(node, name, mac) {
+  if (!(cap.devs && cap.devs.name === name)) {
+    cap.devs = { name, data: null, busy: true, err: null, open: new Set([mac]) };
+    renderDevices(node);
+    try {
+      cap.devs.data = await apiSend("POST", `/api/nodes/${enc(node)}/capture/devices`, { name });
+    } catch (err) {
+      cap.devs.err = err.message;
+    } finally {
+      cap.devs.busy = false; renderDevices(node);
+    }
+  } else {
+    cap.devs.open.add(mac); renderDevices(node);
+  }
+  const row = $(`#cap-root .cap-devices .dev-row[data-row="${mac}"]`);
+  if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+  else $("#cap-root .cap-devices")?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function gmapSvgPoint(svg, clientX, clientY) {

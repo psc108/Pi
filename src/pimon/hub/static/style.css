@@ -420,7 +420,26 @@ body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only {
 .chip-x { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px; }
 .chip-x:hover { color: var(--g-deauth, #ef4444); }
 .cap-scan-fix { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-.gmap-stage { position: relative; }
+.gmap-body { display: flex; gap: 12px; align-items: flex-start; }
+.gmap-stage { position: relative; flex: 1 1 auto; min-width: 0; }
+.gmap-targets { flex: 0 0 250px; max-height: 640px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
+.gt-head { font-weight: 600; padding: 4px 6px 6px; }
+.gt-tip { padding: 8px 6px 2px; font-size: 11px; }
+.gtarget { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%; text-align: left; background: none; border: none; border-radius: 6px; padding: 6px; cursor: pointer; color: inherit; }
+.gtarget:hover { background: var(--surface-0); }
+.gtarget.sel { background: var(--surface-0); outline: 1px solid var(--g-ap); }
+.gtarget .gk { font-size: 10px; font-weight: 700; letter-spacing: .02em; padding: 1px 6px; border-radius: 999px; color: #fff; }
+.gtarget .gk.ap { background: var(--g-ap); }
+.gtarget .gk.client { background: var(--g-client); }
+.gtarget .gk.ssid { background: var(--g-ssid); color: #1a1a1a; }
+.gtarget .gk.self { background: var(--g-self); }
+.gt-name { font-weight: 600; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gt-mac { flex-basis: 100%; font-size: 11px; color: var(--muted); }
+.gt-meta { flex-basis: 100%; font-size: 11px; }
+@media (max-width: 820px) {
+  .gmap-body { flex-direction: column; }
+  .gmap-targets { flex-basis: auto; width: 100%; max-height: 320px; }
+}
 .gmap-zoomctl { position: absolute; top: 8px; right: 8px; display: flex; flex-direction: column; gap: 4px; z-index: 1; }
 .gmap-zoomctl .btn { width: 32px; height: 32px; padding: 0; font-size: 16px; line-height: 1; display: flex; align-items: center; justify-content: center; }
 .gmap-svg { width: 100%; height: auto; background: var(--surface-0); border: 1px solid var(--border); border-radius: 8px; cursor: grab; touch-action: none; }
