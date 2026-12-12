@@ -4631,6 +4631,7 @@ function ensureCaptureLayout(node) {
         <label>Channel <select name="channel"></select></label>
         <button type="button" class="btn primary cap-start">Start capture…</button>
         <div class="muted cap-adapter-note"></div>
+        <p class="muted cap-handshake-tip">To recover a WPA2 key (or decrypt with a stored key), the capture must contain a client's <b>4-way handshake</b> (EAPOL M1–M4) plus the auth/association frames. These only appear when a device <b>joins</b> the network, so lock to the AP's channel and capture for a few minutes while a device connects or reconnects. A short capture with no join catches none — tcpdump's short runs are the usual cause of "missing frames".</p>
       </form>
       <div class="cap-keys admin-only">
         <h3>Decryption keys</h3>
@@ -4741,7 +4742,10 @@ async function renderCapturePage(node) {
   form.hidden = !canStart;
   if (canStart) {
     const tsel = root.querySelector("[name=tool]");
-    tsel.innerHTML = ["tcpdump", "tshark"].filter((t) => st.tools[t]).map((t) => `<option value="${t}">${t}</option>`).join("");
+    // tshark first/default: it writes pcapng (richer format, recommended for
+    // handshake analysis); tcpdump writes the older, limited pcap.
+    const label = { tshark: "tshark (pcapng, recommended)", tcpdump: "tcpdump (pcap)" };
+    tsel.innerHTML = ["tshark", "tcpdump"].filter((t) => st.tools[t]).map((t) => `<option value="${t}">${label[t]}</option>`).join("");
     const rsel = root.querySelector("[name=radio]");
     const radios = capMonitorRadios();
     rsel.innerHTML = radios.map((r) => `<option value="${esc(r.id)}">${esc(r.usb?.product || r.driver || r.phy)} (${esc(r.primary || r.phy)})</option>`).join("");

@@ -174,6 +174,18 @@ def test_start_requires_installed_tool(
     assert e.value.code == "failed" and "tshark" in e.value.message
 
 
+def test_capture_file_extension_matches_format(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    c._which = lambda n: f"/usr/bin/{n}"  # both tools present
+    c.start({"tool": "tshark", "radio": RID, "channel": 6})
+    assert c._read_claim()["file"].endswith(".pcapng")  # tshark → pcapng
+    c.stop()
+    c.start({"tool": "tcpdump", "radio": RID, "channel": 6})
+    assert c._read_claim()["file"].endswith(".pcap")  # tcpdump → pcap
+
+
 def test_stop_releases_and_makes_file_readable(
     ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
 ) -> None:

@@ -893,8 +893,11 @@ Capturing and auditing with them is layered on top of this install/manage card.
 
 ### Packet capture
 
-The **Packet capture** card (admins) runs a passive capture with **tcpdump** or
-**tshark** and gives you the `.pcap` to download. It takes a radio the same way
+The **Packet capture** card (admins) runs a passive capture with **tshark**
+(default) or **tcpdump** and gives you the file to download. **tshark** writes
+the richer **pcapng** format — recommended, and what the handshake analysis
+prefers; **tcpdump** can only write the older, limited **pcap**. The file is
+named for what it actually is (`.pcapng` or `.pcap`). It takes a radio the same way
 Kismet does — NetworkManager off it, its Wi-Fi roles paused — puts the
 interface into **monitor mode on one channel**, and runs the tool as a
 transient unit (`pimon-capture.service`). Only one of Kismet or a capture owns
@@ -909,6 +912,14 @@ holds real traffic, so the download needs the admin role even though it is a
 read. Captures are kept under `capture.out_dir`
 (`/var/lib/pimon-captures`), newest `capture.keep` pruned on stop.
 Install tcpdump/tshark from the Wireless tools card first if neither is present.
+
+**Catching a handshake.** PMKID/handshake recovery and WPA2 decryption both
+need a client's **4-way handshake** (EAPOL M1–M4) and the auth/association
+frames in the capture — and those only appear when a device **joins** the
+network. So lock to the AP's channel and capture for a few minutes while a
+device connects or reconnects; a short capture with no join shows hcx's
+"missing frames" / "duration too short" notices. Prefer **tshark/pcapng**, and
+give it time.
 
 **Analysing for handshakes.** With **hcxtools** installed, each capture gets an
 **Analyze** button that runs `hcxpcapngtool` over it and extracts any WPA

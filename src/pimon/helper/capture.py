@@ -302,7 +302,12 @@ class CaptureController:
             # Force 0755 regardless of the helper's umask: the agent (user
             # pimon) must traverse here to stream pcaps for download.
             self.cfg.out_dir.chmod(0o755)
-            fname = f"cap-{iface}-ch{channel}-{time.strftime('%Y%m%d-%H%M%S')}.pcap"
+            # tshark/dumpcap write the richer pcapng format natively; tcpdump
+            # (libpcap) can only write the older, limited pcap. Name the file
+            # for what it actually is, so analysis tools see pcapng.
+            ext = "pcapng" if tool == "tshark" else "pcap"
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            fname = f"cap-{iface}-ch{channel}-{stamp}.{ext}"
             cmd = self._launch_cmd(binary, tool, iface, fname)
             proc = self._run(cmd, 30.0)
             if proc.returncode != 0:
