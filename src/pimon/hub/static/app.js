@@ -4629,6 +4629,7 @@ function ensureCaptureLayout(node) {
         <label>Tool <select name="tool"></select></label>
         <label>Radio <select name="radio"></select></label>
         <label>Channel <select name="channel"></select></label>
+        <button type="button" class="btn cap-scan" title="Scan for nearby access points and count them per channel">Scan channels</button>
         <button type="button" class="btn primary cap-start">Start capture…</button>
         <div class="muted cap-adapter-note"></div>
         <p class="muted cap-handshake-tip">To recover a WPA2 key (or decrypt with a stored key), the capture must contain a client's <b>4-way handshake</b> (EAPOL M1–M4) plus the auth/association frames. These only appear when a device <b>joins</b> the network, so lock to the AP's channel and capture for a few minutes while a device connects or reconnects. A short capture with no join catches none — tcpdump's short runs are the usual cause of "missing frames".</p>
@@ -4651,9 +4652,10 @@ function ensureCaptureLayout(node) {
       <div class="cap-inspect"></div>
     </section>
   </div>`;
-  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null, map: null, devs: null });
+  Object.assign(cap, { node, status: null, radios: null, fetched: 0, busy: false, insp: null, map: null, devs: null, chanCounts: null });
   const root = $("#cap-root");
   root.querySelector(".cap-start").addEventListener("click", () => confirmCapture(root, node));
+  root.querySelector(".cap-scan").addEventListener("click", () => scanChannels(root, node));
   root.querySelector(".cap-livemap").addEventListener("click", () => openLiveMap(node));
   root.querySelector(".cap-keys-save").addEventListener("click", () => keysAdd(node));
   root.querySelector(".cap-keys-list").addEventListener("click", (ev) => {
@@ -4696,11 +4698,48 @@ function fillCaptureChannels(root) {
   const r = radios.find((x) => x.id === root.querySelector("[name=radio]").value) || radios[0];
   const csel = root.querySelector("[name=channel]");
   const want = csel.value;
-  csel.innerHTML = (r?.channels || []).filter((c) => !c.disabled).map((c) => `<option value="${c.channel}"${String(c.channel) === want ? " selected" : ""}>${c.band} GHz · ch ${c.channel}</option>`).join("");
+  // Per-channel AP counts from a scan, but only while they match this radio.
+  const counts = (cap.chanCounts && cap.chanCounts.radio === r?.id) ? cap.chanCounts.counts : null;
+  let chans = (r?.channels || []).filter((c) => !c.disabled);
+  if (counts) {
+    // Surface the busy channels (where the devices are) to the top.
+    chans = chans.slice().sort((a, b) => (counts[b.channel] || 0) - (counts[a.channel] || 0) || a.channel - b.channel);
+  }
+  csel.innerHTML = chans.map((c) => {
+    const n = counts ? (counts[c.channel] || 0) : null;
+    const tail = n === null ? "" : ` · ${n} network${n === 1 ? "" : "s"}`;
+    return `<option value="${c.channel}"${String(c.channel) === want ? " selected" : ""}>${c.band} GHz · ch ${c.channel}${tail}</option>`;
+  }).join("");
   const defRoute = r && (r.interfaces || []).some((i) => i.default_route);
   root.querySelector(".cap-adapter-note").innerHTML = r
     ? `Capture takes over <b>${esc(r.primary || r.phy)}</b> in monitor mode on one channel and hands it back when you stop.${defRoute ? ' <span class="warn-text">This radio carries the node\'s default route: capturing will cut its network until you stop.</span>' : ""}`
     : "No monitor-capable radio on this node.";
+}
+
+async function scanChannels(root, node) {
+  const radio = root.querySelector("[name=radio]").value;
+  if (!radio) { setCapResult("warning", "Pick a radio to scan first."); return; }
+  const btn = root.querySelector(".cap-scan");
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = "Scanning…";
+  setCapResult("pending", "Scanning for nearby access points (this takes a few seconds)…");
+  try {
+    const r = await apiSend("POST", `/api/nodes/${enc(node)}/wifi/radios/${enc(radio)}/scan`, {});
+    const counts = {};
+    for (const net of r.networks || []) {
+      if (net.channel != null) counts[net.channel] = (counts[net.channel] || 0) + 1;
+    }
+    cap.chanCounts = { radio, counts, at: Date.now() };
+    fillCaptureChannels(root);
+    const total = (r.networks || []).length;
+    setCapResult("good", total
+      ? `Found ${total} access point${total === 1 ? "" : "s"}. Channels now show their count, busiest first — a busier channel is where more devices are.`
+      : "No access points seen on this scan. Try again, or the band may be quiet right now.");
+  } catch (err) {
+    setCapResult("critical", err.message, err.detail);
+  } finally {
+    btn.disabled = false; btn.textContent = label;
+  }
 }
 
 function confirmCapture(root, node) {
