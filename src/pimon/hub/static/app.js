@@ -4604,7 +4604,7 @@ async function authFetch(node, first) {
     a.data = await apiSend("POST", `/api/nodes/${enc(node)}/capture/auth`, { name: a.name });
     a.err = null;
   } catch (err) {
-    a.err = err.message; if (first) a.data = null;
+    a.err = err.message; a.errout = err.detail?.output || null; if (first) a.data = null;
   } finally {
     if (cap.auth !== a) return;  // closed/replaced while we were fetching
     a.busy = false;
@@ -4636,7 +4636,7 @@ function renderAuth(node) {
   if (!a) { el.innerHTML = ""; stopAuthMonitor(); return; }
   const head = `<div class="gmap-head"><h3>Auth events · <span class="mono">${esc(a.name)}</span>${a.live ? ' <span class="chip live">● monitoring</span>' : ""}</h3><span class="spacer"></span><button type="button" class="btn auth-refresh" ${a.busy ? "disabled" : ""}>Refresh</button><button type="button" class="btn auth-close">Close</button></div>`;
   if (a.busy && !a.data) { el.innerHTML = `<div class="gmap">${head}<p class="muted">Reading auth / handshake frames…</p></div>`; wireAuth(node, el); return; }
-  if (a.err && !a.data) { el.innerHTML = `<div class="gmap">${head}<div class="svc-result critical">${esc(a.err)}</div></div>`; wireAuth(node, el); return; }
+  if (a.err && !a.data) { el.innerHTML = `<div class="gmap">${head}<div class="svc-result critical">${esc(a.err)}${a.errout ? `<details open><summary>tshark output</summary><pre class="mono out">${esc(a.errout)}</pre></details>` : ""}</div></div>`; wireAuth(node, el); return; }
   const d = a.data || { events: [], count: 0 };
   const rows = d.events.map((e) => `<tr class="auth-row" data-no="${e.no}">
       <td class="mono">${e.no}</td><td class="mono">${esc(e.time)}</td>

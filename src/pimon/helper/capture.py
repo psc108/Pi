@@ -117,7 +117,7 @@ _AUTH_FIELDS = (
     "wlan.bssid",
     "wlan.ssid",
     "wlan_radio.channel",
-    "eapol.keydes.key_info",
+    "_ws.col.Info",
 )
 # Management subtype → human label. EAPOL is handled separately.
 _AUTH_SUBTYPES = {
@@ -291,28 +291,16 @@ def _classify(d: dict[str, Any]) -> str:
     return kind
 
 
-def _eapol_msg(key_info: str) -> str:
-    """Which of the WPA 4-way handshake messages an EAPOL-Key frame is, from
-    its Key Information bits. Returns 'EAPOL M1'…'M4', or 'EAPOL key'."""
-    try:
-        ki = int(key_info, 0)
-    except (ValueError, TypeError):
-        return "EAPOL key"
-    pairwise = bool(ki & 0x0008)
-    install = bool(ki & 0x0040)
-    ack = bool(ki & 0x0080)
-    mic = bool(ki & 0x0100)
-    secure = bool(ki & 0x0200)
-    if not pairwise:
+def _eapol_msg(info: str) -> str:
+    """Which WPA 4-way handshake message an EAPOL-Key frame is, read from
+    tshark's own Info column (e.g. 'Key (Message 2 of 4)'). Robust across
+    Wireshark versions, unlike the raw key-info field, which moved namespaces."""
+    m = re.search(r"[Mm]essage (\d) of 4", info or "")
+    if m:
+        return f"EAPOL M{m.group(1)}"
+    low = (info or "").lower()
+    if "group" in low:
         return "EAPOL (group key)"
-    if ack and not mic and not install:
-        return "EAPOL M1"
-    if mic and not ack and not install and not secure:
-        return "EAPOL M2"
-    if ack and mic and install:
-        return "EAPOL M3"
-    if mic and secure and not ack and not install:
-        return "EAPOL M4"
     return "EAPOL key"
 
 
@@ -788,15 +776,14 @@ class CaptureController:
         for line in rows[:_AUTH_MAX]:
             f = line.split("\t")
             f += [""] * (len(_AUTH_FIELDS) - len(f))
-            no, trel, sub, sa, da, bssid, ssid, chan, keyinfo = f[: len(_AUTH_FIELDS)]
+            no, trel, sub, sa, da, bssid, ssid, chan, info = f[: len(_AUTH_FIELDS)]
             try:
                 code = int(sub, 0) if sub else -1
             except ValueError:
                 code = -1
-            if keyinfo:  # an EAPOL-Key frame (data frame carrying the handshake)
-                kind = _eapol_msg(keyinfo)
-            else:
-                kind = _AUTH_SUBTYPES.get(code, "Management")
+            # Management join frames are keyed by subtype; anything else matched
+            # the filter because it is EAPOL — label it from the Info column.
+            kind = _AUTH_SUBTYPES[code] if code in _AUTH_SUBTYPES else _eapol_msg(info)
             sa, da, bssid = (
                 sa.strip().lower(),
                 da.strip().lower(),

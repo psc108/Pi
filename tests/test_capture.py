@@ -761,8 +761,8 @@ def test_decode_ssid_keeps_text_and_binary() -> None:
     assert _decode_ssid("48656c6c6f") == "Hello"  # printable → decoded
 
 
-def _auth_line(no, trel, sub, sa, da, bssid, ssid="", chan="", keyinfo=""):
-    return "\t".join((no, trel, sub, sa, da, bssid, ssid, chan, keyinfo))
+def _auth_line(no, trel, sub, sa, da, bssid, ssid="", chan="", info=""):
+    return "\t".join((no, trel, sub, sa, da, bssid, ssid, chan, info))
 
 
 def test_auth_lists_join_sequence_and_eapol(
@@ -776,16 +776,44 @@ def test_auth_lists_join_sequence_and_eapol(
                 _auth_line("10", "1.0", "0x000b", sta, ap, ap, chan="6"),
                 _auth_line("11", "1.1", "0x0000", sta, ap, ap, ssid="Home", chan="6"),
                 _auth_line(
-                    "20", "2.0", "0x0028", ap, sta, ap, chan="6", keyinfo="0x008a"
+                    "20",
+                    "2.0",
+                    "0x0028",
+                    ap,
+                    sta,
+                    ap,
+                    chan="6",
+                    info="EAPOL Key (Message 1 of 4)",
                 ),
                 _auth_line(
-                    "21", "2.1", "0x0028", sta, ap, ap, chan="6", keyinfo="0x010a"
+                    "21",
+                    "2.1",
+                    "0x0028",
+                    sta,
+                    ap,
+                    ap,
+                    chan="6",
+                    info="EAPOL Key (Message 2 of 4)",
                 ),
                 _auth_line(
-                    "22", "2.2", "0x0028", ap, sta, ap, chan="6", keyinfo="0x13ca"
+                    "22",
+                    "2.2",
+                    "0x0028",
+                    ap,
+                    sta,
+                    ap,
+                    chan="6",
+                    info="EAPOL Key (Message 3 of 4)",
                 ),
                 _auth_line(
-                    "23", "2.3", "0x0028", sta, ap, ap, chan="6", keyinfo="0x030a"
+                    "23",
+                    "2.3",
+                    "0x0028",
+                    sta,
+                    ap,
+                    ap,
+                    chan="6",
+                    info="EAPOL Key (Message 4 of 4)",
                 ),
                 _auth_line("30", "3.0", "0x000c", ap, sta, ap, chan="6"),  # deauth
             ]
