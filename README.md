@@ -910,6 +910,15 @@ read. Captures are kept under `capture.out_dir`
 (`/var/lib/pimon-captures`), newest `capture.keep` pruned on stop.
 Install tcpdump/tshark from the Wireless tools card first if neither is present.
 
+**Analysing for handshakes.** With **hcxtools** installed, each capture gets an
+**Analyze** button that runs `hcxpcapngtool` over it and extracts any WPA
+**PMKIDs/handshakes** into a **hashcat-ready `.hc22000`** (tagged `hashcat` in
+the list, downloadable like a pcap), reporting what it found. This is passive —
+it only reads a capture you already took; it transmits nothing. Take the
+`.hc22000` to hashcat offline to audit passphrases on networks you operate.
+(Live PMKID/handshake capture with hcxdumptool is deliberately not wired in;
+when it is, it drops a `.pcapng` here that the same Analyze step converts.)
+
 ### Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -964,8 +973,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wtools`, `POST /api/v1/wtools/install` (`{"tools":[…]}`), `POST /api/v1/wtools/remove` | admin token |
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
-| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `GET /api/v1/capture/files/{name}` | admin token |
-| hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a pcap or change; `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `GET /api/v1/capture/files/{name}` | admin token |
+| hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file or change; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |

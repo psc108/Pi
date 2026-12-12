@@ -95,7 +95,13 @@ class CaptureStartBody(BaseModel):
 
 
 class CaptureDeleteBody(BaseModel):
-    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pcap$")
+    name: str = Field(
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng|hc22000)$"
+    )
+
+
+class CaptureAnalyzeBody(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
 
 
 def wifi_label(body: WifiApplyBody) -> str:
@@ -589,14 +595,27 @@ def create_router(
             "/capture/delete", {"name": body.name},
         )  # fmt: skip
 
+    @router.post("/nodes/{name}/capture/analyze", dependencies=mutating)
+    async def capture_analyze(
+        request: Request, name: str, body: CaptureAnalyzeBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "capture", f"analyze {body.name}", state, "POST",
+            "/capture/analyze", {"name": body.name},
+        )  # fmt: skip
+
     @router.get("/nodes/{name}/capture/files/{fname}")
     async def capture_file(
         name: str,
-        fname: Annotated[str, Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pcap$")],
+        fname: Annotated[
+            str,
+            Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng|hc22000)$"),
+        ],
     ) -> Any:
         return await control.download(
             control.node(name), f"/capture/files/{fname}", fname,
-            "application/vnd.tcpdump.pcap",
+            "application/octet-stream",
         )  # fmt: skip
 
     @router.get("/nodes/{name}/os")

@@ -237,3 +237,67 @@ def test_file_path_rejects_traversal(
     c, _wifi, _fake = ctl
     with pytest.raises(HelperError):
         c.file_path("../../etc/passwd")
+
+
+def test_analyze_extracts_hashes(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd], tmp_path: Path
+) -> None:
+    c, _wifi, _fake = ctl
+    c.cfg.out_dir.mkdir(parents=True)
+    src = c.cfg.out_dir / "cap-wlan0-ch6-x.pcap"
+    src.write_bytes(b"\xd4\xc3\xb2\xa1rest")
+    calls: list[list[str]] = []
+
+    def run(cmd, timeout):
+        calls.append(list(cmd))
+        if cmd and cmd[0].endswith("hcxpcapngtool"):
+            # Write the output file it was asked to produce.
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.write_text("WPA*02*...\n")
+            return subprocess.CompletedProcess(cmd, 0, "PMKID(s)...: 1\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    c._run = run
+    c._which = lambda n: "/usr/bin/hcxpcapngtool" if n == "hcxpcapngtool" else None
+    out = c.analyze("cap-wlan0-ch6-x.pcap")
+    assert out["found"] and out["produced"] == "cap-wlan0-ch6-x.hc22000"
+    assert (c.cfg.out_dir / "cap-wlan0-ch6-x.hc22000").exists()
+    assert [
+        f["kind"] for f in c.status()["files"] if f["name"].endswith(".hc22000")
+    ] == ["hashes"]
+
+
+def test_analyze_reports_when_nothing_found(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    c.cfg.out_dir.mkdir(parents=True)
+    (c.cfg.out_dir / "empty.pcap").write_bytes(b"\xd4\xc3\xb2\xa1")
+    # hcxpcapngtool writes an empty output when there's nothing to extract.
+    c._run = lambda cmd, timeout: subprocess.CompletedProcess(cmd, 0, "0 PMKID\n", "")
+    c._which = lambda n: "/usr/bin/hcxpcapngtool" if n == "hcxpcapngtool" else None
+    out = c.analyze("empty.pcap")
+    assert out["found"] is False and out["produced"] is None
+    assert not (c.cfg.out_dir / "empty.hc22000").exists()
+
+
+def test_analyze_needs_hcxtools(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    c.cfg.out_dir.mkdir(parents=True)
+    (c.cfg.out_dir / "a.pcap").write_bytes(b"x")
+    with pytest.raises(HelperError) as e:
+        c.analyze("a.pcap")
+    assert e.value.code == "failed" and "hcxtools" in e.value.message
+
+
+def test_analyze_rejects_non_capture_and_download_allows_hashes(
+    ctl: tuple[CaptureController, FakeWifi, FakeSystemd],
+) -> None:
+    c, _wifi, _fake = ctl
+    with pytest.raises(HelperError):
+        c.analyze("something.hc22000")  # not a raw capture
+    c.cfg.out_dir.mkdir(parents=True)
+    (c.cfg.out_dir / "x.hc22000").write_text("WPA*02")
+    assert c.file_path("x.hc22000").name == "x.hc22000"

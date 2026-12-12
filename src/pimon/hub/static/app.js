@@ -3996,11 +3996,17 @@ function capMonitorRadios() {
 
 async function captureCall(node, what, body) {
   cap.busy = true;
-  setCapResult("pending", what === "start" ? "Taking over the adapter and starting the capture…" : what === "stop" ? "Stopping the capture and releasing the adapter…" : "Working…");
+  const pending = { start: "Taking over the adapter and starting the capture…", stop: "Stopping the capture and releasing the adapter…", analyze: `Analysing ${body?.name} for handshakes…`, delete: "Deleting…" };
+  setCapResult("pending", pending[what] || "Working…");
   try {
     const r = await apiSend("POST", `/api/nodes/${enc(node)}/capture/${what}`, body);
     const notes = r?.notes?.length ? ` ${r.notes.join(". ")}.` : "";
-    setCapResult("good", what === "start" ? "Capturing. Stop it to finish the file and hand the adapter back." : what === "stop" ? `Capture stopped; the adapter is back on its Wi-Fi roles.${notes}` : "Done.");
+    if (what === "analyze") {
+      const msg = r.found ? `Found handshake material in ${r.analyzed} → ${r.produced} (download it for hashcat).` : `No WPA handshake or PMKID found in ${r.analyzed}.`;
+      setCapResult(r.found ? "good" : "warning", msg, r.summary || undefined);
+    } else {
+      setCapResult("good", what === "start" ? "Capturing. Stop it to finish the file and hand the adapter back." : what === "stop" ? `Capture stopped; the adapter is back on its Wi-Fi roles.${notes}` : "Done.");
+    }
   } catch (err) {
     setCapResult("critical", err.message, err.detail);
   } finally {
@@ -4087,6 +4093,8 @@ function ensureCaptureLayout(node) {
   root.querySelector(".cap-files").addEventListener("click", (ev) => {
     const dl = ev.target.closest("button[data-dl]");
     if (dl) { downloadCapture(node, dl.dataset.dl, dl); return; }
+    const an = ev.target.closest("button[data-analyze]");
+    if (an) { if (!cap.busy) captureCall(node, "analyze", { name: an.dataset.analyze }); return; }
     const del = ev.target.closest("button[data-del]");
     if (!del || cap.busy) return;
     const name = del.dataset.del;
@@ -4160,12 +4168,14 @@ async function renderCapturePage(node) {
   root.querySelector(".cap-files").innerHTML = `${cur && st.running ? `<div class="info-box">${badge("warning", "Recording")} <span class="mono">${esc(cur.file)}</span> · ${esc(cur.tool)} on ${esc(cur.interface)} ch ${esc(String(cur.channel))}</div>` : ""}
     ${(st.files || []).length ? `<table class="wt-table"><tbody>${st.files.map((f) => `
       <tr>
-        <td><span class="mono">${esc(f.name)}</span></td>
+        <td><span class="mono">${esc(f.name)}</span>${f.kind === "hashes" ? ' <span class="chip">hashcat</span>' : ""}</td>
         <td class="muted">${fmtBytes(f.size)}</td>
         <td class="muted">${esc(new Date(f.mtime * 1000).toLocaleString())}</td>
-        <td class="wt-act"><button type="button" class="btn" data-dl="${esc(f.name)}">Download</button>
+        <td class="wt-act">${f.kind === "capture" && st.can_analyze ? `<button type="button" class="btn admin-only" data-analyze="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Analyze</button>` : ""}
+          <button type="button" class="btn" data-dl="${esc(f.name)}">Download</button>
           <button type="button" class="btn danger admin-only" data-del="${esc(f.name)}" ${cap.busy ? "disabled" : ""}>Delete</button></td>
-      </tr>`).join("")}</tbody></table>` : `<p class="muted">No capture files yet.</p>`}`;
+      </tr>`).join("")}</tbody></table>` : `<p class="muted">No capture files yet.</p>`}
+    ${(st.files || []).some((f) => f.kind === "capture") && !st.can_analyze ? `<p class="muted">Install <b>hcxtools</b> from the <a href="#/node/${enc(node)}/wtools">Wireless tools</a> card to extract handshakes/PMKIDs from a capture into a hashcat-ready file.</p>` : ""}`;
   pollInterval = st.running ? 3000 : 5000;
 }
 

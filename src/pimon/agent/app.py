@@ -23,7 +23,8 @@ NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
 ServiceName = Annotated[str, Path(pattern=NAME_PATTERN)]
 FileId = Annotated[str, Path(pattern=NAME_PATTERN)]
 Action = Annotated[str, Path(pattern=r"^[a-z_]{1,32}$")]
-_PCAP_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pcap$"
+_PCAP_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng|hc22000)$"
+_CAPTURE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$"
 
 
 class HelperLike(Protocol):
@@ -102,7 +103,13 @@ class CaptureStartRequest(BaseModel):
 
 
 class CaptureDeleteRequest(BaseModel):
-    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pcap$")
+    name: str = Field(
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng|hc22000)$"
+    )
+
+
+class CaptureAnalyzeRequest(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
 
 
 class DeployRequest(BaseModel):
@@ -374,6 +381,11 @@ def create_app(
     @app.post("/api/v1/capture/delete", dependencies=admin)
     def capture_delete(body: CaptureDeleteRequest) -> Any:
         return call({"op": "capture_delete", "name": body.name})
+
+    @app.post("/api/v1/capture/analyze", dependencies=admin)
+    def capture_analyze(body: CaptureAnalyzeRequest) -> Any:
+        log.info("capture: analyze %s", body.name)
+        return call({"op": "capture_analyze", "name": body.name})
 
     @app.get("/api/v1/capture/files/{name}", dependencies=admin)
     def capture_file(name: Annotated[str, Path(pattern=_PCAP_PATTERN)]) -> Any:

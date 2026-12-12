@@ -37,7 +37,12 @@ Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
 UNIT = "pimon-capture.service"
 TOOLS = ("tcpdump", "tshark")
 _RADIO_RE = re.compile(r"^[0-9a-f]{12}$")
-_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pcap$")
+# Files the card lists, downloads and deletes: raw captures and the
+# hashcat-ready hashes derived from them.
+_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng|hc22000)$")
+# Only raw captures can be analysed for handshakes.
+_CAPTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
+_EXTS = ("pcap", "pcapng", "hc22000")
 _PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
@@ -114,13 +119,17 @@ class CaptureController:
     def _files(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         with contextlib.suppress(OSError):
-            for p in sorted(
-                self.cfg.out_dir.glob("*.pcap"),
-                key=lambda q: q.stat().st_mtime,
-                reverse=True,
-            ):
+            paths = [p for ext in _EXTS for p in self.cfg.out_dir.glob(f"*.{ext}")]
+            for p in sorted(paths, key=lambda q: q.stat().st_mtime, reverse=True):
                 st = p.stat()
-                out.append({"name": p.name, "size": st.st_size, "mtime": st.st_mtime})
+                out.append(
+                    {
+                        "name": p.name,
+                        "size": st.st_size,
+                        "mtime": st.st_mtime,
+                        "kind": "hashes" if p.suffix == ".hc22000" else "capture",
+                    }
+                )
         return out
 
     def status(self) -> dict[str, Any]:
@@ -130,6 +139,7 @@ class CaptureController:
         return {
             "configured": True,
             "can_capture": any(tools.values()),
+            "can_analyze": bool(self._which("hcxpcapngtool")),
             "tools": tools,
             "running": running,
             "capture": (claim or None) if claim else None,
@@ -305,6 +315,47 @@ class CaptureController:
             raise HelperError("not_found", "no such capture file")
         path.unlink()
         return {"deleted": name}
+
+    def analyze(self, name: Any) -> dict[str, Any]:
+        """Extract WPA PMKIDs/handshakes from a saved capture into a
+        hashcat-ready .hc22000 with hcxpcapngtool. Read-only on the capture;
+        passive — no transmit. Leaves room for a live hcxdumptool source later:
+        it would just drop a .pcapng here for the same path to convert."""
+        if not isinstance(name, str) or not _CAPTURE_RE.match(name):
+            raise HelperError("invalid", "analysis needs a .pcap or .pcapng capture")
+        tool = self._which("hcxpcapngtool")
+        if not tool:
+            raise HelperError(
+                "failed",
+                "hcxtools is not installed; add it from the Wireless tools card first",
+            )
+        src = self.cfg.out_dir / name
+        if not src.is_file():
+            raise HelperError("not_found", "no such capture file")
+        stem = name.rsplit(".", 1)[0]
+        out = self.cfg.out_dir / f"{stem}.hc22000"
+        proc = self._run([tool, "-o", str(out), str(src)], 300.0)
+        summary = (proc.stdout or "") + (proc.stderr or "")
+        found = out.is_file() and out.stat().st_size > 0
+        if found:
+            with contextlib.suppress(OSError):
+                out.chmod(0o644)
+        else:
+            # hcxpcapngtool writes an empty file when there's nothing; drop it.
+            with contextlib.suppress(OSError):
+                out.unlink()
+        if proc.returncode != 0 and not found:
+            raise HelperError(
+                "failed", "hcxpcapngtool could not read that capture",
+                {"output": summary.strip()[-8000:] or "(no output)"},
+            )  # fmt: skip
+        log.info("analysed %s: hashes=%s", name, found)
+        return {
+            "analyzed": name,
+            "produced": out.name if found else None,
+            "found": found,
+            "summary": summary.strip()[-8000:],
+        }
 
     def file_path(self, name: str) -> Path:
         """The on-disk path of a capture file, validated. For the agent to
