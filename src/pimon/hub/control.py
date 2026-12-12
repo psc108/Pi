@@ -83,6 +83,10 @@ class KismetStartBody(BaseModel):
     channel: int | None = Field(default=None, ge=1, le=233)
 
 
+class WToolsBody(BaseModel):
+    tools: list[str] = Field(min_length=1, max_length=16)
+
+
 def wifi_label(body: WifiApplyBody) -> str:
     """Audit text for a Wi-Fi change: roles and networks, never passphrases."""
     parts = []
@@ -483,6 +487,22 @@ def create_router(
         return await audited(
             request, name, "kismet", "install", state, "POST", "/kismet/install", None
         )
+
+    @router.get("/nodes/{name}/wtools")
+    async def wtools_status(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/wtools")
+
+    @router.post("/nodes/{name}/wtools/{action}", dependencies=mutating)
+    async def wtools_manage(
+        request: Request, name: str, action: Literal["install", "remove"],
+        body: WToolsBody,
+    ) -> Any:  # fmt: skip
+        state = control.node(name)
+        label = f"{action} {', '.join(body.tools)}"[:200]
+        return await audited(
+            request, name, "wtools", label, state, "POST",
+            f"/wtools/{action}", {"tools": body.tools},
+        )  # fmt: skip
 
     @router.get("/nodes/{name}/os")
     async def os_status(name: str) -> Any:

@@ -872,6 +872,25 @@ capture capabilities either way). The Kismet package creates a `kismet`
 *group*, not a `kismet` user, so do not set `kismet.user: kismet` unless you
 have created that user.
 
+### Wireless tools
+
+A companion card to Kismet, **Wireless tools** (admins), installs, updates and
+removes a fixed set of capture and analysis packages on a node and shows which
+are present:
+
+- **tcpdump**, **tshark** — passive capture and packet analysis (diagnostic);
+- **aircrack-ng** — WPA/WEP analysis and offline passphrase auditing;
+- **hcxdumptool** — WPA handshake / PMKID capture;
+- **hcxtools** — convert captures to hashcat-crackable formats.
+
+These are standard Debian packages (no extra apt repo). Each tool has an
+**Install**/**Remove** button; the work runs as a transient unit
+(`pimon-wtools.service`) and the log streams into the card. The aircrack-ng and
+hcx* tools are dual-use — intended here for assessing the security of networks
+you operate. They share the AWUS adapter with Kismet through the same claim
+model, so only one of Kismet or a capture tool owns monitor mode at a time.
+Capturing and auditing with them is layered on top of this install/manage card.
+
 ### Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -924,6 +943,8 @@ dashboard hides them.
 | hub | `GET /api/images/blob/{id}` | `X-Pimon-Image-Ticket` only (used by a node's helper) |
 | agent | `GET /api/v1/kismet`, `POST /api/v1/kismet/start` (`{"radio","mode","band","channel"}`), `POST /api/v1/kismet/stop`, `POST /api/v1/kismet/install` | admin token |
 | hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install` | viewer to read; admin + `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/wtools`, `POST /api/v1/wtools/install` (`{"tools":[…]}`), `POST /api/v1/wtools/remove` | admin token |
+| hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
@@ -1015,7 +1036,9 @@ dashboard hides them.
 | `kismet.log_dir` | `/var/lib/pimon-helper/kismet/logs` | Where Kismet writes capture logs |
 | `kismet.bind` | `127.0.0.1:2501` | Where Kismet listens (loopback; the front door proxies it) |
 | `kismet.httpd_prefix` | `/kismet` | Path the front door serves Kismet under |
-| `kismet.user` | `kismet` | Unix user Kismet runs as (null = root) |
+| `kismet.user` | `null` | Unix user Kismet runs as (null = root; the package has no `kismet` user) |
+| `wtools.enabled` | `true` | Show the Wireless tools card and allow install/remove |
+| `wtools.state_dir` | `/var/lib/pimon-helper/wtools` | Job state and log for the tools installer |
 
 ## Security notes
 

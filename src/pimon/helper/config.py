@@ -263,6 +263,28 @@ class KismetConfig(BaseModel):
         return v
 
 
+class WToolsConfig(BaseModel):
+    """Wireless analysis tools ("Wireless tools" card): install/update/remove
+    aircrack-ng, tshark, hcxdumptool, hcxtools and tcpdump from the dashboard.
+
+    These are standard Debian packages (no extra apt repo). The card only adds
+    and removes them and shows what is present; capturing with them is layered
+    on top and shares the adapter with Kismet's claim model.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    state_dir: Path = Path("/var/lib/pimon-helper/wtools")
+
+    @field_validator("state_dir")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+
 class HelperConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -278,6 +300,7 @@ class HelperConfig(BaseModel):
     imaging: ImagingConfig = Field(default_factory=ImagingConfig)
     wifi: WifiConfig = Field(default_factory=WifiConfig)
     kismet: KismetConfig = Field(default_factory=KismetConfig)
+    wtools: WToolsConfig = Field(default_factory=WToolsConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

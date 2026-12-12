@@ -76,3 +76,9 @@ services:
 #   bind: 127.0.0.1:2501
 #   httpd_prefix: /kismet
 #   user: null              # run as root (default); or a user that exists
+
+# Wireless tools card: install/update/remove capture & analysis packages
+# (tcpdump, tshark, aircrack-ng, hcxdumptool, hcxtools) from the dashboard.
+# wtools:
+#   enabled: true
+#   state_dir: /var/lib/pimon-helper/wtools

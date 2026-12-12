@@ -155,6 +155,7 @@ function route() {
   const wm = hash.match(/^#\/node\/([^/]+)\/image$/);
   const fm = hash.match(/^#\/node\/([^/]+)\/wifi$/);
   const km_ = hash.match(/^#\/node\/([^/]+)\/kismet$/);
+  const tm = hash.match(/^#\/node\/([^/]+)\/wtools$/);
   const cm = hash === "#/cluster";
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
@@ -164,6 +165,7 @@ function route() {
           : wm ? { kind: "image", name: decodeURIComponent(wm[1]) }
           : fm ? { kind: "wifi", name: decodeURIComponent(fm[1]) }
           : km_ ? { kind: "kismet", name: decodeURIComponent(km_[1]) }
+          : tm ? { kind: "wtools", name: decodeURIComponent(tm[1]) }
           : hash === "#/images" ? { kind: "images" }
           : cm ? { kind: "cluster" }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
@@ -189,6 +191,7 @@ async function tick() {
     else if (current.kind === "image") await renderWritePage(current.name);
     else if (current.kind === "wifi") await renderWifiPage(current.name);
     else if (current.kind === "kismet") await renderKismetPage(current.name);
+    else if (current.kind === "wtools") await renderWToolsPage(current.name);
     else if (current.kind === "images") await renderImagesPage();
     else if (current.kind === "cluster") await renderClusterPage();
     else await renderNode(current.name);
@@ -1253,9 +1256,9 @@ async function renderServiceCards(node) {
   };
   const admin = isAdmin();
   try {
-    const [list, os, stressSt, imageSt, deploy, wifiSt, kismetSt] = await Promise.all([
+    const [list, os, stressSt, imageSt, deploy, wifiSt, kismetSt, wtoolsSt] = await Promise.all([
       fetchCard("services", "services"),
-      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy"), fetchCard("wifi", "wifi"), fetchCard("kismet", "kismet")] : []),
+      ...(admin ? [fetchCard("os", "os"), fetchCard("stress", "stress"), fetchCard("image", "image"), fetchCard("deploy", "deploy"), fetchCard("wifi", "wifi"), fetchCard("kismet", "kismet"), fetchCard("wtools", "wtools")] : []),
     ]);
     if (current?.kind !== "node" || current.name !== node) return;
     const cards = (list.st?.services || []).map((s) => serviceCard(node, s));
@@ -1272,6 +1275,7 @@ async function renderServiceCards(node) {
       add(deploy, updatesCard, "pimon updates", "updates");
       add(wifiSt, wifiCard, "Wi-Fi", "wifi");
       add(kismetSt, kismetCard, "Kismet", "kismet");
+      add(wtoolsSt, wtoolsCard, "Wireless tools", "wtools");
     }
     const listNote = !list.err ? "" : list.st
       ? `<div class="muted">Couldn't refresh the services just now (${esc(list.err.message)}); showing the last status.</div>`
@@ -3836,6 +3840,128 @@ async function renderKismetPage(node) {
   } else {
     wrap.innerHTML = "";
   }
+}
+
+// ---------------------------------------------------------------- Wireless tools
+
+const wt = { node: null, status: null, fetched: 0, busy: false };
+
+function wtoolsState(st) {
+  if (!st.configured) return ["offline", "Off"];
+  const n = (st.tools || []).filter((t) => t.installed).length;
+  const total = (st.tools || []).length;
+  if (st.job?.running) return ["warning", "Working…"];
+  if (n === 0) return ["offline", "None installed"];
+  if (n === total) return ["good", "All installed"];
+  return ["good", `${n}/${total} installed`];
+}
+
+function wtoolsCard(node, st) {
+  const [kind, label] = wtoolsState(st);
+  const n = (st.tools || []).filter((t) => t.installed).length;
+  return `<a class="card svc-card" href="#/node/${enc(node)}/wtools">
+    <div class="card-head"><span class="name">Wireless tools</span><span class="muted">capture &amp; analysis</span></div>
+    <div class="svc-card-row">${badge(kind, label)}<span class="muted">${n} present</span></div>
+    <div class="svc-card-foot muted"><span>tcpdump · tshark · aircrack-ng · hcx*</span><span class="go">Manage →</span></div>
+  </a>`;
+}
+
+async function wtoolsCall(node, action, tools) {
+  wt.busy = true;
+  setWtResult("pending", `Starting ${action} of ${tools.join(", ")}…`);
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/wtools/${action}`, { tools });
+    setWtResult("pending", `Running ${action} of ${tools.join(", ")}. The log below updates as it runs.`);
+  } catch (err) {
+    setWtResult("critical", err.message, err.detail);
+  } finally {
+    wt.busy = false;
+    wt.fetched = 0;
+    clearTimeout(pollTimer);
+    tick();
+  }
+}
+
+function setWtResult(kind, msg, extra) {
+  const el = $("#wt-root .wt-result");
+  if (!el) return;
+  el.className = `svc-result wt-result ${kind}`;
+  el.innerHTML = esc(msg) + (extra ? `<pre class="mono out">${esc(typeof extra === "string" ? extra : JSON.stringify(extra, null, 1))}</pre>` : "");
+}
+
+function ensureWToolsLayout(node) {
+  if ($("#wt-root")?.dataset.node === node) return;
+  view.innerHTML = `<div id="wt-root" data-node="${esc(node)}">
+    <section class="panel wide">
+      <div class="svc-head"><h2>Wireless tools</h2><span class="wt-status"></span></div>
+      <p class="muted">Capture and analysis packages for the AWUS adapter on ${esc(node)}. They share the radio with Kismet — only one can own monitor mode at a time. The dual-use tools (aircrack-ng, hcx*) are for assessing networks you operate.</p>
+      <div class="wt-confirm"></div>
+      <div class="svc-result wt-result" role="status" aria-live="polite"></div>
+      <div class="wt-notes"></div>
+      <div class="wt-list"></div>
+      <div class="wt-job"></div>
+    </section>
+  </div>`;
+  Object.assign(wt, { node, status: null, fetched: 0, busy: false });
+  const root = $("#wt-root");
+  root.querySelector(".wt-list").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-act]");
+    if (!btn || wt.busy) return;
+    const key = btn.dataset.tool;
+    const action = btn.dataset.act;
+    const tool = (wt.status?.tools || []).find((t) => t.key === key);
+    if (!tool) return;
+    if (action === "remove") {
+      askConfirm(root.querySelector(".wt-confirm"), {
+        title: `Remove ${tool.label} from ${node}?`,
+        body: `Runs <span class="mono">apt-get remove ${esc(tool.package)}</span>.`,
+        action: "Remove", danger: true,
+      }, () => wtoolsCall(node, "remove", [key]));
+    } else {
+      askConfirm(root.querySelector(".wt-confirm"), {
+        title: `Install ${tool.label} on ${node}?`,
+        body: `Runs <span class="mono">apt-get install ${esc(tool.package)}</span> over the internet.${tool.dual_use ? " This is a dual-use tool, for networks you operate." : ""}`,
+        action: "Install",
+      }, () => wtoolsCall(node, "install", [key]));
+    }
+  });
+}
+
+async function renderWToolsPage(node) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/node/${enc(node)}">${esc(node)}</a> / Wireless tools`);
+  ensureWToolsLayout(node);
+  const working = wt.status?.job?.running;
+  if (wt.status && !working && Date.now() - wt.fetched < 8000) return;
+  const st = await apiSend("GET", `/api/nodes/${enc(node)}/wtools`);
+  if (wt.node !== node) return;
+  wt.status = st;
+  wt.fetched = Date.now();
+  const root = $("#wt-root");
+  const [kind, label] = wtoolsState(st);
+  root.querySelector(".wt-status").innerHTML = badge(kind, label);
+  root.querySelector(".wt-notes").innerHTML = st.can_manage
+    ? ""
+    : `<div class="warn-box"><span class="mono">apt-get</span> isn't available on ${esc(node)}, so these can't be managed from here.</div>`;
+
+  const busy = st.job?.running || wt.busy;
+  root.querySelector(".wt-list").innerHTML = `<table class="wt-table"><tbody>${(st.tools || []).map((t) => `
+    <tr>
+      <td>${badge(t.installed ? "good" : "offline", t.installed ? "Installed" : "Absent")}</td>
+      <td><b>${esc(t.label)}</b>${t.dual_use ? ' <span class="chip">dual-use</span>' : ""}<div class="muted">${esc(t.description)}</div>${t.installed && t.version ? `<div class="muted mono">${esc(t.version)}</div>` : ""}</td>
+      <td class="wt-act">${st.can_manage ? (t.installed
+        ? `<button type="button" class="btn danger" data-act="remove" data-tool="${esc(t.key)}" ${busy ? "disabled" : ""}>Remove</button>`
+        : `<button type="button" class="btn primary" data-act="install" data-tool="${esc(t.key)}" ${busy ? "disabled" : ""}>Install</button>`) : ""}</td>
+    </tr>`).join("")}</tbody></table>`;
+
+  const job = st.job;
+  root.querySelector(".wt-job").innerHTML = job && (job.running || job.log)
+    ? `<div class="${job.status === "failed" && !job.running ? "error-box" : job.running ? "info-box" : "ok-box"}">
+        ${job.running ? badge("warning", "Working") + ` ${esc(job.action)} ${esc((job.tools || []).join(", "))} · ${esc(job.step || "")}`
+          : job.status === "failed" ? badge("critical", "Failed") + ` ${esc(job.error || "")}` : badge("good", "Done")}
+        ${job.log ? `<details ${job.running || job.status === "failed" ? "open" : ""}><summary>Log</summary><pre class="mono out">${esc(job.log)}</pre></details>` : ""}
+      </div>`
+    : "";
+  if (job?.running) pollInterval = 3000;
 }
 
 loadMe().finally(route);

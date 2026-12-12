@@ -88,6 +88,10 @@ class KismetStartRequest(BaseModel):
     channel: int | None = Field(default=None, ge=1, le=233)
 
 
+class WToolsRequest(BaseModel):
+    tools: list[str] = Field(min_length=1, max_length=16)
+
+
 class DeployRequest(BaseModel):
     target_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
@@ -325,6 +329,20 @@ def create_app(
     def kismet_install() -> Any:
         log.info("kismet: install requested")
         return call({"op": "kismet_install"})
+
+    @app.get("/api/v1/wtools", dependencies=admin)
+    def wtools_status() -> Any:
+        return call({"op": "wtools_status"})
+
+    @app.post("/api/v1/wtools/install", dependencies=admin)
+    def wtools_install(body: WToolsRequest) -> Any:
+        log.info("wtools: install %s requested", ",".join(body.tools))
+        return call({"op": "wtools_install", "tools": body.tools})
+
+    @app.post("/api/v1/wtools/remove", dependencies=admin)
+    def wtools_remove(body: WToolsRequest) -> Any:
+        log.info("wtools: remove %s requested", ",".join(body.tools))
+        return call({"op": "wtools_remove", "tools": body.tools})
 
     @app.get("/api/v1/os", dependencies=admin)
     def os_status() -> Any:

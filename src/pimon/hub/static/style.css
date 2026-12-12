@@ -355,3 +355,11 @@ body.role-operator #wf-root .admin-only, body.role-viewer #wf-root .admin-only {
 .km-frame-wrap:empty { display: none; }
 .km-frame { width: 100%; height: 72vh; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-0); }
 body.role-operator #km-root .admin-only, body.role-viewer #km-root .admin-only { display: none; }
+
+/* Wireless tools card */
+.wt-table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+.wt-table td { padding: 10px 12px; border-top: 1px solid var(--border); vertical-align: top; }
+.wt-table tr:first-child td { border-top: none; }
+.wt-act { text-align: right; white-space: nowrap; }
+.chip { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); vertical-align: middle; }
+.wt-job, .wt-notes { margin-top: 12px; }

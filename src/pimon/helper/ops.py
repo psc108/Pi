@@ -24,6 +24,7 @@ from pimon.helper.osupdate import OsUpdater
 from pimon.helper.protocol import HelperError
 from pimon.helper.stress import StressTester
 from pimon.helper.wifi import Wifi
+from pimon.helper.wtools import WToolsController
 
 log = logging.getLogger(__name__)
 
@@ -139,6 +140,7 @@ class Helper:
         imaging: ImageWriter | None = None,
         wifi: Wifi | None = None,
         kismet: KismetController | None = None,
+        wtools: WToolsController | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -164,6 +166,9 @@ class Helper:
         # The Wi-Fi card leaves a radio Kismet has claimed alone.
         if wifi is not None and kismet is not None:
             wifi.capture_claim = kismet.claimed_radio
+        if wtools is None and cfg.wtools.enabled:
+            wtools = WToolsController(cfg.wtools, runner, config_path)
+        self.wtools = wtools
 
     # ------------------------------------------------------------ dispatch
 
@@ -200,6 +205,9 @@ class Helper:
                 "kismet_start": self._op_kismet_start,
                 "kismet_stop": self._op_kismet_stop,
                 "kismet_install": self._op_kismet_install,
+                "wtools_status": self._op_wtools_status,
+                "wtools_install": self._op_wtools_install,
+                "wtools_remove": self._op_wtools_remove,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -632,6 +640,28 @@ class Helper:
         kismet = self._kismet()
         with self._lock():
             return kismet.install()
+
+    # ------------------------------------------------------------ wireless tools
+
+    def _wtools(self) -> WToolsController:
+        if self.wtools is None:
+            raise HelperError("forbidden", "wireless tools are disabled in helper.yaml")
+        return self.wtools
+
+    def _op_wtools_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self.wtools is None:
+            raise HelperError("forbidden", "wireless tools are disabled in helper.yaml")
+        return self.wtools.status()
+
+    def _op_wtools_install(self, request: dict[str, Any]) -> dict[str, Any]:
+        wtools = self._wtools()
+        with self._lock():
+            return wtools.install(request.get("tools"))
+
+    def _op_wtools_remove(self, request: dict[str, Any]) -> dict[str, Any]:
+        wtools = self._wtools()
+        with self._lock():
+            return wtools.remove(request.get("tools"))
 
     # ------------------------------------------------------------ write path
 
