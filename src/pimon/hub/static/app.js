@@ -5425,7 +5425,7 @@ function fwProto(p) {
 function fwPort(p) { return (p === "" || p == null || p === "-1" || p === "0") ? "" : `:${p}`; }
 function fwMatch(r) {
   const left = [r.src_iface_name || r.SourceInterface, r.SourceIP].filter(Boolean).join(" ");
-  const right = [r.dst_iface_name || r.DestInterface, r.DestIP].filter(Boolean).join(" ") + fwPort(r.DestPort);
+  const right = [r.dst_iface_name || r.DestInterface, r.DestIP, fwPort(r.DestPort)].filter(Boolean).join(" ");
   if (!left && !right) return "any";
   return `${left || "*"} → ${right || "*"}`;
 }
