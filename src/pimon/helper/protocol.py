@@ -51,6 +51,7 @@ READ_ONLY_OPS = frozenset(
         "router_portmappings",
         "router_firewall",
         "router_backup_list",
+        "router_blocks",
         "capture_keys_list",
     }
 )

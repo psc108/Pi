@@ -5270,6 +5270,7 @@ function ensureRouterLayout(node) {
   root.querySelector(".rtr-reboot").addEventListener("click", () => routerReboot(node));
   root.querySelector(".rtr-wifi").addEventListener("click", (ev) => routerWifiClick(node, ev));
   root.querySelector(".rtr-pf").addEventListener("click", (ev) => routerPfClick(node, ev));
+  root.querySelector(".rtr-clients").addEventListener("click", (ev) => routerClientsClick(node, ev));
   root.querySelector(".rtr-firewall").addEventListener("click", (ev) => routerFwClick(node, ev));
   root.querySelector(".rtr-backups").addEventListener("click", (ev) => routerBackupsClick(node, ev));
 }
@@ -5373,12 +5374,24 @@ function renderRouterWifi(root) {
 function renderRouterClients(root) {
   const c = rtr.clients;
   if (!c) { root.querySelector(".rtr-clients").innerHTML = ""; return; }
-  const rows = (c.clients || []).map((h) =>
-    `<tr class="${h.active ? "" : "muted"}"><td>${esc(h.hostname)}</td><td class="mono">${esc(h.mac)}</td>
-      <td class="mono">${esc(h.ip || "")}</td><td>${badge(h.active ? "good" : "offline", h.active ? "active" : "idle")}</td>
-      <td class="muted">${esc(h.interface || "")}</td></tr>`).join("");
-  root.querySelector(".rtr-clients").innerHTML = `<h3>Connected devices <span class="muted">(${c.count || 0})</span></h3>
-    ${rows ? `<table class="wt-table"><thead><tr><th>Name</th><th>MAC</th><th>IP</th><th></th><th>Via</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No devices reported.</p>`}`;
+  const admin = isAdmin();
+  const rows = (c.clients || []).map((h) => {
+    const act = admin
+      ? `<td class="wt-act"><button type="button" class="btn ${h.blocked ? "" : "danger"}" data-block="${esc(h.mac)}" data-on="${h.blocked ? 0 : 1}">${h.blocked ? "Unblock" : "Block"}</button></td>`
+      : "";
+    return `<tr class="${h.active ? "" : "muted"}${h.blocked ? " rtr-blocked" : ""}">
+      <td>${esc(h.hostname)}${h.blocked ? ` ${badge("critical", "blocked")}` : ""}</td>
+      <td class="mono">${esc(h.mac)}</td>
+      <td class="mono">${esc(h.ip || "")}</td>
+      <td>${badge(h.active ? "good" : "offline", h.active ? "active" : "idle")}</td>
+      <td class="muted">${esc(h.interface || "")}</td>${act}</tr>`;
+  }).join("");
+  const reapply = admin ? `<button type="button" class="btn rtr-reapply" title="Refresh the block rules against each device's current IP (after a DHCP or privacy-address change)">Re-apply blocks</button>` : "";
+  root.querySelector(".rtr-clients").innerHTML = `<h3>Connected devices <span class="muted">(${c.count || 0}${c.blocked_count ? `, ${c.blocked_count} blocked` : ""})</span> ${reapply}</h3>
+    <div class="rtr-confirm-cl"></div>
+    ${rows ? `<table class="wt-table"><thead><tr><th>Name</th><th>MAC</th><th>IP</th><th></th><th>Via</th>${admin ? "<th></th>" : ""}</tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No devices reported.</p>`}`;
+  const re = root.querySelector(".rtr-reapply");
+  if (re) re.addEventListener("click", () => routerReapply(root.dataset.node || rtr.node));
 }
 
 function renderRouterPf(root) {
@@ -5574,6 +5587,26 @@ function routerPfAdd(node) {
     setRtrResult("warning", "External port, internal IP and internal port are required."); return;
   }
   routerDo(node, "/router/portmapping", body, "Adding the port forward…");
+}
+
+// -- blocking --------------------------------------------------------------
+function routerClientsClick(node, ev) {
+  const b = ev.target.closest("button[data-block]");
+  if (!b) return;
+  const mac = b.dataset.block;
+  if (b.dataset.on === "1") {
+    askConfirm($("#rtr-root .rtr-confirm-cl"), {
+      title: "Block this device's internet?",
+      body: `<span class="mono">${esc(mac)}</span> will be dropped at the router (LAN→WAN) on its current IPv4 and IPv6 addresses, and its IPv4 pinned so the block holds across DHCP renewals. It can still reach the local network.`,
+      action: "Block device", danger: true,
+    }, () => routerDo(node, "/router/block", { mac }, "Blocking the device…"));
+  } else {
+    routerDo(node, "/router/unblock", { mac }, "Unblocking the device…");
+  }
+}
+
+function routerReapply(node) {
+  routerDo(node, "/router/reconcile", null, "Re-applying device blocks…");
 }
 
 // -- firewall --------------------------------------------------------------

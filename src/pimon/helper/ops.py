@@ -272,6 +272,10 @@ class Helper:
                 "router_backup_list": self._op_router_backup_list,
                 "router_backup_create": self._op_router_backup_create,
                 "router_backup_restore_fw": self._op_router_backup_restore_fw,
+                "router_blocks": self._op_router_blocks,
+                "router_block": self._op_router_block,
+                "router_unblock": self._op_router_unblock,
+                "router_reconcile": self._op_router_reconcile,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -940,6 +944,24 @@ class Helper:
             return router.backup_restore_firewall(
                 str(request.get("file") or ""), bool(request.get("apply"))
             )
+
+    def _op_router_blocks(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._router().blocks_list()
+
+    def _op_router_block(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.block_client(str(request.get("mac") or ""))
+
+    def _op_router_unblock(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.unblock_client(str(request.get("mac") or ""))
+
+    def _op_router_reconcile(self, _: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.reconcile()
 
     # ------------------------------------------------------------ write path
 

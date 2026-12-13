@@ -11,7 +11,7 @@ import pytest
 
 from pimon.helper.config import RouterConfig
 from pimon.helper.protocol import HelperError
-from pimon.helper.router import RouterController
+from pimon.helper.router import DHCP_RESV, FW_RULE_TABLE, RouterController
 
 
 @pytest.fixture
@@ -372,3 +372,114 @@ def test_backup_restore_firewall_apply(connected: RouterController) -> None:
 def test_backup_restore_rejects_bad_filename(connected: RouterController) -> None:
     with pytest.raises(HelperError):
         connected.backup_restore_firewall("../etc/passwd", apply=False)
+
+
+# --------------------------------------------------------------- blocking
+_IFACES = {
+    "Device.IP.Interface.1.Name": "lan",
+    "Device.IP.Interface.2.Name": "wan",
+}
+
+
+def test_block_client_adds_drop_rules_and_pins_reservation(
+    connected: RouterController,
+) -> None:
+    FakeUsp.flat = {
+        **_IFACES,
+        "Device.Hosts.Host.1.PhysAddress": "AA:BB:CC:DD:EE:FF",
+        "Device.Hosts.Host.1.IPAddress": "192.168.1.50",
+        "Device.Hosts.Host.1.IPv6Address.1.IPAddress": "2001:db8::5",
+        "Device.Hosts.Host.1.IPv6Address.2.IPAddress": "fe80::5",  # link-local: skipped
+    }
+    out = connected.block_client("aa:bb:cc:dd:ee:ff")
+    assert out["blocked"] == 1 and out["added"] == 2  # v4 + one global v6
+    rule_adds = [c for c in FakeUsp.calls if c[0] == "add" and c[1] == FW_RULE_TABLE]
+    assert {c[2]["SourceIP"] for c in rule_adds} == {"192.168.1.50", "2001:db8::5"}
+    assert all(c[2]["Target"] == "Drop" for c in rule_adds)
+    assert all(
+        c[2]["Description"] == "pimon-block:AA:BB:CC:DD:EE:FF" for c in rule_adds
+    )
+    # IPv4 pinned via a DHCP reservation so the block holds across renewals.
+    resv = [c for c in FakeUsp.calls if c[0] == "add" and c[1] == DHCP_RESV]
+    assert resv and resv[0][2]["Chaddr"] == "AA:BB:CC:DD:EE:FF"
+    assert resv[0][2]["Yiaddr"] == "192.168.1.50"
+    # Block store is 0600 and records the MAC.
+    path = connected.cfg.state_dir / "blocks.json"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert "AA:BB:CC:DD:EE:FF" in json.loads(path.read_text())["blocked"]
+
+
+def test_block_rejects_bad_mac(connected: RouterController) -> None:
+    with pytest.raises(HelperError):
+        connected.block_client("not-a-mac")
+
+
+def test_unblock_removes_rules_and_reservation(connected: RouterController) -> None:
+    connected._write_blocks(
+        {"AA:BB:CC:DD:EE:FF"}, {"AA:BB:CC:DD:EE:FF": "192.168.1.50"}
+    )
+    FakeUsp.flat = {
+        **_IFACES,  # device now idle / absent from Hosts
+        "Device.Firewall.Chain.1.Rule.7.Description": "pimon-block:AA:BB:CC:DD:EE:FF",
+        "Device.Firewall.Chain.1.Rule.7.SourceIP": "192.168.1.50",
+        "Device.DHCPv4.Server.Pool.1.StaticAddress.4.Chaddr": "AA:BB:CC:DD:EE:FF",
+        "Device.DHCPv4.Server.Pool.1.StaticAddress.4.Yiaddr": "192.168.1.50",
+    }
+    FakeUsp.calls = []
+    out = connected.unblock_client("aa:bb:cc:dd:ee:ff")
+    assert out["blocked"] == 0 and out["removed"] == 1
+    assert ("delete", ("Device.Firewall.Chain.1.Rule.7.",)) in FakeUsp.calls
+    assert (
+        "delete",
+        ("Device.DHCPv4.Server.Pool.1.StaticAddress.4.",),
+    ) in FakeUsp.calls
+    stored = json.loads((connected.cfg.state_dir / "blocks.json").read_text())
+    assert "AA:BB:CC:DD:EE:FF" not in stored["blocked"]
+    assert stored["reservations"] == {}
+
+
+def test_block_does_not_duplicate_existing_rule(connected: RouterController) -> None:
+    connected._write_blocks({"AA:BB:CC:DD:EE:FF"}, {})
+    FakeUsp.flat = {
+        **_IFACES,
+        "Device.Hosts.Host.1.PhysAddress": "AA:BB:CC:DD:EE:FF",
+        "Device.Hosts.Host.1.IPAddress": "192.168.1.50",
+        # the Drop rule for that address is already present
+        "Device.Firewall.Chain.1.Rule.7.Description": "pimon-block:AA:BB:CC:DD:EE:FF",
+        "Device.Firewall.Chain.1.Rule.7.SourceIP": "192.168.1.50",
+    }
+    FakeUsp.calls = []
+    out = connected.reconcile()
+    assert out["added"] == 0 and out["removed"] == 0
+    assert not [c for c in FakeUsp.calls if c[0] == "add" and c[1] == FW_RULE_TABLE]
+
+
+def test_reconcile_reports_unresolved(connected: RouterController) -> None:
+    connected._write_blocks({"AA:BB:CC:DD:EE:FF"}, {})
+    FakeUsp.flat = dict(_IFACES)  # MAC is not among the current Hosts
+    out = connected.reconcile()
+    assert out["added"] == 0
+    assert out["unresolved"] == ["AA:BB:CC:DD:EE:FF"]
+
+
+def test_reconcile_needs_lan_and_wan(connected: RouterController) -> None:
+    connected._write_blocks({"AA:BB:CC:DD:EE:FF"}, {})
+    FakeUsp.flat = {"Device.IP.Interface.1.Name": "lan"}  # no wan/lte
+    with pytest.raises(HelperError):
+        connected.reconcile()
+
+
+def test_clients_marks_blocked(connected: RouterController) -> None:
+    connected._write_blocks({"AA:BB:CC:DD:EE:FF"}, {})
+    FakeUsp.flat = {
+        "Device.Hosts.Host.1.PhysAddress": "AA:BB:CC:DD:EE:FF",
+        "Device.Hosts.Host.1.Active": "1",
+        "Device.Hosts.Host.2.PhysAddress": "11:22:33:44:55:66",
+        "Device.Hosts.Host.2.Active": "1",
+    }
+    cl = connected.clients()
+    by = {h["mac"]: h for h in cl["clients"]}
+    assert by["AA:BB:CC:DD:EE:FF"]["blocked"] is True
+    assert by["11:22:33:44:55:66"]["blocked"] is False
+    assert cl["blocked_count"] == 1
+    assert connected.blocks_list()["blocked"] == ["AA:BB:CC:DD:EE:FF"]

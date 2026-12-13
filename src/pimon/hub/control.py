@@ -197,6 +197,10 @@ class RouterBackupRestoreBody(BaseModel):
     apply: bool = False
 
 
+class RouterMacBody(BaseModel):
+    mac: str = Field(min_length=12, max_length=17)
+
+
 class CaptureInspectBody(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -961,6 +965,34 @@ def create_router(
             request, name, "router",
             f"{verb} firewall restore from {body.file}", state,
             "POST", "/router/backups/restore-firewall", body.model_dump(),
+        )  # fmt: skip
+
+    @router.get("/nodes/{name}/router/blocks")
+    async def router_blocks(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/router/blocks")
+
+    @router.post("/nodes/{name}/router/block", dependencies=mutating)
+    async def router_block(request: Request, name: str, body: RouterMacBody) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router", f"block device {body.mac}", state,
+            "POST", "/router/block", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/unblock", dependencies=mutating)
+    async def router_unblock(request: Request, name: str, body: RouterMacBody) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router", f"unblock device {body.mac}", state,
+            "POST", "/router/unblock", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/reconcile", dependencies=mutating)
+    async def router_reconcile(request: Request, name: str) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router", "re-apply device blocks", state,
+            "POST", "/router/reconcile", None,
         )  # fmt: skip
 
     @router.get("/nodes/{name}/capture/keys")

@@ -206,6 +206,10 @@ class RouterBackupRestoreRequest(BaseModel):
     apply: bool = False
 
 
+class RouterMacRequest(BaseModel):
+    mac: str = Field(min_length=12, max_length=17)
+
+
 class CaptureInspectRequest(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -633,6 +637,22 @@ def create_app(
         return call(
             {"op": "router_backup_restore_fw", "file": body.file, "apply": body.apply}
         )
+
+    @app.get("/api/v1/router/blocks", dependencies=admin)
+    def router_blocks() -> Any:
+        return call({"op": "router_blocks"})
+
+    @app.post("/api/v1/router/block", dependencies=admin)
+    def router_block(body: RouterMacRequest) -> Any:
+        return call({"op": "router_block", "mac": body.mac})
+
+    @app.post("/api/v1/router/unblock", dependencies=admin)
+    def router_unblock(body: RouterMacRequest) -> Any:
+        return call({"op": "router_unblock", "mac": body.mac})
+
+    @app.post("/api/v1/router/reconcile", dependencies=admin)
+    def router_reconcile() -> Any:
+        return call({"op": "router_reconcile"})
 
     @app.get("/api/v1/capture/keys", dependencies=admin)
     def capture_keys() -> Any:

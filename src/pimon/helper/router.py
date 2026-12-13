@@ -35,6 +35,11 @@ IP_INTERFACE = "Device.IP.Interface."
 FW = "Device.Firewall."
 FW_SYNFLOOD = "Device.Firewall.X_BT-COM_DoS.Synflood."
 FW_PORTCLAMP = "Device.Firewall.X_BT-COM_PortClamping."
+# Per-device internet blocks are Drop rules in the forwarding chain (Chain 1 on
+# BT/EE hubs), tagged pimon-block:<MAC>.
+FW_BLOCK_CHAIN = 1
+FW_RULE_TABLE = f"Device.Firewall.Chain.{FW_BLOCK_CHAIN}.Rule."
+DHCP_RESV = "Device.DHCPv4.Server.Pool.1.StaticAddress."
 CMD_REBOOT = "Device.Reboot()"
 
 # Config subtrees captured in a snapshot (settings + a little context).
@@ -84,6 +89,7 @@ _TAG_CUSTOM = "pimon:"
 _LEGACY_BLOCK = "HS-block:"
 _LEGACY_CUSTOM = "HS:"
 _BACKUP_RE = re.compile(r"^hub-\d{8}-\d{6}\.json$")
+_MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 
 _SCOPES = ("admin", "open")
 _PROTOCOLS = ("TCP", "UDP")
@@ -215,6 +221,102 @@ def _rule_managed(desc: str) -> bool:
 
 def _rule_sig(d: dict[str, str]) -> tuple:
     return tuple(d.get(f, "") for f in _RULE_SIG_FIELDS)
+
+
+def _norm_mac(mac: str) -> str:
+    m = (mac or "").strip().upper().replace("-", ":")
+    if not _MAC_RE.match(m):
+        raise HelperError("invalid", "not a MAC address (expected aa:bb:cc:dd:ee:ff)")
+    return m
+
+
+def _find_iface(flat: dict[str, str], name: str) -> int | None:
+    """Index of the Device.IP.Interface.<i> whose Name == name (e.g. lan/wan)."""
+    for idx, d in _group_by_instance(flat, IP_INTERFACE).items():
+        if d.get("Name") == name:
+            return idx
+    return None
+
+
+def _host_addresses(client) -> dict[str, dict[str, list[str]]]:
+    """MAC -> {'v4': [...], 'v6': [global addrs...]} from the current Hosts.
+    Link-local v6 (fe80::) is skipped — only globally routable addresses are
+    worth a Drop rule."""
+    flat = client.get([HOSTS])
+    out: dict[str, dict[str, list[str]]] = {}
+    for _idx, d in _group_by_instance(flat, HOSTS).items():
+        mac = _first(d, "PhysAddress", "MACAddress").upper()
+        if not mac:
+            continue
+        v4: list[str] = []
+        v6: list[str] = []
+        primary = _first(d, "IPAddress", "IPv4Address.1.IPAddress")
+        if primary and primary != "0.0.0.0":
+            v4.append(primary)
+        for k, v in d.items():
+            if not v or v == "0.0.0.0":
+                continue
+            if re.match(r"IPv4Address\.\d+\.IPAddress$", k) and v not in v4:
+                v4.append(v)
+            elif (
+                re.match(r"IPv6Address\.\d+\.IPAddress$", k)
+                and not v.lower().startswith("fe80")
+                and v not in v6
+            ):
+                v6.append(v)
+        out[mac] = {"v4": v4, "v6": v6}
+    return out
+
+
+def _existing_block_rules(client) -> list[tuple[int, str, str]]:
+    """Our Drop rules as (rule_index, MAC, SourceIP)."""
+    flat = client.get([FW_RULE_TABLE])
+    rules: dict[int, dict[str, str]] = {}
+    pat = re.compile(rf"{re.escape(FW_RULE_TABLE)}(\d+)\.(Description|SourceIP)$")
+    for k, v in flat.items():
+        m = pat.match(k)
+        if m:
+            rules.setdefault(int(m.group(1)), {})[m.group(2)] = v
+    out = []
+    for i, r in rules.items():
+        desc = r.get("Description", "")
+        if desc.startswith(_TAG_BLOCK):
+            out.append((i, desc[len(_TAG_BLOCK) :].upper(), r.get("SourceIP", "")))
+    return out
+
+
+def _existing_reservations(client) -> dict[str, tuple[int, str]]:
+    """MAC -> (index, ip) for every DHCP StaticAddress entry on the hub."""
+    flat = client.get([DHCP_RESV])
+    rows: dict[int, dict[str, str]] = {}
+    pat = re.compile(rf"{re.escape(DHCP_RESV)}(\d+)\.(Chaddr|Yiaddr)$")
+    for k, v in flat.items():
+        m = pat.match(k)
+        if m:
+            rows.setdefault(int(m.group(1)), {})[m.group(2)] = v
+    return {
+        r.get("Chaddr", "").upper(): (i, r.get("Yiaddr", ""))
+        for i, r in rows.items()
+        if r.get("Chaddr")
+    }
+
+
+def _add_block_rule(client, mac: str, ip: str, ver: int, lan: int, wan: int) -> None:
+    mask = f"{ip}/128" if ver == 6 else f"{ip}/32"
+    client.add(
+        FW_RULE_TABLE,
+        {
+            "Enable": "1",
+            "Order": "1",
+            "Target": "Drop",
+            "SourceInterface": f"Device.IP.Interface.{lan}",
+            "SourceIP": ip,
+            "SourceMask": mask,
+            "DestInterface": f"Device.IP.Interface.{wan}",
+            "IPVersion": str(ver),
+            "Description": f"{_TAG_BLOCK}{mac}",
+        },
+    )
 
 
 @dataclass
@@ -428,8 +530,11 @@ class RouterController:
         flat = self._call(lambda c: c.get([HOSTS]))
         hosts = [_host_view(i, d) for i, d in _group_by_instance(flat, HOSTS).items()]
         hosts = [h for h in hosts if h["mac"]]
+        blocked, _ = self._read_blocks()
+        for h in hosts:
+            h["blocked"] = h["mac"] in blocked
         hosts.sort(key=lambda h: (not h["active"], h["hostname"].lower()))
-        return {"clients": hosts, "count": len(hosts)}
+        return {"clients": hosts, "count": len(hosts), "blocked_count": len(blocked)}
 
     def wifi(self) -> dict[str, Any]:
         flat = self._call(lambda c: c.get([WIFI_RADIO, WIFI_SSID]))
@@ -841,3 +946,131 @@ class RouterController:
             elif k == "add":
                 fields = {f: v for f, v in step["rule"].items() if f in _RULE_FIELDS}
                 self.firewall_add_rule(step["chain"], fields)
+
+    # ------------------------------------------------- per-device blocking
+    # Blocking is intent-driven: a MAC is in the local block store, and
+    # reconcile() makes the hub's firewall match that intent by adding/removing
+    # Drop rules for the device's *current* addresses (refreshed each run, so
+    # DHCP changes and rotating privacy IPv6 are followed). A DHCP reservation
+    # is pinned for each blocked device so its IPv4 stays put between runs.
+    # There is no poller yet, so reconcile runs on each block/unblock and on an
+    # explicit "re-apply" — the UI offers that for after an address rotates.
+    def _blocks_path(self) -> Path:
+        return self.cfg.state_dir / "blocks.json"
+
+    def _read_blocks(self) -> tuple[set[str], dict[str, str]]:
+        try:
+            data = json.loads(self._blocks_path().read_text())
+        except (OSError, ValueError):
+            data = {}
+        blocked = {str(m).upper() for m in data.get("blocked", [])}
+        resv = {
+            str(k).upper(): str(v) for k, v in (data.get("reservations") or {}).items()
+        }
+        return blocked, resv
+
+    def _write_blocks(self, blocked: set[str], resv: dict[str, str]) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        path = self._blocks_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"blocked": sorted(blocked), "reservations": resv}, indent=2)
+        )
+        tmp.chmod(0o600)
+        tmp.replace(path)
+
+    def blocks_list(self) -> dict[str, Any]:
+        blocked, _ = self._read_blocks()
+        return {"blocked": sorted(blocked)}
+
+    def block_client(self, mac: str) -> dict[str, Any]:
+        mac = _norm_mac(mac)
+        blocked, resv = self._read_blocks()
+        blocked.add(mac)
+        self._write_blocks(blocked, resv)
+        return self.reconcile()
+
+    def unblock_client(self, mac: str) -> dict[str, Any]:
+        mac = _norm_mac(mac)
+        blocked, resv = self._read_blocks()
+        blocked.discard(mac)
+        self._write_blocks(blocked, resv)
+        return self.reconcile()
+
+    def reconcile(self) -> dict[str, Any]:
+        """Make the hub's firewall + reservations match the block store."""
+        blocked, resv = self._read_blocks()
+
+        def op(c) -> dict[str, Any]:
+            ipi = c.get([IP_INTERFACE])
+            lan = _find_iface(ipi, "lan")
+            wan = _find_iface(ipi, "wan") or _find_iface(ipi, "lte")
+            if lan is None or wan is None:
+                raise HelperError(
+                    "failed", "could not resolve the LAN/WAN interfaces on the router"
+                )
+            addrs = _host_addresses(c)
+
+            desired: set[tuple[str, str, int]] = set()
+            for mac in blocked:
+                a = addrs.get(mac, {"v4": [], "v6": []})
+                desired |= {(mac, ip, 4) for ip in a["v4"]}
+                desired |= {(mac, ip, 6) for ip in a["v6"]}
+            desired_pairs = {(mac, ip) for mac, ip, _ in desired}
+
+            existing = _existing_block_rules(c)
+            existing_pairs = {(mac, ip) for _, mac, ip in existing}
+
+            added = removed = 0
+            for mac, ip, ver in desired:
+                if (mac, ip) not in existing_pairs:
+                    _add_block_rule(c, mac, ip, ver, lan, wan)
+                    added += 1
+            for idx, mac, ip in existing:
+                if (mac, ip) not in desired_pairs:
+                    c.delete([f"{FW_RULE_TABLE}{idx}."])
+                    removed += 1
+
+            r_add, r_rem = self._reconcile_reservations(c, blocked, resv, addrs)
+            return {
+                "blocked": len(blocked),
+                "added": added,
+                "removed": removed,
+                "reservations_added": r_add,
+                "reservations_removed": r_rem,
+                "unresolved": sorted(m for m in blocked if not addrs.get(m)),
+            }
+
+        summary = self._call(op)
+        # Persist any reservation bookkeeping reconcile did.
+        self._write_blocks(blocked, resv)
+        return {"ok": True, **summary}
+
+    def _reconcile_reservations(
+        self, client, blocked: set[str], resv: dict[str, str], addrs: dict
+    ) -> tuple[int, int]:
+        """Pin a DHCP reservation for each blocked device (keeping its IPv4
+        stable) and drop reservations pimon made for devices no longer blocked.
+        Only reservations pimon created (tracked in resv) are ever removed.
+        Best-effort: a reservation failure never fails the block itself."""
+        live = _existing_reservations(client)
+        added = removed = 0
+        for mac in blocked:
+            ip = (addrs.get(mac, {}).get("v4") or [""])[0]
+            if not ip or mac in live:
+                continue  # unknown IP, or the hub already has a reservation
+            try:
+                client.add(DHCP_RESV, {"Enable": "1", "Chaddr": mac, "Yiaddr": ip})
+            except Exception:  # noqa: BLE001 - reservations are best-effort
+                continue
+            resv[mac] = ip
+            added += 1
+        for mac in list(resv):
+            if mac in blocked:
+                continue
+            if mac in live:
+                with contextlib.suppress(Exception):
+                    client.delete([f"{DHCP_RESV}{live[mac][0]}."])
+            resv.pop(mac, None)
+            removed += 1
+        return added, removed
