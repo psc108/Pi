@@ -5213,7 +5213,7 @@ async function renderCapturePage(node) {
 
 // ---------------------------------------------------------------- Router (USP)
 
-const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, activity: null, blocks: null, detailMac: null, detail: null, usageMinutes: 1440, fetched: 0, busy: false };
+const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, activity: null, blocks: null, speed: null, detailMac: null, detail: null, usageMinutes: 1440, fetched: 0, busy: false };
 
 function routerState(st) {
   if (!st || !st.configured) return ["offline", "Not set up"];
@@ -5259,13 +5259,14 @@ function ensureRouterLayout(node) {
       <div class="rtr-wifi admin-only"></div>
       <div class="rtr-clients"></div>
       <div class="rtr-schedules admin-only"></div>
+      <div class="rtr-speed admin-only"></div>
       <div class="rtr-usage admin-only"></div>
       <div class="rtr-pf admin-only"></div>
       <div class="rtr-firewall admin-only"></div>
       <div class="rtr-backups admin-only"></div>
     </section>
   </div>`;
-  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, activity: null, blocks: null, detailMac: null, detail: null, usageMinutes: rtr.usageMinutes || 1440, fetched: 0, busy: false });
+  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, activity: null, blocks: null, speed: null, detailMac: null, detail: null, usageMinutes: rtr.usageMinutes || 1440, fetched: 0, busy: false });
   const root = $("#rtr-root");
   root.querySelector(".rtr-save").addEventListener("click", () => routerSaveConfig(node));
   root.querySelector(".rtr-forget").addEventListener("click", () => routerForget(node));
@@ -5275,6 +5276,7 @@ function ensureRouterLayout(node) {
   root.querySelector(".rtr-clients").addEventListener("click", (ev) => routerClientsClick(node, ev));
   root.querySelector(".rtr-clients").addEventListener("change", (ev) => routerClientsChange(node, ev));
   root.querySelector(".rtr-schedules").addEventListener("click", (ev) => routerSchedulesClick(node, ev));
+  root.querySelector(".rtr-speed").addEventListener("click", (ev) => routerSpeedClick(node, ev));
   root.querySelector(".rtr-firewall").addEventListener("click", (ev) => routerFwClick(node, ev));
   root.querySelector(".rtr-backups").addEventListener("click", (ev) => routerBackupsClick(node, ev));
 }
@@ -5306,15 +5308,16 @@ async function renderRouterPage(node) {
       apiGet(`/api/nodes/${enc(node)}/router/backups`).catch(() => null),
       apiGet(`/api/nodes/${enc(node)}/router/usage?minutes=${rtr.usageMinutes}`).catch(() => null),
     ]);
-    const [activity, blocks] = await Promise.all([
+    const [activity, blocks, speed] = await Promise.all([
       apiGet(`/api/nodes/${enc(node)}/router/activity?minutes=${rtr.usageMinutes}`).catch(() => null),
       apiGet(`/api/nodes/${enc(node)}/router/blocks`).catch(() => null),
+      apiGet(`/api/nodes/${enc(node)}/router/speedtests?limit=20`).catch(() => null),
     ]);
     if (rtr.node !== node) return;
     rtr.wifi = wifi; rtr.clients = clients; rtr.pf = pf;
-    rtr.firewall = firewall; rtr.backups = backups; rtr.usage = usage; rtr.activity = activity; rtr.blocks = blocks;
+    rtr.firewall = firewall; rtr.backups = backups; rtr.usage = usage; rtr.activity = activity; rtr.blocks = blocks; rtr.speed = speed;
   } else {
-    rtr.wifi = rtr.clients = rtr.pf = rtr.firewall = rtr.backups = rtr.usage = rtr.activity = rtr.blocks = null;
+    rtr.wifi = rtr.clients = rtr.pf = rtr.firewall = rtr.backups = rtr.usage = rtr.activity = rtr.blocks = rtr.speed = null;
   }
   rtr.fetched = Date.now();
   renderRouter(node);
@@ -5357,6 +5360,7 @@ function renderRouter(node) {
   renderRouterWifi(root);
   renderRouterClients(root);
   renderRouterSchedules(root);
+  renderRouterSpeed(root);
   renderRouterUsage(root);
   renderRouterPf(root);
   renderRouterFirewall(root);
@@ -5454,6 +5458,42 @@ function renderRouterSchedules(root) {
     </form>`;
   const save = el.querySelector(".rtr-sched-save");
   if (save) save.addEventListener("click", () => routerScheduleAdd(root.dataset.node || rtr.node));
+}
+
+function speedStat(s, unit) {
+  if (!s) return "";
+  return `<span class="muted">avg</span> ${s.avg}${unit} <span class="muted">(${s.min}–${s.max})</span>`;
+}
+
+function renderRouterSpeed(root) {
+  const el = root.querySelector(".rtr-speed");
+  if (!el) return;
+  if (!isAdmin()) { el.innerHTML = ""; return; }
+  const sp = rtr.speed, latest = sp?.latest, stats = sp?.stats || {};
+  const run = `<button type="button" class="btn primary rtr-speed-run">Run speed test</button>`;
+  let body;
+  if (!latest) {
+    body = `<p class="muted">No speed test run yet. A test downloads ~20 MB and uploads ~8 MB from this Pi to Cloudflare and measures the link — it uses that much of your bandwidth each run.</p>`;
+  } else {
+    const fail = latest.ok ? "" : ` ${badge("critical", "failed")}`;
+    const tiles = `<div class="rtr-speed-tiles">
+      <div class="rtr-speed-tile"><span class="rtr-speed-big">${latest.down_mbps ?? "–"}</span><span class="muted">Mbps ↓ down</span></div>
+      <div class="rtr-speed-tile"><span class="rtr-speed-big">${latest.up_mbps ?? "–"}</span><span class="muted">Mbps ↑ up</span></div>
+      <div class="rtr-speed-tile"><span class="rtr-speed-big">${latest.latency_ms ?? "–"}</span><span class="muted">ms latency${latest.jitter_ms != null ? ` ±${latest.jitter_ms}` : ""}</span></div>
+    </div>`;
+    const meta = `<p class="muted rtr-speed-meta">Last run ${fmtClock(latest.ts, true)}${latest.server ? ` · via ${esc(latest.server)}` : ""}${fail}</p>`;
+    const statline = (stats.down_mbps || stats.up_mbps)
+      ? `<p class="rtr-speed-stats muted">Over the last ${(sp.runs || []).filter((r) => r.ok).length} runs — ↓ ${speedStat(stats.down_mbps, "")} · ↑ ${speedStat(stats.up_mbps, "")} Mbps · latency ${speedStat(stats.latency_ms, "")} ms</p>`
+      : "";
+    const recent = (sp.runs || []).slice(0, 8).map((r) =>
+      `<tr class="${r.ok ? "" : "muted"}"><td>${fmtClock(r.ts, true)}</td><td>${r.ok ? r.down_mbps : "–"}</td><td>${r.ok ? r.up_mbps : "–"}</td><td>${r.latency_ms ?? "–"}</td><td class="muted">${esc(r.server || "")}</td></tr>`).join("");
+    const table = recent
+      ? `<details class="rtr-speed-hist"><summary>History (${(sp.runs || []).length})</summary>
+          <table class="wt-table"><thead><tr><th>When</th><th>↓ Mbps</th><th>↑ Mbps</th><th>ms</th><th>PoP</th></tr></thead><tbody>${recent}</tbody></table></details>`
+      : "";
+    body = `${tiles}${meta}${statline}${table}`;
+  }
+  el.innerHTML = `<h3>Internet speed ${run}</h3><div class="rtr-speed-body">${body}</div>`;
 }
 
 const RTR_USAGE_RANGES = [[60, "1h"], [1440, "24h"], [10080, "7d"], [43200, "30d"]];
@@ -5817,6 +5857,11 @@ function routerSchedulesClick(node, ev) {
       action: "Remove schedule", danger: true,
     }, () => routerDo(node, "/router/schedule/delete", { id: del.dataset.schedDel }, "Removing the schedule…"));
   }
+}
+
+function routerSpeedClick(node, ev) {
+  if (!ev.target.closest(".rtr-speed-run")) return;
+  routerDo(node, "/router/speedtest", {}, "Running the speed test — this takes up to a minute and uses some bandwidth…");
 }
 
 function routerScheduleAdd(node) {

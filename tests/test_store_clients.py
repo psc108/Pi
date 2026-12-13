@@ -110,3 +110,55 @@ def test_client_activity_hourly_and_daynight(tmp_path: Path) -> None:
     assert dn["AA"]["night"] == 2000.0
     assert dn["AA"]["day"] == 500.0
     store.close()
+
+
+def test_speedtest_write_history_and_stats(tmp_path: Path) -> None:
+    store = Store(tmp_path / "s.db")
+    now = int(time.time())
+    store.speedtest_write(
+        "pi",
+        now - 100,
+        {
+            "ok": True,
+            "down_mbps": 100.0,
+            "up_mbps": 20.0,
+            "latency_ms": 12.0,
+            "jitter_ms": 1.0,
+            "server": "LHR",
+        },
+    )
+    store.speedtest_write(
+        "pi",
+        now,
+        {
+            "ok": True,
+            "down_mbps": 200.0,
+            "up_mbps": 40.0,
+            "latency_ms": 10.0,
+            "jitter_ms": 2.0,
+            "server": "LHR",
+        },
+    )
+    store.speedtest_write(
+        "pi",
+        now - 50,
+        {
+            "ok": False,
+            "down_mbps": 0.0,
+            "up_mbps": 0.0,
+            "latency_ms": None,
+            "jitter_ms": None,
+            "server": "",
+        },
+    )
+    h = store.speedtest_history("pi", limit=10)
+    assert h["latest"]["ts"] == now and h["latest"]["down_mbps"] == 200.0
+    assert [r["ts"] for r in h["runs"]] == [now, now - 50, now - 100]  # newest first
+    # stats only over ok runs
+    assert h["stats"]["down_mbps"] == {"avg": 150.0, "max": 200.0, "min": 100.0}
+    assert h["stats"]["up_mbps"]["avg"] == 30.0
+    # pruning drops old rows
+    store.prune(now - 10)
+    assert store.speedtest_history("pi")["latest"]["ts"] == now
+    assert len(store.speedtest_history("pi")["runs"]) == 1
+    store.close()

@@ -494,6 +494,12 @@ tr.rtr-blocked td { background: color-mix(in srgb, var(--g-deauth, #ef4444) 10%,
 .rtr-days { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
 .rtr-day { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; }
 .rtr-day input { margin: 0; }
+.rtr-speed-tiles { display: flex; flex-wrap: wrap; gap: 10px 26px; margin: 6px 0; }
+.rtr-speed-tile { display: flex; flex-direction: column; }
+.rtr-speed-big { font-size: 26px; font-weight: 600; line-height: 1.1; }
+.rtr-speed-meta, .rtr-speed-stats { font-size: 12px; margin: 2px 0; }
+.rtr-speed-hist { margin-top: 6px; }
+.rtr-speed-hist summary { cursor: pointer; font-size: 12px; }
 .gmap-body { display: flex; gap: 12px; align-items: flex-start; }
 .gmap-stage { position: relative; flex: 1 1 auto; min-width: 0; }
 .gmap-targets { flex: 0 0 250px; max-height: 640px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }

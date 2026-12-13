@@ -8,11 +8,13 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal, Protocol
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from pimon import __version__
+from pimon.agent import speedtest
 from pimon.agent.collectors import Sampler
 from pimon.helper.protocol import ERROR_STATUS, HelperError
 
@@ -230,6 +232,11 @@ class RouterScheduleIdRequest(BaseModel):
 class RouterScheduleEnableRequest(BaseModel):
     id: str = Field(min_length=1, max_length=16)
     enabled: bool
+
+
+class RouterSpeedtestRequest(BaseModel):
+    down_bytes: int = Field(default=speedtest.DEFAULT_DOWN_BYTES, ge=0)
+    up_bytes: int = Field(default=speedtest.DEFAULT_UP_BYTES, ge=0)
 
 
 class CaptureInspectRequest(BaseModel):
@@ -701,6 +708,14 @@ def create_app(
     def router_schedule_enable(body: RouterScheduleEnableRequest) -> Any:
         return call(
             {"op": "router_schedule_enable", "id": body.id, "enabled": body.enabled}
+        )
+
+    @app.post("/api/v1/router/speedtest", dependencies=admin)
+    async def router_speedtest(body: RouterSpeedtestRequest) -> Any:
+        # Runs on the agent itself (not via the helper): outbound HTTP to
+        # Cloudflare, so the blocking work goes to a thread.
+        return await run_in_threadpool(
+            speedtest.run_speedtest, body.down_bytes, body.up_bytes
         )
 
     @app.get("/api/v1/capture/keys", dependencies=admin)

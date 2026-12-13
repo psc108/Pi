@@ -217,6 +217,14 @@ def create_app(
         since = time.time() - minutes * 60
         return {"node": name, "minutes": minutes, **store.client_activity(name, since)}
 
+    @app.get("/api/nodes/{name}/router/speedtests")
+    def router_speedtests(
+        name: str,
+        limit: int = Query(50, ge=1, le=500),
+    ) -> dict[str, Any]:
+        _node(name)
+        return {"node": name, **store.speedtest_history(name, limit)}
+
     @app.get("/api/nodes/{name}/router/usage/{mac}")
     def router_usage_client(
         name: str,

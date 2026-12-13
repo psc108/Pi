@@ -52,6 +52,18 @@ CREATE TABLE IF NOT EXISTS audit (
     message TEXT
 );
 CREATE INDEX IF NOT EXISTS audit_node ON audit (node, ts);
+CREATE TABLE IF NOT EXISTS speedtests (
+    node       TEXT    NOT NULL,
+    ts         INTEGER NOT NULL,
+    ok         INTEGER NOT NULL,
+    down_mbps  REAL,
+    up_mbps    REAL,
+    latency_ms REAL,
+    jitter_ms  REAL,
+    server     TEXT,
+    PRIMARY KEY (node, ts)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS speedtests_ts ON speedtests (ts);
 """
 AUDIT_LIMIT = 200
 
@@ -308,6 +320,47 @@ class Store:
                 out[metric] = [(int(t), round(v, 2)) for t, v in rows if v is not None]
         return out
 
+    def speedtest_write(self, node: str, ts: float, r: dict[str, Any]) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO speedtests "
+                "(node, ts, ok, down_mbps, up_mbps, latency_ms, jitter_ms, server) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    node,
+                    int(ts),
+                    int(bool(r.get("ok"))),
+                    r.get("down_mbps"),
+                    r.get("up_mbps"),
+                    r.get("latency_ms"),
+                    r.get("jitter_ms"),
+                    r.get("server"),
+                ),
+            )
+
+    def speedtest_history(self, node: str, limit: int = 50) -> dict[str, Any]:
+        """Recent runs (newest first) plus the latest result and simple stats
+        over the successful runs returned."""
+        keys = ("ts", "ok", "down_mbps", "up_mbps", "latency_ms", "jitter_ms", "server")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, ok, down_mbps, up_mbps, latency_ms, jitter_ms, server "
+                "FROM speedtests WHERE node = ? ORDER BY ts DESC LIMIT ?",
+                (node, min(max(int(limit), 1), 500)),
+            ).fetchall()
+        runs = [dict(zip(keys, r, strict=True)) | {"ok": bool(r[1])} for r in rows]
+        ok_runs = [r for r in runs if r["ok"]]
+        stats = {}
+        for field in ("down_mbps", "up_mbps", "latency_ms"):
+            vals = [r[field] for r in ok_runs if r[field] is not None]
+            if vals:
+                stats[field] = {
+                    "avg": round(sum(vals) / len(vals), 1),
+                    "max": round(max(vals), 1),
+                    "min": round(min(vals), 1),
+                }
+        return {"latest": runs[0] if runs else None, "runs": runs, "stats": stats}
+
     def audit_write(
         self,
         user: str | None,
@@ -351,5 +404,8 @@ class Store:
             )
             self._conn.execute(
                 "DELETE FROM client_samples WHERE ts < ?", (int(older_than),)
+            )
+            self._conn.execute(
+                "DELETE FROM speedtests WHERE ts < ?", (int(older_than),)
             )
             return cur.rowcount

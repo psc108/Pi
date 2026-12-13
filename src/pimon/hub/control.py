@@ -9,7 +9,9 @@ the browser's cached Basic credentials) and is written to the audit log.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import time
 from typing import Annotated, Any, Literal
 
 import httpx
@@ -221,6 +223,11 @@ class RouterScheduleIdBody(BaseModel):
 class RouterScheduleEnableBody(BaseModel):
     id: str = Field(min_length=1, max_length=16)
     enabled: bool
+
+
+class RouterSpeedtestBody(BaseModel):
+    down_bytes: int = Field(default=20_000_000, ge=0, le=100_000_000)
+    up_bytes: int = Field(default=8_000_000, ge=0, le=100_000_000)
 
 
 class CaptureInspectBody(BaseModel):
@@ -1057,6 +1064,23 @@ def create_router(
             request, name, "router", f"{verb} access schedule {body.id}", state,
             "POST", "/router/schedule/enable", body.model_dump(),
         )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/speedtest", dependencies=mutating)
+    async def router_speedtest(
+        request: Request, name: str, body: RouterSpeedtestBody
+    ) -> Any:
+        state = control.node(name)
+        result = await audited(
+            request, name, "router", "run internet speed test", state,
+            "POST", "/router/speedtest", body.model_dump(),
+        )  # fmt: skip
+        # Record the run for trend history (best-effort; never fail the call).
+        if isinstance(result, dict):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    store.speedtest_write, name, result.get("ts") or time.time(), result
+                )
+        return result
 
     @router.get("/nodes/{name}/capture/keys")
     async def capture_keys(name: str) -> Any:
