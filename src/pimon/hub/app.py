@@ -208,6 +208,15 @@ def create_app(
         since = time.time() - minutes * 60
         return {"node": name, "minutes": minutes, **store.client_usage(name, since)}
 
+    @app.get("/api/nodes/{name}/router/activity")
+    def router_activity(
+        name: str,
+        minutes: int = Query(1440, ge=1, le=MAX_HISTORY_MINUTES),
+    ) -> dict[str, Any]:
+        _node(name)
+        since = time.time() - minutes * 60
+        return {"node": name, "minutes": minutes, **store.client_activity(name, since)}
+
     @app.get("/api/nodes/{name}/router/usage/{mac}")
     def router_usage_client(
         name: str,

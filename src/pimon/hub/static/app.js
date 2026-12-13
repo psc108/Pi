@@ -5213,7 +5213,7 @@ async function renderCapturePage(node) {
 
 // ---------------------------------------------------------------- Router (USP)
 
-const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, usageMinutes: 1440, fetched: 0, busy: false };
+const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, activity: null, detailMac: null, detail: null, usageMinutes: 1440, fetched: 0, busy: false };
 
 function routerState(st) {
   if (!st || !st.configured) return ["offline", "Not set up"];
@@ -5264,7 +5264,7 @@ function ensureRouterLayout(node) {
       <div class="rtr-backups admin-only"></div>
     </section>
   </div>`;
-  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, usageMinutes: rtr.usageMinutes || 1440, fetched: 0, busy: false });
+  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, activity: null, detailMac: null, detail: null, usageMinutes: rtr.usageMinutes || 1440, fetched: 0, busy: false });
   const root = $("#rtr-root");
   root.querySelector(".rtr-save").addEventListener("click", () => routerSaveConfig(node));
   root.querySelector(".rtr-forget").addEventListener("click", () => routerForget(node));
@@ -5303,11 +5303,12 @@ async function renderRouterPage(node) {
       apiGet(`/api/nodes/${enc(node)}/router/backups`).catch(() => null),
       apiGet(`/api/nodes/${enc(node)}/router/usage?minutes=${rtr.usageMinutes}`).catch(() => null),
     ]);
+    const activity = await apiGet(`/api/nodes/${enc(node)}/router/activity?minutes=${rtr.usageMinutes}`).catch(() => null);
     if (rtr.node !== node) return;
     rtr.wifi = wifi; rtr.clients = clients; rtr.pf = pf;
-    rtr.firewall = firewall; rtr.backups = backups; rtr.usage = usage;
+    rtr.firewall = firewall; rtr.backups = backups; rtr.usage = usage; rtr.activity = activity;
   } else {
-    rtr.wifi = rtr.clients = rtr.pf = rtr.firewall = rtr.backups = rtr.usage = null;
+    rtr.wifi = rtr.clients = rtr.pf = rtr.firewall = rtr.backups = rtr.usage = rtr.activity = null;
   }
   rtr.fetched = Date.now();
   renderRouter(node);
@@ -5399,40 +5400,109 @@ function renderRouterClients(root) {
 
 const RTR_USAGE_RANGES = [[60, "1h"], [1440, "24h"], [10080, "7d"], [43200, "30d"]];
 
+// --- tiny inline SVG charts (self-contained; no canvas/chartState) ---------
+function svgBars(values) {
+  const w = 540, h = 96, pad = 18, base = h - 16;
+  const max = Math.max(1, ...values);
+  const bw = (w - pad * 2) / values.length;
+  const bars = values.map((v, i) => {
+    const bh = Math.round((base - 6) * (v / max));
+    const peak = v === max && v > 0;
+    return `<rect x="${(pad + i * bw).toFixed(1)}" y="${base - bh}" width="${Math.max(1, bw - 1.5).toFixed(1)}" height="${bh}" class="svg-bar${peak ? " peak" : ""}"><title>${String(i).padStart(2, "0")}:00 — ${fmtBytes(v)}</title></rect>`;
+  }).join("");
+  const ax = [0, 6, 12, 18].map((hh) =>
+    `<text x="${(pad + hh * bw).toFixed(1)}" y="${h - 2}" class="svg-axis">${hh}:00</text>`).join("");
+  return `<svg viewBox="0 0 ${w} ${h}" class="svg-chart" role="img" aria-label="activity by hour">${bars}${ax}</svg>`;
+}
+
+function svgLine(series) {
+  const rx = series.rx || [], tx = series.tx || [];
+  const all = [...rx, ...tx];
+  if (!all.length) return `<p class="muted">No throughput samples in this window yet.</p>`;
+  const w = 540, h = 130, pad = 26;
+  const ts = all.map((p) => p[0]), vs = all.map((p) => p[1]);
+  const t0 = Math.min(...ts), t1 = Math.max(...ts), vmax = Math.max(1, ...vs);
+  const X = (t) => pad + (w - pad * 2) * ((t - t0) / ((t1 - t0) || 1));
+  const Y = (v) => (h - 18) - (h - 34) * (v / vmax);
+  const poly = (pts, cls) => pts.length ? `<polyline class="${cls}" points="${pts.map((p) => `${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(" ")}"/>` : "";
+  const span = Math.round((t1 - t0) / 60);
+  return `<svg viewBox="0 0 ${w} ${h}" class="svg-chart" role="img" aria-label="throughput over time">
+    ${poly(rx, "svg-rx")}${poly(tx, "svg-tx")}
+    <text x="${pad}" y="12" class="svg-axis">${fmtBytes(vmax)}/s peak</text>
+    <text x="${w - pad}" y="${h - 2}" class="svg-axis" text-anchor="end">now</text>
+    <text x="${pad}" y="${h - 2}" class="svg-axis">−${span < 90 ? span + "m" : Math.round(span / 60) + "h"}</text>
+  </svg>`;
+}
+
 function renderRouterUsage(root) {
-  const u = rtr.usage;
+  const u = rtr.usage, act = rtr.activity;
   const el = root.querySelector(".rtr-usage");
   if (!el) return;
   const ranges = RTR_USAGE_RANGES.map(([m, l]) =>
     `<button type="button" class="btn ${rtr.usageMinutes === m ? "on" : ""}" data-usage-range="${m}">${l}</button>`).join("");
   if (!u) {
     el.innerHTML = `<h3>Data usage <span class="rtr-usage-ranges">${ranges}</span></h3><p class="muted">No usage recorded yet — the hub samples the router every few minutes, so totals appear once a couple of polls have run.</p>`;
-  } else {
-    const net = u.network || { rx: 0, tx: 0 };
-    const rows = (u.clients || []).filter((c) => c.total > 0).map((c) =>
-      `<tr><td>${esc(c.name || "(unknown)")}</td><td class="mono">${esc(c.mac)}</td>
-        <td>${fmtBytes(c.rx)}</td><td>${fmtBytes(c.tx)}</td><td><b>${fmtBytes(c.total)}</b></td></tr>`).join("");
-    el.innerHTML = `<h3>Data usage <span class="rtr-usage-ranges">${ranges}</span></h3>
-      <div class="info-box rtr-usage-net">
-        <span><span class="muted">Whole network</span> <b>${fmtBytes(net.rx + net.tx)}</b></span>
-        <span><span class="muted">↓ download</span> ${fmtBytes(net.rx)}</span>
-        <span><span class="muted">↑ upload</span> ${fmtBytes(net.tx)}</span>
-      </div>
-      ${rows ? `<table class="wt-table"><thead><tr><th>Device</th><th>MAC</th><th>↓ Download</th><th>↑ Upload</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No traffic in this window.</p>`}`;
+    el.querySelectorAll("button[data-usage-range]").forEach((b) =>
+      b.addEventListener("click", () => routerUsageRange(root.dataset.node || rtr.node, Number(b.dataset.usageRange))));
+    return;
   }
+  const net = u.network || { rx: 0, tx: 0 };
+  const rows = (u.clients || []).filter((c) => c.total > 0).map((c) =>
+    `<tr class="rtr-use-row ${c.mac === rtr.detailMac ? "sel" : ""}" data-usemac="${esc(c.mac)}">
+      <td>${esc(c.name || "(unknown)")}</td><td class="mono">${esc(c.mac)}</td>
+      <td>${fmtBytes(c.rx)}</td><td>${fmtBytes(c.tx)}</td><td><b>${fmtBytes(c.total)}</b></td></tr>`).join("");
+  // Activity-by-hour + overnight ranking from the activity endpoint.
+  const hourly = act?.hourly || [];
+  const hasHourly = hourly.some((v) => v > 0);
+  const overnight = (act?.daynight || []).filter((c) => c.night > 0).slice(0, 5);
+  const overRows = overnight.map((c) =>
+    `<li>${esc(c.name || c.mac)} <span class="muted">${fmtBytes(c.night)}</span></li>`).join("");
+  const detail = rtr.detailMac
+    ? `<div class="rtr-use-detail"><div class="rtr-use-detail-head"><b>${esc((u.clients.find((c) => c.mac === rtr.detailMac) || {}).name || rtr.detailMac)}</b> throughput <span class="svg-key"><i class="svg-rx"></i> down <i class="svg-tx"></i> up</span> <button type="button" class="btn rtr-use-close">Close</button></div>${rtr.detail ? svgLine(rtr.detail.series || {}) : `<p class="muted">Loading…</p>`}</div>`
+    : "";
+  el.innerHTML = `<h3>Data usage <span class="rtr-usage-ranges">${ranges}</span></h3>
+    <div class="info-box rtr-usage-net">
+      <span><span class="muted">Whole network</span> <b>${fmtBytes(net.rx + net.tx)}</b></span>
+      <span><span class="muted">↓ download</span> ${fmtBytes(net.rx)}</span>
+      <span><span class="muted">↑ upload</span> ${fmtBytes(net.tx)}</span>
+    </div>
+    ${hasHourly ? `<div class="rtr-activity"><h4>Activity by hour <span class="muted">(local time)</span></h4>${svgBars(hourly)}</div>` : ""}
+    ${rows ? `<table class="wt-table rtr-use-table"><thead><tr><th>Device</th><th>MAC</th><th>↓ Download</th><th>↑ Upload</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table>
+      <p class="muted rtr-use-hint">Click a device for its throughput over time.</p>` : `<p class="muted">No traffic in this window.</p>`}
+    ${detail}
+    ${overRows ? `<div class="rtr-overnight"><h4>Overnight top users <span class="muted">(23:00–07:00)</span></h4><ol class="rtr-overnight-list">${overRows}</ol></div>` : ""}`;
   el.querySelectorAll("button[data-usage-range]").forEach((b) =>
     b.addEventListener("click", () => routerUsageRange(root.dataset.node || rtr.node, Number(b.dataset.usageRange))));
+  el.querySelectorAll("tr[data-usemac]").forEach((r) =>
+    r.addEventListener("click", () => routerUsageDetail(root.dataset.node || rtr.node, r.dataset.usemac)));
+  const close = el.querySelector(".rtr-use-close");
+  if (close) close.addEventListener("click", () => { rtr.detailMac = null; rtr.detail = null; renderRouterUsage(root); });
 }
 
 async function routerUsageRange(node, minutes) {
   rtr.usageMinutes = minutes;
   const root = $("#rtr-root");
-  rtr.usage = null;
-  renderRouterUsage(root);  // show the spinner-ish empty state immediately
+  rtr.usage = null; rtr.activity = null; rtr.detailMac = null; rtr.detail = null;
+  renderRouterUsage(root);  // show the empty state immediately
   try {
-    rtr.usage = await apiGet(`/api/nodes/${enc(node)}/router/usage?minutes=${minutes}`);
+    const [usage, activity] = await Promise.all([
+      apiGet(`/api/nodes/${enc(node)}/router/usage?minutes=${minutes}`),
+      apiGet(`/api/nodes/${enc(node)}/router/activity?minutes=${minutes}`).catch(() => null),
+    ]);
+    rtr.usage = usage; rtr.activity = activity;
   } catch { rtr.usage = null; }
   if (rtr.node === node) renderRouterUsage(root);
+}
+
+async function routerUsageDetail(node, mac) {
+  if (rtr.detailMac === mac) { rtr.detailMac = null; rtr.detail = null; renderRouterUsage($("#rtr-root")); return; }
+  rtr.detailMac = mac; rtr.detail = null;
+  const root = $("#rtr-root");
+  renderRouterUsage(root);  // shows "Loading…"
+  try {
+    rtr.detail = await apiGet(`/api/nodes/${enc(node)}/router/usage/${enc(mac)}?minutes=${rtr.usageMinutes}`);
+  } catch { rtr.detail = null; }
+  if (rtr.node === node && rtr.detailMac === mac) renderRouterUsage(root);
 }
 
 function renderRouterPf(root) {

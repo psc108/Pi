@@ -231,6 +231,60 @@ class Store:
             "until": int(until),
         }
 
+    def client_activity(
+        self, node: str, since: float, until: float | None = None
+    ) -> dict[str, Any]:
+        """When the network is used: a 24-slot bytes-per-local-hour profile, and
+        a per-device day (07:00-22:59) vs overnight (23:00-06:59) split. Each
+        counter delta is attributed to the local hour of its sample."""
+        until = until or time.time()
+        with self._lock:
+            daynight = self._conn.execute(
+                "SELECT mac,"
+                "  SUM(CASE WHEN h BETWEEN 7 AND 22 THEN d ELSE 0 END),"
+                "  SUM(CASE WHEN h < 7 OR h > 22 THEN d ELSE 0 END)"
+                " FROM (SELECT mac,"
+                "    CAST(strftime('%H', ts, 'unixepoch', 'localtime') AS INT) AS h,"
+                "    value - LAG(value) OVER (PARTITION BY mac, metric ORDER BY ts) d"
+                "  FROM client_samples WHERE node = ? AND ts BETWEEN ? AND ?)"
+                " WHERE d >= 0 GROUP BY mac",
+                (node, int(since), int(until)),
+            ).fetchall()
+            hourly = self._conn.execute(
+                "SELECT h, SUM(d) FROM (SELECT"
+                "    CAST(strftime('%H', ts, 'unixepoch', 'localtime') AS INT) AS h,"
+                "    value - LAG(value) OVER (PARTITION BY mac, metric ORDER BY ts) d"
+                "  FROM client_samples WHERE node = ? AND ts BETWEEN ? AND ?)"
+                " WHERE d >= 0 GROUP BY h",
+                (node, int(since), int(until)),
+            ).fetchall()
+            names = dict(
+                self._conn.execute(
+                    "SELECT mac, name FROM clients WHERE node = ?", (node,)
+                ).fetchall()
+            )
+        clients = [
+            {
+                "mac": mac,
+                "name": names.get(mac) or "",
+                "day": float(day or 0.0),
+                "night": float(night or 0.0),
+                "total": float((day or 0.0) + (night or 0.0)),
+            }
+            for mac, day, night in daynight
+        ]
+        clients.sort(key=lambda c: c["total"], reverse=True)
+        buckets = [0.0] * 24
+        for h, b in hourly:
+            if h is not None:
+                buckets[int(h)] = float(b or 0.0)
+        return {
+            "daynight": clients,
+            "hourly": buckets,
+            "since": int(since),
+            "until": int(until),
+        }
+
     def client_series(
         self, node: str, mac: str, since: float, until: float | None = None
     ) -> dict[str, list[tuple[int, float]]]:

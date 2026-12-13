@@ -82,3 +82,31 @@ def test_client_prune_removes_old_samples(tmp_path: Path) -> None:
     # only one sample left, so no delta -> no usage
     assert usage["clients"] == [] or usage["clients"][0]["total"] == 0
     store.close()
+
+
+def test_client_activity_hourly_and_daynight(tmp_path: Path) -> None:
+    import datetime
+
+    store = Store(tmp_path / "h.db")
+
+    # Build samples at two known local hours: 03:00 (overnight) and 14:00 (day).
+    def at(hour: int, day_offset: int = 0) -> int:
+        now = datetime.datetime.now()
+        d = (now - datetime.timedelta(days=day_offset)).replace(
+            hour=hour, minute=0, second=0, microsecond=0
+        )
+        return int(d.timestamp())
+
+    # overnight: 03:00 two samples, +2000 delta
+    _poll(store, "pi", at(3), {"AA": ("phone", 0, 0)})
+    _poll(store, "pi", at(3) + 60, {"AA": ("phone", 2000, 0)})
+    # daytime: 14:00 two samples, +500 delta
+    _poll(store, "pi", at(14), {"AA": ("phone", 2000, 0)})
+    _poll(store, "pi", at(14) + 60, {"AA": ("phone", 2500, 0)})
+    act = store.client_activity("pi", since=at(3) - 3600, until=at(14) + 3600)
+    assert act["hourly"][3] == 2000.0
+    assert act["hourly"][14] == 500.0
+    dn = {c["mac"]: c for c in act["daynight"]}
+    assert dn["AA"]["night"] == 2000.0
+    assert dn["AA"]["day"] == 500.0
+    store.close()
