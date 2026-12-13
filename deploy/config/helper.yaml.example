@@ -102,3 +102,4 @@ services:
 #   enabled: true
 #   state_dir: /var/lib/pimon-helper/router
 #   usp_timeout_s: 20
+#   backups_keep: 20   # config snapshots kept per node (0600, root-only)

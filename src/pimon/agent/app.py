@@ -180,6 +180,32 @@ class RouterIndexRequest(BaseModel):
     index: int = Field(ge=1, le=1000)
 
 
+class RouterFirewallSecurityRequest(BaseModel):
+    synflood: bool | None = None
+    portclamping: bool | None = None
+
+
+class RouterFirewallRuleAddRequest(BaseModel):
+    chain: int = Field(ge=1, le=64)
+    params: dict[str, str] = Field(default_factory=dict)
+
+
+class RouterFirewallRuleSetRequest(BaseModel):
+    chain: int = Field(ge=1, le=64)
+    index: int = Field(ge=1, le=1000)
+    params: dict[str, str] = Field(default_factory=dict)
+
+
+class RouterFirewallRuleDeleteRequest(BaseModel):
+    chain: int = Field(ge=1, le=64)
+    index: int = Field(ge=1, le=1000)
+
+
+class RouterBackupRestoreRequest(BaseModel):
+    file: str = Field(min_length=1, max_length=64)
+    apply: bool = False
+
+
 class CaptureInspectRequest(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -562,6 +588,51 @@ def create_app(
     @app.post("/api/v1/router/portmapping/delete", dependencies=admin)
     def router_pf_delete(body: RouterIndexRequest) -> Any:
         return call({"op": "router_pf_delete", "index": body.index})
+
+    @app.get("/api/v1/router/firewall", dependencies=admin)
+    def router_firewall() -> Any:
+        return call({"op": "router_firewall"})
+
+    @app.post("/api/v1/router/firewall/security", dependencies=admin)
+    def router_fw_security(body: RouterFirewallSecurityRequest) -> Any:
+        return call({"op": "router_fw_security", **body.model_dump()})
+
+    @app.post("/api/v1/router/firewall/rule", dependencies=admin)
+    def router_fw_rule_add(body: RouterFirewallRuleAddRequest) -> Any:
+        return call(
+            {"op": "router_fw_rule_add", "chain": body.chain, "params": body.params}
+        )
+
+    @app.post("/api/v1/router/firewall/rule/set", dependencies=admin)
+    def router_fw_rule_set(body: RouterFirewallRuleSetRequest) -> Any:
+        return call(
+            {
+                "op": "router_fw_rule_set",
+                "chain": body.chain,
+                "index": body.index,
+                "params": body.params,
+            }
+        )
+
+    @app.post("/api/v1/router/firewall/rule/delete", dependencies=admin)
+    def router_fw_rule_delete(body: RouterFirewallRuleDeleteRequest) -> Any:
+        return call(
+            {"op": "router_fw_rule_delete", "chain": body.chain, "index": body.index}
+        )
+
+    @app.get("/api/v1/router/backups", dependencies=admin)
+    def router_backups() -> Any:
+        return call({"op": "router_backup_list"})
+
+    @app.post("/api/v1/router/backups", dependencies=admin)
+    def router_backup_create() -> Any:
+        return call({"op": "router_backup_create"})
+
+    @app.post("/api/v1/router/backups/restore-firewall", dependencies=admin)
+    def router_backup_restore_fw(body: RouterBackupRestoreRequest) -> Any:
+        return call(
+            {"op": "router_backup_restore_fw", "file": body.file, "apply": body.apply}
+        )
 
     @app.get("/api/v1/capture/keys", dependencies=admin)
     def capture_keys() -> Any:

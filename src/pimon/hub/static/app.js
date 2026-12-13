@@ -5213,7 +5213,7 @@ async function renderCapturePage(node) {
 
 // ---------------------------------------------------------------- Router (USP)
 
-const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, fetched: 0, busy: false };
+const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, fetched: 0, busy: false };
 
 function routerState(st) {
   if (!st || !st.configured) return ["offline", "Not set up"];
@@ -5259,15 +5259,19 @@ function ensureRouterLayout(node) {
       <div class="rtr-wifi admin-only"></div>
       <div class="rtr-clients"></div>
       <div class="rtr-pf admin-only"></div>
+      <div class="rtr-firewall admin-only"></div>
+      <div class="rtr-backups admin-only"></div>
     </section>
   </div>`;
-  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, fetched: 0, busy: false });
+  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, fetched: 0, busy: false });
   const root = $("#rtr-root");
   root.querySelector(".rtr-save").addEventListener("click", () => routerSaveConfig(node));
   root.querySelector(".rtr-forget").addEventListener("click", () => routerForget(node));
   root.querySelector(".rtr-reboot").addEventListener("click", () => routerReboot(node));
   root.querySelector(".rtr-wifi").addEventListener("click", (ev) => routerWifiClick(node, ev));
   root.querySelector(".rtr-pf").addEventListener("click", (ev) => routerPfClick(node, ev));
+  root.querySelector(".rtr-firewall").addEventListener("click", (ev) => routerFwClick(node, ev));
+  root.querySelector(".rtr-backups").addEventListener("click", (ev) => routerBackupsClick(node, ev));
 }
 
 function setRtrResult(kind, msg, extra) {
@@ -5289,15 +5293,18 @@ async function renderRouterPage(node) {
   rtr.status = st;
   rtr.config = cfg;
   if (st.configured && st.reachable) {
-    const [wifi, clients, pf] = await Promise.all([
+    const [wifi, clients, pf, firewall, backups] = await Promise.all([
       apiGet(`/api/nodes/${enc(node)}/router/wifi`).catch(() => null),
       apiGet(`/api/nodes/${enc(node)}/router/clients`).catch(() => null),
       apiGet(`/api/nodes/${enc(node)}/router/portmappings`).catch(() => null),
+      apiGet(`/api/nodes/${enc(node)}/router/firewall`).catch(() => null),
+      apiGet(`/api/nodes/${enc(node)}/router/backups`).catch(() => null),
     ]);
     if (rtr.node !== node) return;
     rtr.wifi = wifi; rtr.clients = clients; rtr.pf = pf;
+    rtr.firewall = firewall; rtr.backups = backups;
   } else {
-    rtr.wifi = rtr.clients = rtr.pf = null;
+    rtr.wifi = rtr.clients = rtr.pf = rtr.firewall = rtr.backups = null;
   }
   rtr.fetched = Date.now();
   renderRouter(node);
@@ -5340,6 +5347,8 @@ function renderRouter(node) {
   renderRouterWifi(root);
   renderRouterClients(root);
   renderRouterPf(root);
+  renderRouterFirewall(root);
+  renderRouterBackups(root);
 }
 
 function renderRouterWifi(root) {
@@ -5392,6 +5401,70 @@ function renderRouterPf(root) {
       <button type="button" class="btn rtr-pf-save">Add forward</button>
     </form>`;
   root.querySelector(".rtr-pf-save").addEventListener("click", () => routerPfAdd(root.dataset.node || rtr.node));
+}
+
+const RTR_RULE_KIND = { access: ["warning", "block"], custom: ["good", "custom"], system: ["offline", "system"] };
+
+function renderRouterFirewall(root) {
+  const fw = rtr.firewall;
+  if (!fw) { root.querySelector(".rtr-firewall").innerHTML = ""; return; }
+  const sec = fw.security || {};
+  const secBtn = (key, label, on) =>
+    `<label class="rtr-sec"><span>${label}</span> ${badge(on ? "good" : "offline", on ? "on" : "off")}
+      <button type="button" class="btn" data-sec="${key}" data-on="${on ? 0 : 1}">${on ? "Turn off" : "Turn on"}</button></label>`;
+  const rulesFor = (ch) => (ch.rules || []).map((r) => {
+    const [bk, bl] = RTR_RULE_KIND[r.kind] || RTR_RULE_KIND.system;
+    const sys = r.kind === "system";
+    const where = [r.src_iface_name || r.SourceInterface, r.SourceIP, "→", r.dst_iface_name || r.DestInterface, r.DestIP, r.DestPort ? `:${r.DestPort}` : ""].filter(Boolean).join(" ");
+    return `<tr class="${sys ? "muted" : ""}">
+      <td>${esc(r.Order || "")}</td>
+      <td>${esc(r.Target || "")}</td>
+      <td class="muted">${esc(r.Protocol || "any")}</td>
+      <td class="mono rtr-fw-where">${esc(where || "")}</td>
+      <td>${esc(r.Description || "")} ${badge(bk, bl)}</td>
+      <td>${badge(r.Enable === "1" || r.Enable === 1 ? "good" : "offline", (r.Enable === "1" || r.Enable === 1) ? "on" : "off")}</td>
+      <td class="wt-act">
+        <button type="button" class="btn" data-fwtoggle="${ch.idx}:${r.idx}" data-on="${(r.Enable === "1" || r.Enable === 1) ? 0 : 1}" data-sys="${sys ? 1 : 0}">${(r.Enable === "1" || r.Enable === 1) ? "Disable" : "Enable"}</button>
+        <button type="button" class="btn danger" data-fwdel="${ch.idx}:${r.idx}" data-sys="${sys ? 1 : 0}" data-desc="${esc(r.Description || r.Target || "")}">Remove</button>
+      </td></tr>`;
+  }).join("");
+  const chains = (fw.chains || []).map((ch) =>
+    `<div class="rtr-fw-chain"><h4>Chain ${ch.idx}${ch.creator ? ` <span class="muted">(${esc(ch.creator)})</span>` : ""}</h4>
+      <table class="wt-table"><thead><tr><th>#</th><th>Target</th><th>Proto</th><th>Match</th><th>Description</th><th></th><th></th></tr></thead>
+      <tbody>${rulesFor(ch) || `<tr><td colspan="7" class="muted">No rules.</td></tr>`}</tbody></table></div>`).join("");
+  root.querySelector(".rtr-firewall").innerHTML = `<h3>Firewall</h3>
+    <div class="rtr-confirm-fw"></div>
+    <div class="rtr-fw-security info-box">${secBtn("synflood", "SYN-flood protection", !!sec.synflood)}${secBtn("portclamping", "Port clamping", !!sec.portclamping)}</div>
+    ${chains}
+    <form class="rtr-fw-add" onsubmit="return false">
+      <h4>Add a rule</h4>
+      <label>Chain <input name="chain" type="number" min="1" max="64" value="${(fw.chains && fw.chains[0]) ? fw.chains[0].idx : 1}"></label>
+      <label>Action <select name="target"><option>Drop</option><option>Accept</option><option>Reject</option></select></label>
+      <label>Protocol <select name="proto"><option value="">any</option><option>TCP</option><option>UDP</option></select></label>
+      <label>Source IP <input name="srcip" maxlength="45" placeholder="optional"></label>
+      <label>Dest IP <input name="dstip" maxlength="45" placeholder="optional"></label>
+      <label>Dest port <input name="dport" maxlength="11" placeholder="optional"></label>
+      <label>Description <input name="desc" maxlength="50" placeholder="what this rule is for"></label>
+      <button type="button" class="btn rtr-fw-add-save">Add rule</button>
+    </form>`;
+  root.querySelector(".rtr-fw-add-save").addEventListener("click", () => routerFwRuleAdd(root.dataset.node || rtr.node));
+}
+
+function renderRouterBackups(root) {
+  const b = rtr.backups;
+  if (!b) { root.querySelector(".rtr-backups").innerHTML = ""; return; }
+  const rows = (b.backups || []).map((s) =>
+    `<tr><td class="mono">${esc(s.file)}</td><td>${esc(s.created || "")}</td>
+      <td class="muted">${esc(s.firmware || "")}</td><td>${esc(s.param_count || 0)} params</td>
+      <td>${fmtBytes(s.size || 0)}</td>
+      <td class="wt-act"><button type="button" class="btn" data-restore="${esc(s.file)}">Restore firewall…</button></td></tr>`).join("");
+  root.querySelector(".rtr-backups").innerHTML = `<h3>Configuration snapshots</h3>
+    <div class="rtr-confirm-bk"></div>
+    <p class="muted">A snapshot is a complete, root-only record of the hub's configuration (kept on ${esc(rtr.node)}, never sent to the browser). Restore puts the firewall back to a snapshot — it previews the exact changes first.</p>
+    <div class="rtr-bk-plan"></div>
+    <button type="button" class="btn rtr-bk-create">Create snapshot now</button>
+    ${rows ? `<table class="wt-table"><thead><tr><th>File</th><th>Created</th><th>Firmware</th><th>Size</th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No snapshots yet.</p>`}`;
+  root.querySelector(".rtr-bk-create").addEventListener("click", () => routerBackupCreate(root.dataset.node || rtr.node));
 }
 
 // -- actions ---------------------------------------------------------------
@@ -5490,6 +5563,100 @@ function routerPfAdd(node) {
     setRtrResult("warning", "External port, internal IP and internal port are required."); return;
   }
   routerDo(node, "/router/portmapping", body, "Adding the port forward…");
+}
+
+// -- firewall --------------------------------------------------------------
+function routerFwClick(node, ev) {
+  const sec = ev.target.closest("button[data-sec]");
+  if (sec) {
+    routerDo(node, "/router/firewall/security", { [sec.dataset.sec]: sec.dataset.on === "1" }, "Changing firewall protection…");
+    return;
+  }
+  const tog = ev.target.closest("button[data-fwtoggle]");
+  if (tog) {
+    const [chain, index] = tog.dataset.fwtoggle.split(":").map(Number);
+    const body = { chain, index, params: { Enable: tog.dataset.on === "1" ? "1" : "0" } };
+    const act = () => routerDo(node, "/router/firewall/rule/set", body, "Updating the rule…");
+    if (tog.dataset.sys === "1") {
+      askConfirm($("#rtr-root .rtr-confirm-fw"), {
+        title: "Change a system firewall rule?",
+        body: "This is a hub default / UPnP rule, not one pimon created. Changing it can affect connectivity.",
+        action: "Change it", danger: true,
+      }, act);
+    } else { act(); }
+    return;
+  }
+  const del = ev.target.closest("button[data-fwdel]");
+  if (del) {
+    const [chain, index] = del.dataset.fwdel.split(":").map(Number);
+    askConfirm($("#rtr-root .rtr-confirm-fw"), {
+      title: del.dataset.sys === "1" ? "Delete a system firewall rule?" : "Delete this firewall rule?",
+      body: (del.dataset.sys === "1" ? "This is a hub default / UPnP rule, not one pimon created. Removing it can break connectivity. " : "") + `Rule: ${del.dataset.desc || "(no description)"}.`,
+      action: "Delete rule", danger: true,
+    }, () => routerDo(node, "/router/firewall/rule/delete", { chain, index }, "Deleting the rule…"));
+  }
+}
+
+function routerFwRuleAdd(node) {
+  const f = $("#rtr-root .rtr-fw-add");
+  const params = {};
+  if (f.proto.value) params.Protocol = f.proto.value;
+  if (f.srcip.value.trim()) params.SourceIP = f.srcip.value.trim();
+  if (f.dstip.value.trim()) params.DestIP = f.dstip.value.trim();
+  if (f.dport.value.trim()) params.DestPort = f.dport.value.trim();
+  if (f.desc.value.trim()) params.Description = f.desc.value.trim();
+  params.Target = f.target.value;
+  params.Enable = "1";
+  routerDo(node, "/router/firewall/rule", { chain: Number(f.chain.value) || 1, params }, "Adding the firewall rule…");
+}
+
+// -- backups ---------------------------------------------------------------
+function routerBackupCreate(node) {
+  routerDo(node, "/router/backups", null, "Snapshotting the router configuration…");
+}
+
+async function routerBackupsClick(node, ev) {
+  const btn = ev.target.closest("button[data-restore]");
+  if (!btn) return;
+  const file = btn.dataset.restore;
+  const plan = $("#rtr-root .rtr-bk-plan");
+  plan.innerHTML = `<p class="muted">Previewing the restore…</p>`;
+  try {
+    const res = await apiSend("POST", `/api/nodes/${enc(node)}/router/backups/restore-firewall`, { file, apply: false });
+    routerRenderRestorePlan(node, file, res);
+  } catch (err) { plan.innerHTML = ""; setRtrResult("critical", err.message, err.detail?.output); }
+}
+
+function routerRenderRestorePlan(node, file, res) {
+  const plan = $("#rtr-root .rtr-bk-plan");
+  const describe = (s) => {
+    if (s.kind === "security") return `Set ${esc(s.name)} ${s.to ? "on" : "off"}`;
+    if (s.kind === "set_enable") return `Rule ${s.chain}#${s.idx} → ${s.to === "1" ? "enabled" : "disabled"} <span class="muted">${esc(s.desc || "")}</span>`;
+    if (s.kind === "delete") return `Delete rule ${s.chain}#${s.idx} <span class="muted">${esc(s.desc || "")}</span>`;
+    if (s.kind === "add") return `Add rule to chain ${s.chain} <span class="muted">${esc(s.desc || "")}</span>`;
+    return esc(s.kind);
+  };
+  const steps = (res.plan || []).map((s) => `<li>${describe(s)}</li>`).join("");
+  const warns = (res.warnings || []).map((w) => `<li class="warn">${esc(w)}</li>`).join("");
+  plan.innerHTML = `<div class="info-box">
+    <b>Restore firewall from ${esc(file)}</b>
+    ${res.changes ? `<p>${res.changes} change${res.changes === 1 ? "" : "s"}:</p><ul class="rtr-plan-list">${steps}</ul>` : `<p class="muted">No changes — the live firewall already matches this snapshot.</p>`}
+    ${warns ? `<p>Reported (not applied):</p><ul class="rtr-plan-list">${warns}</ul>` : ""}
+    ${res.changes ? `<button type="button" class="btn danger rtr-bk-apply">Apply these ${res.changes} change${res.changes === 1 ? "" : "s"}</button>` : ""}
+    <button type="button" class="btn rtr-bk-cancel">Close</button>
+  </div>`;
+  plan.querySelector(".rtr-bk-cancel").addEventListener("click", () => { plan.innerHTML = ""; });
+  const apply = plan.querySelector(".rtr-bk-apply");
+  if (apply) apply.addEventListener("click", () => {
+    askConfirm($("#rtr-root .rtr-confirm-bk"), {
+      title: "Apply the firewall restore?",
+      body: `This changes the live firewall on ${esc(node)} to match ${esc(file)}. System rules are only toggled, never recreated.`,
+      action: "Apply restore", danger: true,
+    }, async () => {
+      plan.innerHTML = "";
+      await routerDo(node, "/router/backups/restore-firewall", { file, apply: true }, "Applying the firewall restore…");
+    });
+  });
 }
 
 loadMe().finally(route);

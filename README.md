@@ -37,7 +37,7 @@ ordered groups, with sign-in through an Authelia front door.
 | Disk images | Raspberry Pi OS (official list), uploads or your own folder of images, written to an SD card or SSD attached to any node; verified, then set up to join the cluster or to stand alone on first boot, with an optional profile of kernel, boot and system settings (SSD/NVMe boot, containers, overclock…) | [Disk images](#disk-images-writing-sd-cards-and-ssds) |
 | Wi-Fi | Each radio (onboard or USB) as a client, an access point and/or a monitor, in any combination its driver allows; network scan and channel survey; regulatory country | [Wi-Fi](#wi-fi-client-access-point-and-monitor) |
 | Kismet | Wireless capture (Wi-Fi/Bluetooth) on a node's radio, started/stopped from the dashboard and shown in a frame through the front door; Kismet owns the adapter while it runs and hands it back after | [Kismet](#kismet-wireless-capture) |
-| Router | Administer a BT/EE Smart Hub over USP (TR-369): device info, connected clients, Wi-Fi on/off/rename/password, reboot and port forwarding, from the node on its LAN | [Router](#router-btee-smart-hub) |
+| Router | Administer a BT/EE Smart Hub over USP (TR-369): device info, connected clients, Wi-Fi on/off/rename/password, reboot, port forwarding, the firewall rule editor and config snapshot/restore, from the node on its LAN | [Router](#router-btee-smart-hub) |
 | Front door | `deploy/frontdoor.sh`: HTTPS from the cluster's own CA, Authelia sign-in (password + TOTP), roles viewer/operator/admin; local-only password login as the fallback | [Front door](#front-door-https-and-sign-in) |
 
 Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
@@ -1149,16 +1149,36 @@ same containment as the Wi-Fi decryption keys. Every setting is editable, so the
 router can be re-pointed if the equipment moves. A short-lived USP session is
 opened per action; there is no always-on connection yet.
 
-**What it does (Phase 1).** Device info (model, firmware, serial, uptime) and
+**What it does.** Device info (model, firmware, serial, uptime) and
 reachability; the list of **connected devices** (name, MAC, IP, active); **Wi-Fi**
-radios and SSIDs with turn on/off, rename and set-password; **reboot**; and
-**port forwarding** (list, add, remove). Every change is admin-gated and audited.
+radios and SSIDs (each SSID labelled with its band) with turn on/off, rename and
+set-password; **reboot**; and **port forwarding** (list, add, remove). Every
+change is admin-gated and audited.
 
-Still to come in later phases: the firewall rule editor, config backup/restore
-with drift and lockout alerts, per-device traffic history and day/night
-rankings, pause schedules and the internet speed test. Blocking a device's
-internet access arrives with the firewall phase (on this hub it is enforced with
-a firewall Drop rule, not a single USP call).
+**Firewall.** The *Firewall* section shows the SYN-flood and port-clamping
+protection toggles and every chain's rules, each tagged by kind: **custom**
+(added here, tag `pimon:`), **block** (a per-device access rule, tag
+`pimon-block:` — legacy HouseSentinel `HS:`/`HS-block:` tags are still
+recognised) or **system** (hub Defaults / UPnP). You can enable/disable or
+delete any rule and add new ones; touching a **system** rule needs an explicit
+advanced confirm, since those are the hub's baseline.
+
+**Configuration snapshots.** *Create snapshot now* reads a broad set of config
+subtrees over USP and writes a timestamped JSON record under the helper's
+`router/backups` directory. Snapshots stay root-only (`0600`) and are **never
+sent to the browser** — they can contain Wi-Fi passphrases — so the card lists
+only their metadata (created, firmware, size). The newest `router.backups_keep`
+(default 20) are kept. **Restore firewall** is a scoped, preview-first restore
+of the risky area: it previews the exact changes (security toggles back,
+system-rule enable states by index, and pimon/HouseSentinel-managed rules matched
+by signature), then applies them only on a second confirm. It never recreates or
+rewrites system rules — missing ones are reported for you to handle — so a
+restore cannot break the baseline.
+
+Still to come in later phases: blocking a device's internet access (Phase 2b —
+on this hub it is enforced with a firewall Drop rule reconciled against the
+device's current addresses, not a single USP call), per-device traffic history
+and day/night rankings, pause schedules and the internet speed test.
 
 
 ### Troubleshooting
@@ -1217,8 +1237,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"?,"hop"?,"band"?,"dwell_ms"?}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `POST /api/v1/capture/auth` (`{"name"}`), `GET /api/v1/capture/owned`, `POST /api/v1/capture/owned` (`{"kind","value","label"?}`), `POST /api/v1/capture/owned/remove` (`{"kind","value"}`), `GET /api/v1/capture/keys`, `POST /api/v1/capture/keys` (`{"ssid","passphrase"}`), `POST /api/v1/capture/keys/remove` (`{"ssid"}`), `GET /api/v1/capture/files/{name}` | admin token |
 | hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `POST …/capture/devices`, `POST …/capture/auth`, `GET …/capture/owned`, `POST …/capture/owned`, `POST …/capture/owned/remove`, `GET …/capture/keys`, `POST …/capture/keys`, `POST …/capture/keys/remove`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map, read device identities, manage decryption keys or change; `X-Pimon-Request: 1` to change |
-| agent | `GET /api/v1/router`, `GET /api/v1/router/config`, `POST /api/v1/router/config` (`{"host","serial",…,"password"?}`), `POST /api/v1/router/config/clear`, `GET /api/v1/router/clients`, `GET /api/v1/router/wifi`, `GET /api/v1/router/portmappings`, `POST /api/v1/router/reboot`, `POST /api/v1/router/ssid` (`{"index","enabled"}`), `POST /api/v1/router/radio` (`{"index","enabled"}`), `POST /api/v1/router/ssid-name` (`{"index","name"}`), `POST /api/v1/router/passphrase` (`{"index","passphrase"}`), `POST /api/v1/router/portmapping` (`{"external_port","internal_ip","internal_port","protocol"?,"description"?}`), `POST /api/v1/router/portmapping/delete` (`{"index"}`) | admin token |
-| hub | `GET /api/nodes/{name}/router`, `GET …/router/config`, `POST …/router/config`, `POST …/router/config/clear`, `GET …/router/clients`, `GET …/router/wifi`, `GET …/router/portmappings`, `POST …/router/reboot`, `POST …/router/ssid`, `POST …/router/radio`, `POST …/router/ssid-name`, `POST …/router/passphrase`, `POST …/router/portmapping`, `POST …/router/portmapping/delete` | **admin** to read or change (password/passphrase never logged); `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/router`, `GET /api/v1/router/config`, `POST /api/v1/router/config` (`{"host","serial",…,"password"?}`), `POST /api/v1/router/config/clear`, `GET /api/v1/router/clients`, `GET /api/v1/router/wifi`, `GET /api/v1/router/portmappings`, `POST /api/v1/router/reboot`, `POST /api/v1/router/ssid` (`{"index","enabled"}`), `POST /api/v1/router/radio` (`{"index","enabled"}`), `POST /api/v1/router/ssid-name` (`{"index","name"}`), `POST /api/v1/router/passphrase` (`{"index","passphrase"}`), `POST /api/v1/router/portmapping` (`{"external_port","internal_ip","internal_port","protocol"?,"description"?}`), `POST /api/v1/router/portmapping/delete` (`{"index"}`), `GET /api/v1/router/firewall`, `POST /api/v1/router/firewall/security` (`{"synflood"?,"portclamping"?}`), `POST /api/v1/router/firewall/rule` (`{"chain","params"}`), `POST /api/v1/router/firewall/rule/set` (`{"chain","index","params"}`), `POST /api/v1/router/firewall/rule/delete` (`{"chain","index"}`), `GET /api/v1/router/backups`, `POST /api/v1/router/backups`, `POST /api/v1/router/backups/restore-firewall` (`{"file","apply"?}`) | admin token |
+| hub | `GET /api/nodes/{name}/router`, `GET …/router/config`, `POST …/router/config`, `POST …/router/config/clear`, `GET …/router/clients`, `GET …/router/wifi`, `GET …/router/portmappings`, `POST …/router/reboot`, `POST …/router/ssid`, `POST …/router/radio`, `POST …/router/ssid-name`, `POST …/router/passphrase`, `POST …/router/portmapping`, `POST …/router/portmapping/delete`, `GET …/router/firewall`, `POST …/router/firewall/security`, `POST …/router/firewall/rule`, `POST …/router/firewall/rule/set`, `POST …/router/firewall/rule/delete`, `GET …/router/backups`, `POST …/router/backups`, `POST …/router/backups/restore-firewall` | **admin** to read or change (password/passphrase never logged); `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `POST …/radios/{mac}/probe` (`{"ssid","bssid","force"}`), `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `POST …/radios/{mac}/probe`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change (probe is active and audited) |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |
@@ -1320,6 +1340,7 @@ dashboard hides them.
 | `router.enabled` | `false` | Show the Router card; enable on the one LAN node that manages the router. Needs the `router` extra (`paho-mqtt`, `protobuf`) |
 | `router.state_dir` | `/var/lib/pimon-helper/router` | Where the router credentials are stored (`router.json`, `0600`) |
 | `router.usp_timeout_s` | `20` | USP request/connect timeout |
+| `router.backups_keep` | `20` | How many config snapshots to keep (per node); older ones are pruned |
 
 ## Security notes
 

@@ -171,6 +171,32 @@ class RouterIndexBody(BaseModel):
     index: int = Field(ge=1, le=1000)
 
 
+class RouterFirewallSecurityBody(BaseModel):
+    synflood: bool | None = None
+    portclamping: bool | None = None
+
+
+class RouterFirewallRuleAddBody(BaseModel):
+    chain: int = Field(ge=1, le=64)
+    params: dict[str, str] = Field(default_factory=dict)
+
+
+class RouterFirewallRuleSetBody(BaseModel):
+    chain: int = Field(ge=1, le=64)
+    index: int = Field(ge=1, le=1000)
+    params: dict[str, str] = Field(default_factory=dict)
+
+
+class RouterFirewallRuleDeleteBody(BaseModel):
+    chain: int = Field(ge=1, le=64)
+    index: int = Field(ge=1, le=1000)
+
+
+class RouterBackupRestoreBody(BaseModel):
+    file: str = Field(min_length=1, max_length=64)
+    apply: bool = False
+
+
 class CaptureInspectBody(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -863,6 +889,78 @@ def create_router(
         return await audited(
             request, name, "router", f"remove port-forward {body.index}", state,
             "POST", "/router/portmapping/delete", body.model_dump(),
+        )  # fmt: skip
+
+    @router.get("/nodes/{name}/router/firewall")
+    async def router_firewall(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/router/firewall")
+
+    @router.post("/nodes/{name}/router/firewall/security", dependencies=mutating)
+    async def router_fw_security(
+        request: Request, name: str, body: RouterFirewallSecurityBody
+    ) -> Any:
+        state = control.node(name)
+        bits = [k for k, v in body.model_dump().items() if v is not None]
+        return await audited(
+            request, name, "router", f"firewall security: {', '.join(bits) or 'none'}",
+            state, "POST", "/router/firewall/security", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/firewall/rule", dependencies=mutating)
+    async def router_fw_rule_add(
+        request: Request, name: str, body: RouterFirewallRuleAddBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router",
+            f"add firewall rule to chain {body.chain}", state,
+            "POST", "/router/firewall/rule", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/firewall/rule/set", dependencies=mutating)
+    async def router_fw_rule_set(
+        request: Request, name: str, body: RouterFirewallRuleSetBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router",
+            f"edit firewall rule {body.chain}#{body.index}", state,
+            "POST", "/router/firewall/rule/set", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/firewall/rule/delete", dependencies=mutating)
+    async def router_fw_rule_delete(
+        request: Request, name: str, body: RouterFirewallRuleDeleteBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router",
+            f"delete firewall rule {body.chain}#{body.index}", state,
+            "POST", "/router/firewall/rule/delete", body.model_dump(),
+        )  # fmt: skip
+
+    @router.get("/nodes/{name}/router/backups")
+    async def router_backups(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/router/backups")
+
+    @router.post("/nodes/{name}/router/backups", dependencies=mutating)
+    async def router_backup_create(request: Request, name: str) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router", "create config snapshot", state,
+            "POST", "/router/backups", None,
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/backups/restore-firewall", dependencies=mutating)
+    async def router_backup_restore_fw(
+        request: Request, name: str, body: RouterBackupRestoreBody
+    ) -> Any:
+        state = control.node(name)
+        verb = "apply" if body.apply else "preview"
+        return await audited(
+            request, name, "router",
+            f"{verb} firewall restore from {body.file}", state,
+            "POST", "/router/backups/restore-firewall", body.model_dump(),
         )  # fmt: skip
 
     @router.get("/nodes/{name}/capture/keys")

@@ -328,6 +328,7 @@ class RouterConfig(BaseModel):
     enabled: bool = False
     state_dir: Path = Path("/var/lib/pimon-helper/router")
     usp_timeout_s: float = Field(default=20.0, ge=1.0, le=120.0)
+    backups_keep: int = Field(default=20, ge=1, le=500)
 
     @field_validator("state_dir")
     @classmethod

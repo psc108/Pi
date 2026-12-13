@@ -264,6 +264,14 @@ class Helper:
                 "router_passphrase": self._op_router_passphrase,
                 "router_pf_add": self._op_router_pf_add,
                 "router_pf_delete": self._op_router_pf_delete,
+                "router_firewall": self._op_router_firewall,
+                "router_fw_security": self._op_router_fw_security,
+                "router_fw_rule_add": self._op_router_fw_rule_add,
+                "router_fw_rule_set": self._op_router_fw_rule_set,
+                "router_fw_rule_delete": self._op_router_fw_rule_delete,
+                "router_backup_list": self._op_router_backup_list,
+                "router_backup_create": self._op_router_backup_create,
+                "router_backup_restore_fw": self._op_router_backup_restore_fw,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -881,6 +889,57 @@ class Helper:
         router = self._router()
         with self._lock():
             return router.port_forward_delete(int(request.get("index")))
+
+    def _op_router_firewall(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._router().firewall()
+
+    def _op_router_fw_security(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        syn = request.get("synflood")
+        clamp = request.get("portclamping")
+        with self._lock():
+            return router.set_firewall_security(
+                synflood=None if syn is None else bool(syn),
+                portclamping=None if clamp is None else bool(clamp),
+            )
+
+    def _op_router_fw_rule_add(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.firewall_add_rule(
+                int(request.get("chain")), dict(request.get("params") or {})
+            )
+
+    def _op_router_fw_rule_set(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.firewall_set_rule(
+                int(request.get("chain")),
+                int(request.get("index")),
+                dict(request.get("params") or {}),
+            )
+
+    def _op_router_fw_rule_delete(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.firewall_delete_rule(
+                int(request.get("chain")), int(request.get("index"))
+            )
+
+    def _op_router_backup_list(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._router().backup_list()
+
+    def _op_router_backup_create(self, _: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.backup_create()
+
+    def _op_router_backup_restore_fw(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.backup_restore_firewall(
+                str(request.get("file") or ""), bool(request.get("apply"))
+            )
 
     # ------------------------------------------------------------ write path
 

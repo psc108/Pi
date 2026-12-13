@@ -247,3 +247,128 @@ def test_set_wifi_passphrase_unknown_ssid_errors(connected: RouterController) ->
     FakeUsp.flat = {"Device.WiFi.AccessPoint.5.SSIDReference": "Device.WiFi.SSID.3."}
     with pytest.raises(HelperError):
         connected.set_wifi_passphrase(99, "goodpassphrase")
+
+
+# --------------------------------------------------------------- firewall
+_FW_FLAT = {
+    "Device.Firewall.X_BT-COM_DoS.Synflood.Enable": "1",
+    "Device.Firewall.X_BT-COM_PortClamping.Enable": "0",
+    "Device.IP.Interface.1.Name": "lan",
+    "Device.IP.Interface.2.Name": "wan",
+    # a system rule (hub default)
+    "Device.Firewall.Chain.1.Rule.1.Order": "1",
+    "Device.Firewall.Chain.1.Rule.1.Enable": "1",
+    "Device.Firewall.Chain.1.Rule.1.Target": "Drop",
+    "Device.Firewall.Chain.1.Rule.1.Description": "Default deny",
+    "Device.Firewall.Chain.1.Rule.1.SourceInterface": "Device.IP.Interface.2",
+    # a pimon-managed custom rule
+    "Device.Firewall.Chain.1.Rule.2.Order": "2",
+    "Device.Firewall.Chain.1.Rule.2.Enable": "1",
+    "Device.Firewall.Chain.1.Rule.2.Target": "Accept",
+    "Device.Firewall.Chain.1.Rule.2.Description": "pimon: allow NAS",
+    # a legacy HouseSentinel block rule (still recognised as managed)
+    "Device.Firewall.Chain.1.Rule.3.Order": "3",
+    "Device.Firewall.Chain.1.Rule.3.Enable": "1",
+    "Device.Firewall.Chain.1.Rule.3.Target": "Drop",
+    "Device.Firewall.Chain.1.Rule.3.Description": "HS-block:AA:BB:CC:DD:EE:FF",
+}
+
+
+def test_firewall_parses_chains_rules_and_kinds(connected: RouterController) -> None:
+    FakeUsp.flat = dict(_FW_FLAT)
+    fw = connected.firewall()
+    assert fw["security"] == {"synflood": True, "portclamping": False}
+    rules = {r["idx"]: r for r in fw["chains"][0]["rules"]}
+    assert rules[1]["kind"] == "system"
+    assert rules[2]["kind"] == "custom"
+    assert rules[3]["kind"] == "access"
+    # interface names resolved for display.
+    assert rules[1]["src_iface_name"] == "wan"
+
+
+def test_firewall_add_rule_tags_custom(connected: RouterController) -> None:
+    FakeUsp.flat = {}
+    connected.firewall_add_rule(1, {"Target": "Accept", "Description": "allow cam"})
+    add = next(c for c in FakeUsp.calls if c[0] == "add")
+    assert add[1] == "Device.Firewall.Chain.1.Rule."
+    assert add[2]["Description"] == "pimon: allow cam"
+    assert add[2]["Target"] == "Accept"
+
+
+def test_firewall_add_rule_rejects_bad_target(connected: RouterController) -> None:
+    with pytest.raises(HelperError):
+        connected.firewall_add_rule(1, {"Target": "Nonsense"})
+
+
+def test_firewall_set_and_delete_rule(connected: RouterController) -> None:
+    FakeUsp.flat = {}
+    connected.firewall_set_rule(1, 2, {"Enable": "0"})
+    connected.firewall_delete_rule(1, 2)
+    assert ("set", "Device.Firewall.Chain.1.Rule.2.", {"Enable": "0"}) in FakeUsp.calls
+    assert ("delete", ("Device.Firewall.Chain.1.Rule.2.",)) in FakeUsp.calls
+
+
+def test_set_firewall_security(connected: RouterController) -> None:
+    connected.set_firewall_security(synflood=False, portclamping=True)
+    sets = {c[1]: c[2] for c in FakeUsp.calls if c[0] == "set"}
+    assert sets["Device.Firewall.X_BT-COM_DoS.Synflood."] == {"Enable": "0"}
+    assert sets["Device.Firewall.X_BT-COM_PortClamping."] == {"Enable": "1"}
+
+
+# --------------------------------------------------------------- backups
+def test_backup_create_list_and_0600(connected: RouterController) -> None:
+    FakeUsp.flat = {
+        "Device.DeviceInfo.ModelName": "Smart Hub SH40J",
+        "Device.DeviceInfo.SoftwareVersion": "r5.16.3",
+        "Device.WiFi.AccessPoint.1.Security.KeyPassphrase": "topsecret",
+    }
+    meta = connected.backup_create()
+    assert meta["ok"] is True and meta["model"] == "Smart Hub SH40J"
+    path = connected.cfg.state_dir / "backups" / meta["file"]
+    assert path.stat().st_mode & 0o777 == 0o600  # snapshot holds a passphrase
+    listing = connected.backup_list()["backups"]
+    assert listing[0]["file"] == meta["file"]
+    assert listing[0]["firmware"] == "r5.16.3"
+
+
+def test_backup_restore_firewall_plan(connected: RouterController) -> None:
+    # Snapshot the current firewall state.
+    FakeUsp.flat = dict(_FW_FLAT)
+    snap = connected.backup_create()
+    # Live now diverges: synflood off, custom rule gone, a system rule disabled.
+    live = dict(_FW_FLAT)
+    live["Device.Firewall.X_BT-COM_DoS.Synflood.Enable"] = "0"
+    live["Device.Firewall.Chain.1.Rule.1.Enable"] = "0"
+    for k in list(live):
+        if k.startswith("Device.Firewall.Chain.1.Rule.2."):
+            del live[k]
+    FakeUsp.flat = live
+    FakeUsp.calls = []
+    plan = connected.backup_restore_firewall(snap["file"], apply=False)
+    assert plan["applied"] is False
+    kinds = sorted(step["kind"] for step in plan["plan"])
+    # security toggle back on, system rule Enable restored, managed rule re-added
+    assert kinds == ["add", "security", "set_enable"]
+    # dry run touched nothing.
+    assert not [c for c in FakeUsp.calls if c[0] in ("set", "add", "delete")]
+
+
+def test_backup_restore_firewall_apply(connected: RouterController) -> None:
+    FakeUsp.flat = dict(_FW_FLAT)
+    snap = connected.backup_create()
+    live = dict(_FW_FLAT)
+    live["Device.Firewall.X_BT-COM_DoS.Synflood.Enable"] = "0"
+    FakeUsp.flat = live
+    FakeUsp.calls = []
+    out = connected.backup_restore_firewall(snap["file"], apply=True)
+    assert out["applied"] is True
+    assert (
+        "set",
+        "Device.Firewall.X_BT-COM_DoS.Synflood.",
+        {"Enable": "1"},
+    ) in FakeUsp.calls
+
+
+def test_backup_restore_rejects_bad_filename(connected: RouterController) -> None:
+    with pytest.raises(HelperError):
+        connected.backup_restore_firewall("../etc/passwd", apply=False)

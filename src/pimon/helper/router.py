@@ -13,8 +13,10 @@ that router support is not installed when asked to talk to a hub.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,10 +31,63 @@ HOSTS = "Device.Hosts.Host."
 WIFI_RADIO = "Device.WiFi.Radio."
 WIFI_SSID = "Device.WiFi.SSID."
 NAT_PORT_MAPPING = "Device.NAT.PortMapping."
+IP_INTERFACE = "Device.IP.Interface."
+FW = "Device.Firewall."
+FW_SYNFLOOD = "Device.Firewall.X_BT-COM_DoS.Synflood."
+FW_PORTCLAMP = "Device.Firewall.X_BT-COM_PortClamping."
 CMD_REBOOT = "Device.Reboot()"
+
+# Config subtrees captured in a snapshot (settings + a little context).
+_CONFIG_PATHS = (
+    DEVICE_INFO,
+    FW,
+    NAT_PORT_MAPPING,
+    "Device.DHCPv4.Server.",
+    "Device.DNS.",
+    "Device.RouterAdvertisement.",
+    WIFI_RADIO,
+    WIFI_SSID,
+    "Device.WiFi.AccessPoint.",
+)
+# Firewall rule fields surfaced / accepted.
+_RULE_FIELDS = (
+    "Order",
+    "Enable",
+    "Status",
+    "Target",
+    "Protocol",
+    "SourceInterface",
+    "SourceIP",
+    "SourceMask",
+    "DestInterface",
+    "DestIP",
+    "DestMask",
+    "SourcePort",
+    "DestPort",
+    "IPVersion",
+    "Description",
+)
+_RULE_SIG_FIELDS = (
+    "Description",
+    "Target",
+    "SourceIP",
+    "DestIP",
+    "SourceInterface",
+    "DestInterface",
+    "Protocol",
+    "DestPort",
+)
+# pimon's own rule tags; HouseSentinel's legacy tags are still recognised so
+# rules it left on the hub aren't mistaken for untouchable system rules.
+_TAG_BLOCK = "pimon-block:"
+_TAG_CUSTOM = "pimon:"
+_LEGACY_BLOCK = "HS-block:"
+_LEGACY_CUSTOM = "HS:"
+_BACKUP_RE = re.compile(r"^hub-\d{8}-\d{6}\.json$")
 
 _SCOPES = ("admin", "open")
 _PROTOCOLS = ("TCP", "UDP")
+_FW_TARGETS = ("Accept", "Drop", "Reject", "Return")
 # BT/EE hubs render the serial with '+' separators (e.g. +119746+2632003198);
 # other firmwares show ':' — both are accepted and stored (and used in the USP
 # topics) verbatim.
@@ -141,6 +196,25 @@ def _portmapping_view(idx: int, d: dict[str, str]) -> dict[str, Any]:
         "description": _first(d, "Description"),
         "enabled": _as_bool(_first(d, "Enable", default="0")),
     }
+
+
+def _rule_kind(desc: str) -> str:
+    """How a firewall rule is classified for the UI: access (a per-device block
+    rule), custom (added here), or system (hub Defaults / UPnP — editing needs
+    an explicit advanced confirm)."""
+    if desc.startswith((_TAG_BLOCK, _LEGACY_BLOCK)):
+        return "access"
+    if desc.startswith((_TAG_CUSTOM, _LEGACY_CUSTOM)):
+        return "custom"
+    return "system"
+
+
+def _rule_managed(desc: str) -> bool:
+    return _rule_kind(desc) in ("access", "custom")
+
+
+def _rule_sig(d: dict[str, str]) -> tuple:
+    return tuple(d.get(f, "") for f in _RULE_SIG_FIELDS)
 
 
 @dataclass
@@ -474,3 +548,296 @@ class RouterController:
     def port_forward_delete(self, index: int) -> dict[str, Any]:
         self._call(lambda c: c.delete([f"{NAT_PORT_MAPPING}{index}."]))
         return {"ok": True}
+
+    # ------------------------------------------------------------ firewall
+    @staticmethod
+    def _iface_names(client) -> dict[str, str]:
+        """{'Device.IP.Interface.1': 'lan', ...} for friendly display."""
+        flat = client.get([IP_INTERFACE])
+        out: dict[str, str] = {}
+        for idx, d in _group_by_instance(flat, IP_INTERFACE).items():
+            name = d.get("Name")
+            if name:
+                out[f"Device.IP.Interface.{idx}"] = name
+        return out
+
+    @staticmethod
+    def _parse_firewall(flat: dict[str, str], ifaces: dict[str, str]) -> dict[str, Any]:
+        chains: dict[int, dict[str, Any]] = {}
+        for k, v in flat.items():
+            m = re.match(r"Device\.Firewall\.Chain\.(\d+)\.Rule\.(\d+)\.(.+)", k)
+            if m:
+                ci, ri, field = int(m.group(1)), int(m.group(2)), m.group(3)
+                ch = chains.setdefault(
+                    ci, {"idx": ci, "creator": "", "enable": 1, "rules": {}}
+                )
+                ch["rules"].setdefault(ri, {"idx": ri})[field] = v
+                continue
+            m = re.match(r"Device\.Firewall\.Chain\.(\d+)\.(Creator|Enable)$", k)
+            if m:
+                ci = int(m.group(1))
+                ch = chains.setdefault(
+                    ci, {"idx": ci, "creator": "", "enable": 1, "rules": {}}
+                )
+                if m.group(2) == "Creator":
+                    ch["creator"] = v
+                else:
+                    ch["enable"] = _as_int(v)
+
+        out_chains = []
+        for ci in sorted(chains):
+            ch = chains[ci]
+            rules = []
+            for ri in sorted(ch["rules"]):
+                r = ch["rules"][ri]
+                r["chain"] = ci
+                r["kind"] = _rule_kind(r.get("Description", ""))
+                r["src_iface_name"] = ifaces.get(r.get("SourceInterface", ""), "")
+                r["dst_iface_name"] = ifaces.get(r.get("DestInterface", ""), "")
+                rules.append(r)
+            rules.sort(key=lambda r: _as_int(r.get("Order", "0")))
+            out_chains.append(
+                {
+                    "idx": ci,
+                    "creator": ch["creator"],
+                    "enable": ch["enable"],
+                    "rules": rules,
+                }
+            )
+        return {
+            "chains": out_chains,
+            "security": {
+                "synflood": _as_bool(flat.get(FW_SYNFLOOD + "Enable", "0")),
+                "portclamping": _as_bool(flat.get(FW_PORTCLAMP + "Enable", "0")),
+            },
+        }
+
+    def firewall(self) -> dict[str, Any]:
+        def op(c):
+            flat = c.get([FW])
+            ifaces = self._iface_names(c)
+            view = self._parse_firewall(flat, ifaces)
+            view["interfaces"] = ifaces
+            return view
+
+        return self._call(op)
+
+    def set_firewall_security(
+        self, synflood: bool | None = None, portclamping: bool | None = None
+    ) -> dict[str, Any]:
+        def op(c) -> None:
+            if synflood is not None:
+                c.set(FW_SYNFLOOD, {"Enable": "1" if synflood else "0"})
+            if portclamping is not None:
+                c.set(FW_PORTCLAMP, {"Enable": "1" if portclamping else "0"})
+
+        self._call(op)
+        return {"ok": True}
+
+    @staticmethod
+    def _clean_rule(params: dict[str, Any]) -> dict[str, str]:
+        return {k: str(v) for k, v in params.items() if k in _RULE_FIELDS and v != ""}
+
+    def firewall_add_rule(self, chain: int, params: dict[str, Any]) -> dict[str, Any]:
+        clean = self._clean_rule(params)
+        if clean.get("Target", "") not in _FW_TARGETS:
+            raise HelperError("invalid", f"Target must be one of {_FW_TARGETS}")
+        # Tag rules added here so they read back as 'custom', not 'system'.
+        desc = clean.get("Description", "")
+        if not _rule_managed(desc):
+            clean["Description"] = f"{_TAG_CUSTOM} {desc}".strip()[:63]
+        path = self._call(
+            lambda c: c.add(f"Device.Firewall.Chain.{chain}.Rule.", clean)
+        )
+        return {"ok": True, "path": path}
+
+    def firewall_set_rule(
+        self, chain: int, index: int, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        clean = {k: str(v) for k, v in params.items() if k in _RULE_FIELDS}
+        if not clean:
+            raise HelperError("invalid", "no settable rule fields given")
+        self._call(
+            lambda c: c.set(f"Device.Firewall.Chain.{chain}.Rule.{index}.", clean)
+        )
+        return {"ok": True}
+
+    def firewall_delete_rule(self, chain: int, index: int) -> dict[str, Any]:
+        self._call(lambda c: c.delete([f"Device.Firewall.Chain.{chain}.Rule.{index}."]))
+        return {"ok": True}
+
+    # ------------------------------------------------------------ backups
+    def _backup_dir(self) -> Path:
+        d = self.cfg.state_dir / "backups"
+        d.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            d.chmod(0o700)
+        return d
+
+    def backup_create(self) -> dict[str, Any]:
+        """Read the config subtrees over USP and write a timestamped JSON
+        snapshot (0600 — it can contain Wi-Fi passphrases, so it never leaves
+        the helper)."""
+
+        def op(c) -> dict[str, str]:
+            data: dict[str, str] = {}
+            for p in _CONFIG_PATHS:
+                data.update(c.get([p]))
+            return data
+
+        data = self._call(op)
+        meta = {
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "serial": str(self._read_config().get("serial", "")),
+            "model": data.get("Device.DeviceInfo.ModelName", ""),
+            "firmware": data.get("Device.DeviceInfo.SoftwareVersion", ""),
+            "param_count": len(data),
+        }
+        name = f"hub-{time.strftime('%Y%m%d-%H%M%S')}.json"
+        path = self._backup_dir() / name
+        path.write_text(json.dumps({"meta": meta, "params": data}, indent=2))
+        path.chmod(0o600)
+        self._prune_backups()
+        return {"ok": True, "file": name, **meta}
+
+    def _prune_backups(self) -> None:
+        files = sorted(self._backup_dir().glob("hub-*.json"), reverse=True)
+        for f in files[self.cfg.backups_keep :]:
+            f.unlink(missing_ok=True)
+
+    def backup_list(self) -> dict[str, Any]:
+        out = []
+        for f in sorted(self._backup_dir().glob("hub-*.json"), reverse=True):
+            try:
+                meta = json.loads(f.read_text()).get("meta", {})
+            except (OSError, ValueError):
+                meta = {}
+            out.append({"file": f.name, "size": f.stat().st_size, **meta})
+        return {"backups": out}
+
+    def _load_backup(self, filename: str) -> dict[str, Any]:
+        if not _BACKUP_RE.match(filename):
+            raise HelperError("invalid", "not a snapshot file name")
+        path = self._backup_dir() / filename
+        if not path.exists():
+            raise HelperError("not_found", "no such snapshot")
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise HelperError("failed", f"snapshot unreadable: {exc}") from exc
+
+    @staticmethod
+    def _parse_fw_rules(
+        params: dict[str, str],
+    ) -> dict[tuple[int, int], dict[str, str]]:
+        rules: dict[tuple[int, int], dict[str, str]] = {}
+        for k, v in params.items():
+            m = re.match(r"Device\.Firewall\.Chain\.(\d+)\.Rule\.(\d+)\.(.+)", k)
+            if m:
+                rules.setdefault((int(m.group(1)), int(m.group(2))), {})[m.group(3)] = v
+        return rules
+
+    def backup_restore_firewall(
+        self, filename: str, apply: bool = False
+    ) -> dict[str, Any]:
+        """Plan (and optionally apply) a scoped firewall restore from a snapshot:
+        the security toggles, system-rule Enable states (by index, never
+        structure), and pimon/HouseSentinel-managed rules (matched by
+        signature). System rules that are missing live are reported, never
+        auto-recreated, so the restore cannot break the baseline."""
+        doc = self._load_backup(filename)
+        saved = doc.get("params", {})
+        snap_rules = self._parse_fw_rules(saved)
+        snap_syn = _as_bool(saved.get(FW_SYNFLOOD + "Enable", "0"))
+        snap_clamp = _as_bool(saved.get(FW_PORTCLAMP + "Enable", "0"))
+
+        live = self.firewall()
+        live_rules = {
+            (r["chain"], r["idx"]): r for ch in live["chains"] for r in ch["rules"]
+        }
+
+        plan: list[dict[str, Any]] = []
+        warnings: list[str] = []
+
+        if live["security"]["synflood"] != snap_syn:
+            plan.append({"kind": "security", "name": "synflood", "to": snap_syn})
+        if live["security"]["portclamping"] != snap_clamp:
+            plan.append({"kind": "security", "name": "portclamping", "to": snap_clamp})
+
+        for (ch, idx), sr in snap_rules.items():
+            if _rule_managed(sr.get("Description", "")):
+                continue
+            lr = live_rules.get((ch, idx))
+            if lr and str(lr.get("Enable", "")) != str(sr.get("Enable", "")):
+                plan.append(
+                    {
+                        "kind": "set_enable",
+                        "chain": ch,
+                        "idx": idx,
+                        "to": sr.get("Enable"),
+                        "desc": sr.get("Description", ""),
+                    }
+                )
+            elif lr is None:
+                warnings.append(
+                    f"system rule chain {ch} #{idx} "
+                    f"({sr.get('Description') or sr.get('Target')}) "
+                    "in backup is missing live — not auto-recreated"
+                )
+
+        snap_m = {
+            _rule_sig(v): (ch, v)
+            for (ch, idx), v in snap_rules.items()
+            if _rule_managed(v.get("Description", ""))
+        }
+        live_m = {
+            _rule_sig(r): (r["chain"], r["idx"], r)
+            for (ch, idx), r in live_rules.items()
+            if _rule_managed(r.get("Description", ""))
+        }
+        for sig, (ch, idx, r) in live_m.items():
+            if sig not in snap_m:
+                plan.append(
+                    {
+                        "kind": "delete",
+                        "chain": ch,
+                        "idx": idx,
+                        "desc": r.get("Description", ""),
+                    }
+                )
+        for sig, (ch, v) in snap_m.items():
+            if sig not in live_m:
+                plan.append(
+                    {
+                        "kind": "add",
+                        "chain": ch,
+                        "rule": v,
+                        "desc": v.get("Description", ""),
+                    }
+                )
+
+        if apply:
+            self._apply_firewall_plan(plan)
+
+        return {
+            "applied": apply,
+            "changes": len(plan),
+            "plan": plan,
+            "warnings": warnings,
+            "backup": doc.get("meta", {}),
+        }
+
+    def _apply_firewall_plan(self, plan: list[dict[str, Any]]) -> None:
+        for step in plan:
+            k = step["kind"]
+            if k == "security":
+                self.set_firewall_security(**{step["name"]: step["to"]})
+            elif k == "set_enable":
+                self.firewall_set_rule(
+                    step["chain"], step["idx"], {"Enable": str(step["to"])}
+                )
+            elif k == "delete":
+                self.firewall_delete_rule(step["chain"], step["idx"])
+            elif k == "add":
+                fields = {f: v for f, v in step["rule"].items() if f in _RULE_FIELDS}
+                self.firewall_add_rule(step["chain"], fields)
