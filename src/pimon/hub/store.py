@@ -24,6 +24,23 @@ CREATE TABLE IF NOT EXISTS samples (
     PRIMARY KEY (node, metric, ts)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS samples_ts ON samples (ts);
+CREATE TABLE IF NOT EXISTS client_samples (
+    node   TEXT    NOT NULL,
+    mac    TEXT    NOT NULL,
+    metric TEXT    NOT NULL,   -- 'rx' | 'tx', cumulative WAN bytes
+    ts     INTEGER NOT NULL,
+    value  REAL,
+    PRIMARY KEY (node, mac, metric, ts)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS client_samples_ts ON client_samples (ts);
+CREATE TABLE IF NOT EXISTS clients (
+    node      TEXT NOT NULL,
+    mac       TEXT NOT NULL,
+    name      TEXT,
+    ip        TEXT,
+    last_seen REAL,
+    PRIMARY KEY (node, mac)
+);
 CREATE TABLE IF NOT EXISTS audit (
     id      INTEGER PRIMARY KEY,
     ts      REAL    NOT NULL,
@@ -137,6 +154,106 @@ class Store:
                 out[metric] = [(int(t), round(v, 3)) for t, v in rows]
         return out
 
+    # -------------------------------------------------- per-client traffic
+    def client_write(self, node: str, ts: float, rows: list[dict[str, Any]]) -> None:
+        """Record a router poll: each row is {mac, name?, ip?, rx?, tx?} where
+        rx/tx are cumulative WAN byte counters."""
+        ts = int(ts)
+        with self._lock, self._conn:
+            for r in rows:
+                mac = r.get("mac")
+                if not mac:
+                    continue
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO clients (node, mac, name, ip, last_seen) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (node, mac, r.get("name"), r.get("ip"), ts),
+                )
+                for metric in ("rx", "tx"):
+                    v = r.get(metric)
+                    if v is not None:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO client_samples "
+                            "(node, mac, metric, ts, value) VALUES (?, ?, ?, ?, ?)",
+                            (node, mac, metric, ts, float(v)),
+                        )
+
+    def client_usage(
+        self, node: str, since: float, until: float | None = None
+    ) -> dict[str, Any]:
+        """Bytes used per device in the window, from the cumulative counters.
+        Sums positive consecutive deltas (a negative delta is a counter reset
+        on reconnect/reboot and is skipped). Returns a per-device ranking and
+        the network totals."""
+        until = until or time.time()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT mac, metric, SUM(d) FROM ("
+                "  SELECT mac, metric, value - LAG(value) OVER "
+                "    (PARTITION BY mac, metric ORDER BY ts) AS d"
+                "  FROM client_samples"
+                "  WHERE node = ? AND ts BETWEEN ? AND ?"
+                ") WHERE d >= 0 GROUP BY mac, metric",
+                (node, int(since), int(until)),
+            ).fetchall()
+            names = dict(
+                self._conn.execute(
+                    "SELECT mac, name FROM clients WHERE node = ?", (node,)
+                ).fetchall()
+            )
+            seen = dict(
+                self._conn.execute(
+                    "SELECT mac, last_seen FROM clients WHERE node = ?", (node,)
+                ).fetchall()
+            )
+        by_mac: dict[str, dict[str, float]] = {}
+        for mac, metric, total in rows:
+            by_mac.setdefault(mac, {})[metric] = float(total or 0.0)
+        clients = [
+            {
+                "mac": mac,
+                "name": names.get(mac) or "",
+                "last_seen": seen.get(mac),
+                "rx": v.get("rx", 0.0),
+                "tx": v.get("tx", 0.0),
+                "total": v.get("rx", 0.0) + v.get("tx", 0.0),
+            }
+            for mac, v in by_mac.items()
+        ]
+        clients.sort(key=lambda c: c["total"], reverse=True)
+        return {
+            "clients": clients,
+            "network": {
+                "rx": sum(c["rx"] for c in clients),
+                "tx": sum(c["tx"] for c in clients),
+            },
+            "since": int(since),
+            "until": int(until),
+        }
+
+    def client_series(
+        self, node: str, mac: str, since: float, until: float | None = None
+    ) -> dict[str, list[tuple[int, float]]]:
+        """Per-device throughput (bytes/s) over time, bucketed to <=MAX_POINTS
+        points, from the cumulative counters."""
+        until = until or time.time()
+        bucket = max(1, int((until - since) / MAX_POINTS))
+        out: dict[str, list[tuple[int, float]]] = {}
+        with self._lock:
+            for metric in ("rx", "tx"):
+                rows = self._conn.execute(
+                    "SELECT (ts / ?) * ? AS t, MAX(d) FROM ("
+                    "  SELECT ts,"
+                    "    (value - LAG(value) OVER (ORDER BY ts)) /"
+                    "    NULLIF(ts - LAG(ts) OVER (ORDER BY ts), 0) AS d"
+                    "  FROM client_samples"
+                    "  WHERE node = ? AND mac = ? AND metric = ? AND ts BETWEEN ? AND ?"
+                    ") WHERE d >= 0 GROUP BY t ORDER BY t",
+                    (bucket, bucket, node, mac, metric, int(since), int(until)),
+                ).fetchall()
+                out[metric] = [(int(t), round(v, 2)) for t, v in rows if v is not None]
+        return out
+
     def audit_write(
         self,
         user: str | None,
@@ -177,5 +294,8 @@ class Store:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "DELETE FROM samples WHERE ts < ?", (int(older_than),)
+            )
+            self._conn.execute(
+                "DELETE FROM client_samples WHERE ts < ?", (int(older_than),)
             )
             return cur.rowcount

@@ -94,6 +94,9 @@ class HubConfig(BaseModel):
     info_refresh_s: float = Field(default=600.0, ge=30.0)
     request_timeout_s: float = Field(default=4.0, gt=0)
     retention_days: float = Field(default=7.0, gt=0)
+    # Per-device router traffic is sampled on a slower loop than metrics: each
+    # poll opens a short USP session to the hub, so once every few minutes.
+    router_poll_interval_s: float = Field(default=300.0, ge=30.0, le=3600.0)
     # Password login. With proxy_auth set too, it is accepted only from the
     # hub host itself (e.g. through an SSH tunnel): the way in when the front
     # door is down.

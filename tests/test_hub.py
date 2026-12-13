@@ -210,6 +210,108 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
+def _router_config(tmp_path: Path) -> HubConfig:
+    token_file = tmp_path / "pi1.token"
+    token_file.write_text(TOKEN)
+    token_file.chmod(0o600)
+    return HubConfig.model_validate(
+        {
+            "database": str(tmp_path / "hub.db"),
+            "nodes": [
+                {
+                    "name": "pi1",
+                    "url": "http://pi1:9101",
+                    "token_file": str(token_file),
+                    "admin_token_file": str(token_file),
+                },
+            ],
+        }
+    )
+
+
+def _router_transport(clients: list[dict]) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("authorization") != f"Bearer {TOKEN}":
+            return httpx.Response(401)
+        if request.url.path == "/api/v1/metrics":
+            return httpx.Response(200, json={**SNAPSHOT, "timestamp": time.time()})
+        if request.url.path == "/api/v1/info":
+            return httpx.Response(200, json={"hostname": "pi1"})
+        if request.url.path == "/api/v1/router/clients":
+            return httpx.Response(200, json={"clients": clients, "count": len(clients)})
+        return httpx.Response(404)
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.anyio
+async def test_poll_router_records_client_traffic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pimon.hub.poller as pmod
+
+    clock = [time.time()]
+    monkeypatch.setattr(pmod.time, "time", lambda: clock[0])
+    cfg = _router_config(tmp_path)
+    store = Store(cfg.database)
+    clients = [
+        {
+            "mac": "AA:BB:CC:00:00:01",
+            "hostname": "phone",
+            "ip": "192.168.1.5",
+            "wan_bytes_recv": 1000,
+            "wan_bytes_sent": 200,
+        },
+        {
+            "mac": "AA:BB:CC:00:00:02",
+            "hostname": "idle",
+            "ip": "0.0.0.0",
+            "wan_bytes_recv": 0,
+            "wan_bytes_sent": 0,
+        },
+    ]
+    poller = Poller(cfg, store, transport=_router_transport(clients))
+    await poller.poll_all()  # marks pi1 online
+    await poller.poll_router(poller.nodes["pi1"])
+    assert poller.nodes["pi1"].router_enabled is True
+    # second poll, 300 s later, with higher counters so there is a delta
+    clock[0] += 300
+    clients[0]["wan_bytes_recv"] = 4000
+    clients[0]["wan_bytes_sent"] = 700
+    await poller.poll_router(poller.nodes["pi1"])
+    usage = store.client_usage("pi1", since=clock[0] - 3600)
+    by = {c["mac"]: c for c in usage["clients"]}
+    assert by["AA:BB:CC:00:00:01"]["rx"] == 3000
+    assert by["AA:BB:CC:00:00:01"]["tx"] == 500
+    # the all-zero idle device was never stored
+    assert "AA:BB:CC:00:00:02" not in by
+    await poller.stop()
+    store.close()
+
+
+@pytest.mark.anyio
+async def test_poll_router_disables_on_403(tmp_path: Path) -> None:
+    cfg = _router_config(tmp_path)
+    store = Store(cfg.database)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/metrics":
+            return httpx.Response(200, json={**SNAPSHOT, "timestamp": time.time()})
+        if request.url.path == "/api/v1/info":
+            return httpx.Response(200, json={"hostname": "pi1"})
+        if request.url.path == "/api/v1/router/clients":
+            return httpx.Response(403, json={"detail": "router disabled"})
+        return httpx.Response(404)
+
+    poller = Poller(cfg, store, transport=httpx.MockTransport(handler))
+    await poller.poll_all()
+    assert poller.nodes["pi1"].online
+    await poller.poll_router(poller.nodes["pi1"])
+    assert poller.nodes["pi1"].router_enabled is False
+    await poller.stop()
+    store.close()
+
+
 ADMIN = "a" * 40
 PW = "a-long-test-password"
 RECORDS_TEXT = (

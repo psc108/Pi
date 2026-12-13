@@ -464,6 +464,9 @@ tr.dev-row.owned > td:nth-child(2) { border-left: 3px solid var(--g-self, #10b98
 .rtr-bk-plan { margin: 10px 0; }
 tr.rtr-blocked td { background: color-mix(in srgb, var(--g-deauth, #ef4444) 10%, transparent); }
 .rtr-reapply { font-size: 12px; vertical-align: middle; }
+.rtr-usage-ranges { margin-left: 8px; display: inline-flex; gap: 4px; }
+.rtr-usage-ranges .btn { font-size: 12px; padding: 1px 8px; }
+.rtr-usage-net { display: flex; flex-wrap: wrap; gap: 6px 22px; }
 .gmap-body { display: flex; gap: 12px; align-items: flex-start; }
 .gmap-stage { position: relative; flex: 1 1 auto; min-width: 0; }
 .gmap-targets { flex: 0 0 250px; max-height: 640px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }

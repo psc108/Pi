@@ -31,6 +31,8 @@ class NodeState:
     latency_ms: float | None = None
     token: str | None = field(default=None, repr=False)
     admin_token: str | None = field(default=None, repr=False)
+    # None = not yet probed, False = node has no reachable router, True = has one.
+    router_enabled: bool | None = None
 
 
 class Poller:
@@ -49,6 +51,7 @@ class Poller:
         self.transport = transport
         self._clients: dict[str, httpx.AsyncClient] = {}
         self._task: asyncio.Task[None] | None = None
+        self._router_task: asyncio.Task[None] | None = None
         self._last_prune = 0.0
 
     def client(self, node: NodeConfig) -> httpx.AsyncClient:
@@ -78,12 +81,16 @@ class Poller:
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name="pimon-poller")
+        self._router_task = asyncio.create_task(
+            self._run_router(), name="pimon-router-poller"
+        )
 
     async def stop(self) -> None:
-        if self._task:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+        for task in (self._task, self._router_task):
+            if task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         for client in self._clients.values():
             await client.aclose()
 
@@ -94,6 +101,67 @@ class Poller:
             await self._maybe_prune()
             elapsed = time.monotonic() - started
             await asyncio.sleep(max(0.5, self.cfg.poll_interval_s - elapsed))
+
+    async def _run_router(self) -> None:
+        # A separate, slower loop: router polls open a USP session and can take
+        # seconds, so they must never stall the 5 s metrics loop.
+        await asyncio.sleep(2.0)  # let the first metrics poll set online status
+        while True:
+            states = list(self.nodes.values())
+            await asyncio.gather(
+                *(self.poll_router(s) for s in states), return_exceptions=True
+            )
+            await asyncio.sleep(self.cfg.router_poll_interval_s)
+
+    async def poll_router(self, state: NodeState) -> None:
+        """Sample per-device WAN byte counters from a node's router, if it has
+        one. Best-effort: never marks the node down, never raises."""
+        node = state.config
+        if not state.online or state.router_enabled is False:
+            return
+        if node.admin_token_file is None:
+            state.router_enabled = False
+            return
+        try:
+            if state.admin_token is None:
+                state.admin_token = await asyncio.to_thread(
+                    read_secret, node.admin_token_file
+                )
+            headers = {"Authorization": f"Bearer {state.admin_token}"}
+            client = self.client(node)
+            # USP session can take several seconds; override the short default.
+            resp = await client.get(
+                "/api/v1/router/clients", headers=headers, timeout=35.0
+            )
+            if resp.status_code in (403, 404):
+                state.router_enabled = False  # no router on this node
+                return
+            if resp.status_code == 401:
+                state.admin_token = None
+                return
+            resp.raise_for_status()
+            data = resp.json()
+        except (httpx.HTTPError, ConfigError, ValueError) as exc:
+            # Transient (router briefly unreachable, timeout): try again later.
+            log.debug("router poll for %s failed: %s", node.name, exc)
+            return
+        state.router_enabled = True
+        rows = [
+            {
+                "mac": c["mac"],
+                "name": c.get("hostname"),
+                "ip": c.get("ip"),
+                "rx": c.get("wan_bytes_recv"),
+                "tx": c.get("wan_bytes_sent"),
+            }
+            for c in (data.get("clients") or [])
+            if c.get("mac") and (c.get("wan_bytes_recv") or c.get("wan_bytes_sent"))
+        ]
+        if rows:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    self.store.client_write, node.name, time.time(), rows
+                )
 
     async def poll_all(self) -> None:
         states = list(self.nodes.values())  # nodes may join or leave meanwhile

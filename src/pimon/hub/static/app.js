@@ -5213,7 +5213,7 @@ async function renderCapturePage(node) {
 
 // ---------------------------------------------------------------- Router (USP)
 
-const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, fetched: 0, busy: false };
+const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, usageMinutes: 1440, fetched: 0, busy: false };
 
 function routerState(st) {
   if (!st || !st.configured) return ["offline", "Not set up"];
@@ -5258,12 +5258,13 @@ function ensureRouterLayout(node) {
       </details>
       <div class="rtr-wifi admin-only"></div>
       <div class="rtr-clients"></div>
+      <div class="rtr-usage admin-only"></div>
       <div class="rtr-pf admin-only"></div>
       <div class="rtr-firewall admin-only"></div>
       <div class="rtr-backups admin-only"></div>
     </section>
   </div>`;
-  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, fetched: 0, busy: false });
+  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, usageMinutes: rtr.usageMinutes || 1440, fetched: 0, busy: false });
   const root = $("#rtr-root");
   root.querySelector(".rtr-save").addEventListener("click", () => routerSaveConfig(node));
   root.querySelector(".rtr-forget").addEventListener("click", () => routerForget(node));
@@ -5294,18 +5295,19 @@ async function renderRouterPage(node) {
   rtr.status = st;
   rtr.config = cfg;
   if (st.configured && st.reachable) {
-    const [wifi, clients, pf, firewall, backups] = await Promise.all([
+    const [wifi, clients, pf, firewall, backups, usage] = await Promise.all([
       apiGet(`/api/nodes/${enc(node)}/router/wifi`).catch(() => null),
       apiGet(`/api/nodes/${enc(node)}/router/clients`).catch(() => null),
       apiGet(`/api/nodes/${enc(node)}/router/portmappings`).catch(() => null),
       apiGet(`/api/nodes/${enc(node)}/router/firewall`).catch(() => null),
       apiGet(`/api/nodes/${enc(node)}/router/backups`).catch(() => null),
+      apiGet(`/api/nodes/${enc(node)}/router/usage?minutes=${rtr.usageMinutes}`).catch(() => null),
     ]);
     if (rtr.node !== node) return;
     rtr.wifi = wifi; rtr.clients = clients; rtr.pf = pf;
-    rtr.firewall = firewall; rtr.backups = backups;
+    rtr.firewall = firewall; rtr.backups = backups; rtr.usage = usage;
   } else {
-    rtr.wifi = rtr.clients = rtr.pf = rtr.firewall = rtr.backups = null;
+    rtr.wifi = rtr.clients = rtr.pf = rtr.firewall = rtr.backups = rtr.usage = null;
   }
   rtr.fetched = Date.now();
   renderRouter(node);
@@ -5347,6 +5349,7 @@ function renderRouter(node) {
 
   renderRouterWifi(root);
   renderRouterClients(root);
+  renderRouterUsage(root);
   renderRouterPf(root);
   renderRouterFirewall(root);
   renderRouterBackups(root);
@@ -5392,6 +5395,44 @@ function renderRouterClients(root) {
     ${rows ? `<table class="wt-table"><thead><tr><th>Name</th><th>MAC</th><th>IP</th><th></th><th>Via</th>${admin ? "<th></th>" : ""}</tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No devices reported.</p>`}`;
   const re = root.querySelector(".rtr-reapply");
   if (re) re.addEventListener("click", () => routerReapply(root.dataset.node || rtr.node));
+}
+
+const RTR_USAGE_RANGES = [[60, "1h"], [1440, "24h"], [10080, "7d"], [43200, "30d"]];
+
+function renderRouterUsage(root) {
+  const u = rtr.usage;
+  const el = root.querySelector(".rtr-usage");
+  if (!el) return;
+  const ranges = RTR_USAGE_RANGES.map(([m, l]) =>
+    `<button type="button" class="btn ${rtr.usageMinutes === m ? "on" : ""}" data-usage-range="${m}">${l}</button>`).join("");
+  if (!u) {
+    el.innerHTML = `<h3>Data usage <span class="rtr-usage-ranges">${ranges}</span></h3><p class="muted">No usage recorded yet — the hub samples the router every few minutes, so totals appear once a couple of polls have run.</p>`;
+  } else {
+    const net = u.network || { rx: 0, tx: 0 };
+    const rows = (u.clients || []).filter((c) => c.total > 0).map((c) =>
+      `<tr><td>${esc(c.name || "(unknown)")}</td><td class="mono">${esc(c.mac)}</td>
+        <td>${fmtBytes(c.rx)}</td><td>${fmtBytes(c.tx)}</td><td><b>${fmtBytes(c.total)}</b></td></tr>`).join("");
+    el.innerHTML = `<h3>Data usage <span class="rtr-usage-ranges">${ranges}</span></h3>
+      <div class="info-box rtr-usage-net">
+        <span><span class="muted">Whole network</span> <b>${fmtBytes(net.rx + net.tx)}</b></span>
+        <span><span class="muted">↓ download</span> ${fmtBytes(net.rx)}</span>
+        <span><span class="muted">↑ upload</span> ${fmtBytes(net.tx)}</span>
+      </div>
+      ${rows ? `<table class="wt-table"><thead><tr><th>Device</th><th>MAC</th><th>↓ Download</th><th>↑ Upload</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No traffic in this window.</p>`}`;
+  }
+  el.querySelectorAll("button[data-usage-range]").forEach((b) =>
+    b.addEventListener("click", () => routerUsageRange(root.dataset.node || rtr.node, Number(b.dataset.usageRange))));
+}
+
+async function routerUsageRange(node, minutes) {
+  rtr.usageMinutes = minutes;
+  const root = $("#rtr-root");
+  rtr.usage = null;
+  renderRouterUsage(root);  // show the spinner-ish empty state immediately
+  try {
+    rtr.usage = await apiGet(`/api/nodes/${enc(node)}/router/usage?minutes=${minutes}`);
+  } catch { rtr.usage = null; }
+  if (rtr.node === node) renderRouterUsage(root);
 }
 
 function renderRouterPf(root) {

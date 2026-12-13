@@ -199,6 +199,30 @@ def create_app(
             "series": store.history(name, wanted, since),
         }
 
+    @app.get("/api/nodes/{name}/router/usage")
+    def router_usage(
+        name: str,
+        minutes: int = Query(1440, ge=1, le=MAX_HISTORY_MINUTES),
+    ) -> dict[str, Any]:
+        _node(name)
+        since = time.time() - minutes * 60
+        return {"node": name, "minutes": minutes, **store.client_usage(name, since)}
+
+    @app.get("/api/nodes/{name}/router/usage/{mac}")
+    def router_usage_client(
+        name: str,
+        mac: str,
+        minutes: int = Query(1440, ge=1, le=MAX_HISTORY_MINUTES),
+    ) -> dict[str, Any]:
+        _node(name)
+        since = time.time() - minutes * 60
+        return {
+            "node": name,
+            "mac": mac.upper(),
+            "minutes": minutes,
+            "series": store.client_series(name, mac.upper(), since),
+        }
+
     app.include_router(create_router(cfg, poller, store, control, assessments))
     app.include_router(create_cluster_router(cfg, poller, store, registry, assessments))
     app.include_router(create_assess_router(poller, assessments))
