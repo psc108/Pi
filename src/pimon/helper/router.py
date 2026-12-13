@@ -124,6 +124,10 @@ def _ssid_view(idx: int, d: dict[str, str]) -> dict[str, Any]:
         "enabled": _as_bool(_first(d, "Enable", default="0")),
         "status": _first(d, "Status"),
         "bssid": _first(d, "BSSID", "MACAddress"),
+        # Reference to the Radio this SSID runs on, e.g. "Device.WiFi.Radio.2";
+        # used to label the band (a multi-band hub repeats each SSID per band).
+        "radio_ref": _first(d, "LowerLayers"),
+        "band": "",
     }
 
 
@@ -361,6 +365,12 @@ class RouterController:
         ssids = [
             _ssid_view(i, d) for i, d in _group_by_instance(flat, WIFI_SSID).items()
         ]
+        # Label each SSID with its radio's band (SSID.LowerLayers -> Radio.<n>).
+        band_by_radio = {r["index"]: r["band"] for r in radios}
+        for s in ssids:
+            m = re.search(r"Radio\.(\d+)", s.get("radio_ref") or "")
+            if m:
+                s["band"] = band_by_radio.get(int(m.group(1)), "")
         return {"radios": radios, "ssids": ssids}
 
     def portmappings(self) -> dict[str, Any]:

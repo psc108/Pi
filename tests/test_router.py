@@ -190,10 +190,13 @@ def test_wifi_parses_radios_and_ssids(connected: RouterController) -> None:
         "Device.WiFi.Radio.1.OperatingFrequencyBand": "2.4GHz",
         "Device.WiFi.SSID.1.SSID": "EE-QGX326",
         "Device.WiFi.SSID.1.Enable": "1",
+        "Device.WiFi.SSID.1.LowerLayers": "Device.WiFi.Radio.1.",
     }
     out = connected.wifi()
     assert out["radios"][0]["enabled"] is True
     assert out["ssids"][0]["ssid"] == "EE-QGX326"
+    # SSID labelled with its radio's band via LowerLayers.
+    assert out["ssids"][0]["band"] == "2.4GHz"
 
 
 def test_set_ssid_enabled_issues_set(connected: RouterController) -> None:

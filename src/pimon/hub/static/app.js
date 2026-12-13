@@ -5350,7 +5350,7 @@ function renderRouterWifi(root) {
       <td>${badge(r.enabled ? "good" : "offline", r.enabled ? "on" : "off")}</td>
       <td class="wt-act"><button type="button" class="btn" data-radio="${r.index}" data-on="${r.enabled ? 0 : 1}">${r.enabled ? "Turn off" : "Turn on"}</button></td></tr>`).join("");
   const ssids = (w.ssids || []).map((s) =>
-    `<tr><td><span class="mono">${esc(s.ssid || "(hidden)")}</span></td>
+    `<tr><td><span class="mono">${esc(s.ssid || "(hidden)")}</span>${s.band ? ` <span class="chip">${esc(s.band)}</span>` : ""}</td>
       <td>${badge(s.enabled ? "good" : "offline", s.enabled ? "on" : "off")}</td>
       <td class="wt-act"><button type="button" class="btn" data-ssid="${s.index}" data-on="${s.enabled ? 0 : 1}">${s.enabled ? "Turn off" : "Turn on"}</button>
         <button type="button" class="btn" data-rename="${s.index}" data-cur="${esc(s.ssid || "")}">Rename</button>
