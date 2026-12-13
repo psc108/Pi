@@ -210,6 +210,28 @@ class RouterMacRequest(BaseModel):
     mac: str = Field(min_length=12, max_length=17)
 
 
+class RouterPauseRequest(BaseModel):
+    mac: str = Field(min_length=12, max_length=17)
+    minutes: int = Field(ge=1, le=7 * 24 * 60)
+
+
+class RouterScheduleAddRequest(BaseModel):
+    mac: str = Field(min_length=12, max_length=17)
+    days: str = Field(default="", max_length=20)
+    start: str = Field(min_length=1, max_length=5)
+    end: str = Field(min_length=1, max_length=5)
+    label: str = Field(default="", max_length=60)
+
+
+class RouterScheduleIdRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=16)
+
+
+class RouterScheduleEnableRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=16)
+    enabled: bool
+
+
 class CaptureInspectRequest(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -653,6 +675,33 @@ def create_app(
     @app.post("/api/v1/router/reconcile", dependencies=admin)
     def router_reconcile() -> Any:
         return call({"op": "router_reconcile"})
+
+    @app.post("/api/v1/router/pause", dependencies=admin)
+    def router_pause(body: RouterPauseRequest) -> Any:
+        return call({"op": "router_pause", "mac": body.mac, "minutes": body.minutes})
+
+    @app.post("/api/v1/router/schedule", dependencies=admin)
+    def router_schedule_add(body: RouterScheduleAddRequest) -> Any:
+        return call(
+            {
+                "op": "router_schedule_add",
+                "mac": body.mac,
+                "days": body.days,
+                "start": body.start,
+                "end": body.end,
+                "label": body.label,
+            }
+        )
+
+    @app.post("/api/v1/router/schedule/delete", dependencies=admin)
+    def router_schedule_delete(body: RouterScheduleIdRequest) -> Any:
+        return call({"op": "router_schedule_delete", "id": body.id})
+
+    @app.post("/api/v1/router/schedule/enable", dependencies=admin)
+    def router_schedule_enable(body: RouterScheduleEnableRequest) -> Any:
+        return call(
+            {"op": "router_schedule_enable", "id": body.id, "enabled": body.enabled}
+        )
 
     @app.get("/api/v1/capture/keys", dependencies=admin)
     def capture_keys() -> Any:

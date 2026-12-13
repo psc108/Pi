@@ -14,9 +14,11 @@ that router support is not installed when asked to talk to a hub.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import re
 import time
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -228,6 +230,50 @@ def _norm_mac(mac: str) -> str:
     if not _MAC_RE.match(m):
         raise HelperError("invalid", "not a MAC address (expected aa:bb:cc:dd:ee:ff)")
     return m
+
+
+def _norm_days(days: str) -> str:
+    """Normalise a weekday spec to sorted, deduped comma digits 0(Mon)-6(Sun).
+    Empty means every day."""
+    out = sorted(
+        {int(d) for d in str(days).split(",") if d.strip() != "" and 0 <= int(d) <= 6}
+    )
+    return ",".join(str(d) for d in out)
+
+
+def _parse_hhmm(value: str | int) -> int:
+    """Accept 'HH:MM' or minutes-from-midnight; return 0-1439."""
+    if isinstance(value, int):
+        minute = value
+    elif ":" in str(value):
+        h, m = str(value).split(":", 1)
+        minute = int(h) * 60 + int(m)
+    else:
+        minute = int(value)
+    if not 0 <= minute <= 1439:
+        raise HelperError("invalid", "time must be between 00:00 and 23:59")
+    return minute
+
+
+def _schedule_active(
+    days: str, start_min: int, end_min: int, now: datetime.datetime | None = None
+) -> bool:
+    """Is this recurring window active at `now`? Windows that wrap past midnight
+    (end < start) carry their morning part into the day the window started."""
+    now = now or datetime.datetime.now()
+    minute = now.hour * 60 + now.minute
+    day = now.weekday()  # Mon=0 .. Sun=6
+    days_set = {int(d) for d in str(days).split(",") if d.strip() != ""}
+    everyday = not days_set
+    if start_min == end_min:
+        return False
+    if start_min < end_min:
+        return (everyday or day in days_set) and start_min <= minute < end_min
+    # wraps midnight: evening part today, morning part belongs to the day
+    # whose window started yesterday.
+    if (everyday or day in days_set) and minute >= start_min:
+        return True
+    return bool((everyday or ((day - 1) % 7) in days_set) and minute < end_min)
 
 
 def _find_iface(flat: dict[str, str], name: str) -> int | None:
@@ -530,11 +576,25 @@ class RouterController:
         flat = self._call(lambda c: c.get([HOSTS]))
         hosts = [_host_view(i, d) for i, d in _group_by_instance(flat, HOSTS).items()]
         hosts = [h for h in hosts if h["mac"]]
-        blocked, _ = self._read_blocks()
+        st = self._read_state()
+        now = time.time()
+        eff = self._effective(st, now)
         for h in hosts:
-            h["blocked"] = h["mac"] in blocked
+            mac = h["mac"]
+            h["blocked"] = mac in st["blocked"]
+            h["block_reason"] = eff.get(mac, "")
+            pu = st["pauses"].get(mac)
+            h["paused_until"] = pu if pu and pu > now else None
         hosts.sort(key=lambda h: (not h["active"], h["hostname"].lower()))
-        return {"clients": hosts, "count": len(hosts), "blocked_count": len(blocked)}
+        # The poller reconciles each cadence only when there is intent to maintain.
+        reconcile_due = bool(st["blocked"] or st["schedules"] or eff)
+        return {
+            "clients": hosts,
+            "count": len(hosts),
+            "blocked_count": len(st["blocked"]),
+            "effective_count": len(eff),
+            "reconcile_due": reconcile_due,
+        }
 
     def wifi(self) -> dict[str, Any]:
         flat = self._call(lambda c: c.get([WIFI_RADIO, WIFI_SSID]))
@@ -948,58 +1008,174 @@ class RouterController:
                 self.firewall_add_rule(step["chain"], fields)
 
     # ------------------------------------------------- per-device blocking
-    # Blocking is intent-driven: a MAC is in the local block store, and
-    # reconcile() makes the hub's firewall match that intent by adding/removing
-    # Drop rules for the device's *current* addresses (refreshed each run, so
-    # DHCP changes and rotating privacy IPv6 are followed). A DHCP reservation
-    # is pinned for each blocked device so its IPv4 stays put between runs.
-    # There is no poller yet, so reconcile runs on each block/unblock and on an
-    # explicit "re-apply" — the UI offers that for after an address rotates.
+    # Blocking is intent-driven: the local block store holds three kinds of
+    # intent — a manual block (indefinite), a timed pause (block until an
+    # epoch), and recurring schedules (block during a weekly window). reconcile()
+    # computes the set of MACs that should be blocked *right now* and makes the
+    # hub's firewall match by adding/removing Drop rules for each device's
+    # *current* addresses (refreshed each run, so DHCP changes and rotating
+    # privacy IPv6 are followed). A DHCP reservation is pinned for the stable
+    # managed set (manual + scheduled, not transient pauses) so IPv4 stays put.
+    # The hub poller calls reconcile() each router cadence, so schedules apply
+    # and elapsed pauses lift automatically; block/unblock/pause reconcile at
+    # once, and the UI also offers an explicit "re-apply".
     def _blocks_path(self) -> Path:
         return self.cfg.state_dir / "blocks.json"
 
-    def _read_blocks(self) -> tuple[set[str], dict[str, str]]:
+    def _read_state(self) -> dict[str, Any]:
         try:
             data = json.loads(self._blocks_path().read_text())
         except (OSError, ValueError):
             data = {}
-        blocked = {str(m).upper() for m in data.get("blocked", [])}
-        resv = {
-            str(k).upper(): str(v) for k, v in (data.get("reservations") or {}).items()
+        pauses: dict[str, int] = {}
+        for k, v in (data.get("pauses") or {}).items():
+            with contextlib.suppress(ValueError, TypeError):
+                pauses[str(k).upper()] = int(v)
+        schedules = [s for s in (data.get("schedules") or []) if isinstance(s, dict)]
+        return {
+            "blocked": {str(m).upper() for m in data.get("blocked", [])},
+            "reservations": {
+                str(k).upper(): str(v)
+                for k, v in (data.get("reservations") or {}).items()
+            },
+            "pauses": pauses,
+            "schedules": schedules,
         }
-        return blocked, resv
 
-    def _write_blocks(self, blocked: set[str], resv: dict[str, str]) -> None:
+    def _write_state(self, st: dict[str, Any]) -> None:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
         path = self._blocks_path()
         tmp = path.with_suffix(".tmp")
         tmp.write_text(
-            json.dumps({"blocked": sorted(blocked), "reservations": resv}, indent=2)
+            json.dumps(
+                {
+                    "blocked": sorted(st["blocked"]),
+                    "reservations": st["reservations"],
+                    "pauses": {k: st["pauses"][k] for k in sorted(st["pauses"])},
+                    "schedules": st["schedules"],
+                },
+                indent=2,
+            )
         )
         tmp.chmod(0o600)
         tmp.replace(path)
 
+    def _effective(self, st: dict[str, Any], now: float) -> dict[str, str]:
+        """MAC -> reason ('manual' | 'paused' | 'schedule') for every device
+        that should be blocked at `now`. Manual wins, then pause, then schedule."""
+        eff: dict[str, str] = {}
+        when = datetime.datetime.fromtimestamp(now)
+        for s in st["schedules"]:
+            if not s.get("enabled", True):
+                continue
+            if _schedule_active(
+                str(s.get("days", "")),
+                int(s.get("start_min", 0)),
+                int(s.get("end_min", 0)),
+                when,
+            ):
+                eff[str(s.get("mac", "")).upper()] = "schedule"
+        for mac, until in st["pauses"].items():
+            if until > now:
+                eff[mac] = "paused"
+        for mac in st["blocked"]:
+            eff[mac] = "manual"
+        eff.pop("", None)
+        return eff
+
     def blocks_list(self) -> dict[str, Any]:
-        blocked, _ = self._read_blocks()
-        return {"blocked": sorted(blocked)}
+        st = self._read_state()
+        now = time.time()
+        pauses = {m: u for m, u in st["pauses"].items() if u > now}
+        return {
+            "blocked": sorted(st["blocked"]),
+            "pauses": pauses,
+            "schedules": st["schedules"],
+            "effective": sorted(self._effective(st, now)),
+        }
 
     def block_client(self, mac: str) -> dict[str, Any]:
         mac = _norm_mac(mac)
-        blocked, resv = self._read_blocks()
-        blocked.add(mac)
-        self._write_blocks(blocked, resv)
+        st = self._read_state()
+        st["blocked"].add(mac)
+        st["pauses"].pop(mac, None)  # a manual block supersedes any pause
+        self._write_state(st)
         return self.reconcile()
 
     def unblock_client(self, mac: str) -> dict[str, Any]:
         mac = _norm_mac(mac)
-        blocked, resv = self._read_blocks()
-        blocked.discard(mac)
-        self._write_blocks(blocked, resv)
+        st = self._read_state()
+        st["blocked"].discard(mac)
+        st["pauses"].pop(mac, None)  # Unblock also lifts a pause
+        self._write_state(st)
+        return self.reconcile()
+
+    def pause_client(self, mac: str, minutes: int) -> dict[str, Any]:
+        mac = _norm_mac(mac)
+        if not 1 <= int(minutes) <= 7 * 24 * 60:
+            raise HelperError("invalid", "pause minutes must be between 1 and 10080")
+        st = self._read_state()
+        st["pauses"][mac] = int(time.time() + int(minutes) * 60)
+        self._write_state(st)
+        return self.reconcile()
+
+    def schedule_add(
+        self, mac: str, days: str, start: str | int, end: str | int, label: str = ""
+    ) -> dict[str, Any]:
+        mac = _norm_mac(mac)
+        start_min = _parse_hhmm(start)
+        end_min = _parse_hhmm(end)
+        if start_min == end_min:
+            raise HelperError("invalid", "schedule start and end must differ")
+        st = self._read_state()
+        st["schedules"].append(
+            {
+                "id": uuid.uuid4().hex[:8],
+                "mac": mac,
+                "days": _norm_days(days),
+                "start_min": start_min,
+                "end_min": end_min,
+                "enabled": True,
+                "label": str(label)[:60],
+            }
+        )
+        self._write_state(st)
+        return self.reconcile()
+
+    def schedule_delete(self, schedule_id: str) -> dict[str, Any]:
+        st = self._read_state()
+        st["schedules"] = [s for s in st["schedules"] if s.get("id") != schedule_id]
+        self._write_state(st)
+        return self.reconcile()
+
+    def schedule_set_enabled(self, schedule_id: str, enabled: bool) -> dict[str, Any]:
+        st = self._read_state()
+        found = False
+        for s in st["schedules"]:
+            if s.get("id") == schedule_id:
+                s["enabled"] = bool(enabled)
+                found = True
+        if not found:
+            raise HelperError("not_found", "no schedule with that id")
+        self._write_state(st)
         return self.reconcile()
 
     def reconcile(self) -> dict[str, Any]:
-        """Make the hub's firewall + reservations match the block store."""
-        blocked, resv = self._read_blocks()
+        """Make the hub's firewall + reservations match the block store's
+        *effective* state now (manual + active pauses + active schedules)."""
+        st = self._read_state()
+        now = time.time()
+        # Drop elapsed pauses so the store does not grow stale entries.
+        st["pauses"] = {m: u for m, u in st["pauses"].items() if u > now}
+        eff = self._effective(st, now)
+        blocked = set(eff)
+        # Reservations pin only the stable managed set, not transient pauses.
+        stable = set(st["blocked"]) | {
+            str(s.get("mac", "")).upper()
+            for s in st["schedules"]
+            if s.get("enabled", True)
+        }
+        stable.discard("")
 
         def op(c) -> dict[str, Any]:
             ipi = c.get([IP_INTERFACE])
@@ -1031,7 +1207,9 @@ class RouterController:
                     c.delete([f"{FW_RULE_TABLE}{idx}."])
                     removed += 1
 
-            r_add, r_rem = self._reconcile_reservations(c, blocked, resv, addrs)
+            r_add, r_rem = self._reconcile_reservations(
+                c, stable, st["reservations"], addrs
+            )
             return {
                 "blocked": len(blocked),
                 "added": added,
@@ -1042,17 +1220,17 @@ class RouterController:
             }
 
         summary = self._call(op)
-        # Persist any reservation bookkeeping reconcile did.
-        self._write_blocks(blocked, resv)
+        # Persist reservation bookkeeping + the pause expiry done above.
+        self._write_state(st)
         return {"ok": True, **summary}
 
     def _reconcile_reservations(
         self, client, blocked: set[str], resv: dict[str, str], addrs: dict
     ) -> tuple[int, int]:
-        """Pin a DHCP reservation for each blocked device (keeping its IPv4
-        stable) and drop reservations pimon made for devices no longer blocked.
-        Only reservations pimon created (tracked in resv) are ever removed.
-        Best-effort: a reservation failure never fails the block itself."""
+        """Pin a DHCP reservation for each device in the stable managed set
+        (keeping its IPv4 stable) and drop reservations pimon made for devices
+        no longer managed. Only reservations pimon created (tracked in resv) are
+        ever removed. Best-effort: a reservation failure never fails the block."""
         live = _existing_reservations(client)
         added = removed = 0
         for mac in blocked:

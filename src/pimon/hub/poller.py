@@ -162,6 +162,14 @@ class Poller:
                 await asyncio.to_thread(
                     self.store.client_write, node.name, time.time(), rows
                 )
+        # Maintain blocks/pauses/schedules: when the router has active intent,
+        # re-apply it each cadence so schedule windows open and close on time,
+        # elapsed pauses lift, and Drop rules follow devices' current addresses.
+        if data.get("reconcile_due"):
+            with contextlib.suppress(httpx.HTTPError, ConfigError):
+                await client.post(
+                    "/api/v1/router/reconcile", headers=headers, timeout=40.0
+                )
 
     async def poll_all(self) -> None:
         states = list(self.nodes.values())  # nodes may join or leave meanwhile

@@ -1183,13 +1183,26 @@ forwarding chain for the device's *current* IPv4 and every global IPv6 (link-
 local is skipped), and pins a **DHCP reservation** so its IPv4 stays put and the
 block holds across lease renewals. The device can still reach the LAN; only its
 route to the internet (LAN→WAN) is dropped. Reconcile runs on every block and
-unblock; because there is no always-on poller yet, a device that rotates its
-address (a new DHCP lease, a fresh privacy IPv6) can slip a stale rule — hit
-**Re-apply blocks** to refresh every block against current addresses. Unblock
-removes the device's Drop rules and the reservation pimon pinned. Only rules and
-reservations pimon created are ever touched; legacy HouseSentinel `HS-block:`
-rules are left in place (visible, badged *block*, in the firewall editor) and
-can be removed there.
+unblock, and the hub's poller re-applies it each router cadence whenever a node
+has active block intent — so a device that rotates its address (a new DHCP lease,
+a fresh privacy IPv6) is caught automatically within a few minutes; **Re-apply
+blocks** forces it at once. Unblock removes the device's Drop rules and the
+reservation pimon pinned. Only rules and reservations pimon created are ever
+touched; legacy HouseSentinel `HS-block:` rules are left in place (visible,
+badged *block*, in the firewall editor) and can be removed there.
+
+**Pauses and schedules.** A block need not be permanent. Each device row offers
+a **Pause** picker (15 min / 1 hour / 3 hours / 8 hours) that blocks the device
+until the chosen time and then lifts on its own — **Resume** ends it early. The
+**Access schedules** section adds *recurring* blocks: pick a device, the days
+(none = every day), and a from/to window (windows may wrap past midnight, e.g.
+22:00→07:00 for bedtime), optionally labelled. The block store holds three kinds
+of intent — manual blocks, timed pauses, and schedules — and each reconcile
+computes the set that should be blocked *right now* (`manual ∪ active pause ∪
+active schedule`) and makes the firewall match. Because the poller reconciles
+each cadence, schedule windows open and close and elapsed pauses lift without the
+page open. DHCP reservations are pinned only for the stable managed set (manual +
+scheduled), not transient pauses.
 
 **Data usage.** The hub's poller samples the router on a slower loop than the
 node metrics (every `router_poll_interval_s`, default 5 min — each sample opens
@@ -1204,8 +1217,7 @@ deltas, so a device reconnecting or the hub rebooting (which resets the
 counters) never inflates the totals. History is pruned with everything else at
 `retention_days`.
 
-Still to come in later phases: pause schedules (timed and recurring blocks); and
-the internet speed test.
+Still to come in a later phase: the internet speed test.
 
 
 ### Troubleshooting
@@ -1264,8 +1276,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"?,"hop"?,"band"?,"dwell_ms"?}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `POST /api/v1/capture/auth` (`{"name"}`), `GET /api/v1/capture/owned`, `POST /api/v1/capture/owned` (`{"kind","value","label"?}`), `POST /api/v1/capture/owned/remove` (`{"kind","value"}`), `GET /api/v1/capture/keys`, `POST /api/v1/capture/keys` (`{"ssid","passphrase"}`), `POST /api/v1/capture/keys/remove` (`{"ssid"}`), `GET /api/v1/capture/files/{name}` | admin token |
 | hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `POST …/capture/devices`, `POST …/capture/auth`, `GET …/capture/owned`, `POST …/capture/owned`, `POST …/capture/owned/remove`, `GET …/capture/keys`, `POST …/capture/keys`, `POST …/capture/keys/remove`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map, read device identities, manage decryption keys or change; `X-Pimon-Request: 1` to change |
-| agent | `GET /api/v1/router`, `GET /api/v1/router/config`, `POST /api/v1/router/config` (`{"host","serial",…,"password"?}`), `POST /api/v1/router/config/clear`, `GET /api/v1/router/clients`, `GET /api/v1/router/wifi`, `GET /api/v1/router/portmappings`, `POST /api/v1/router/reboot`, `POST /api/v1/router/ssid` (`{"index","enabled"}`), `POST /api/v1/router/radio` (`{"index","enabled"}`), `POST /api/v1/router/ssid-name` (`{"index","name"}`), `POST /api/v1/router/passphrase` (`{"index","passphrase"}`), `POST /api/v1/router/portmapping` (`{"external_port","internal_ip","internal_port","protocol"?,"description"?}`), `POST /api/v1/router/portmapping/delete` (`{"index"}`), `GET /api/v1/router/firewall`, `POST /api/v1/router/firewall/security` (`{"synflood"?,"portclamping"?}`), `POST /api/v1/router/firewall/rule` (`{"chain","params"}`), `POST /api/v1/router/firewall/rule/set` (`{"chain","index","params"}`), `POST /api/v1/router/firewall/rule/delete` (`{"chain","index"}`), `GET /api/v1/router/backups`, `POST /api/v1/router/backups`, `POST /api/v1/router/backups/restore-firewall` (`{"file","apply"?}`), `GET /api/v1/router/blocks`, `POST /api/v1/router/block` (`{"mac"}`), `POST /api/v1/router/unblock` (`{"mac"}`), `POST /api/v1/router/reconcile` | admin token |
-| hub | `GET /api/nodes/{name}/router`, `GET …/router/config`, `POST …/router/config`, `POST …/router/config/clear`, `GET …/router/clients`, `GET …/router/wifi`, `GET …/router/portmappings`, `POST …/router/reboot`, `POST …/router/ssid`, `POST …/router/radio`, `POST …/router/ssid-name`, `POST …/router/passphrase`, `POST …/router/portmapping`, `POST …/router/portmapping/delete`, `GET …/router/firewall`, `POST …/router/firewall/security`, `POST …/router/firewall/rule`, `POST …/router/firewall/rule/set`, `POST …/router/firewall/rule/delete`, `GET …/router/backups`, `POST …/router/backups`, `POST …/router/backups/restore-firewall`, `GET …/router/blocks`, `POST …/router/block`, `POST …/router/unblock`, `POST …/router/reconcile`, `GET …/router/usage` (`?minutes=`), `GET …/router/usage/{mac}`, `GET …/router/activity` (`?minutes=`) | **admin** to read or change (password/passphrase never logged); `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/router`, `GET /api/v1/router/config`, `POST /api/v1/router/config` (`{"host","serial",…,"password"?}`), `POST /api/v1/router/config/clear`, `GET /api/v1/router/clients`, `GET /api/v1/router/wifi`, `GET /api/v1/router/portmappings`, `POST /api/v1/router/reboot`, `POST /api/v1/router/ssid` (`{"index","enabled"}`), `POST /api/v1/router/radio` (`{"index","enabled"}`), `POST /api/v1/router/ssid-name` (`{"index","name"}`), `POST /api/v1/router/passphrase` (`{"index","passphrase"}`), `POST /api/v1/router/portmapping` (`{"external_port","internal_ip","internal_port","protocol"?,"description"?}`), `POST /api/v1/router/portmapping/delete` (`{"index"}`), `GET /api/v1/router/firewall`, `POST /api/v1/router/firewall/security` (`{"synflood"?,"portclamping"?}`), `POST /api/v1/router/firewall/rule` (`{"chain","params"}`), `POST /api/v1/router/firewall/rule/set` (`{"chain","index","params"}`), `POST /api/v1/router/firewall/rule/delete` (`{"chain","index"}`), `GET /api/v1/router/backups`, `POST /api/v1/router/backups`, `POST /api/v1/router/backups/restore-firewall` (`{"file","apply"?}`), `GET /api/v1/router/blocks`, `POST /api/v1/router/block` (`{"mac"}`), `POST /api/v1/router/unblock` (`{"mac"}`), `POST /api/v1/router/reconcile`, `POST /api/v1/router/pause` (`{"mac","minutes"}`), `POST /api/v1/router/schedule` (`{"mac","days","start","end","label"?}`), `POST /api/v1/router/schedule/delete` (`{"id"}`), `POST /api/v1/router/schedule/enable` (`{"id","enabled"}`) | admin token |
+| hub | `GET /api/nodes/{name}/router`, `GET …/router/config`, `POST …/router/config`, `POST …/router/config/clear`, `GET …/router/clients`, `GET …/router/wifi`, `GET …/router/portmappings`, `POST …/router/reboot`, `POST …/router/ssid`, `POST …/router/radio`, `POST …/router/ssid-name`, `POST …/router/passphrase`, `POST …/router/portmapping`, `POST …/router/portmapping/delete`, `GET …/router/firewall`, `POST …/router/firewall/security`, `POST …/router/firewall/rule`, `POST …/router/firewall/rule/set`, `POST …/router/firewall/rule/delete`, `GET …/router/backups`, `POST …/router/backups`, `POST …/router/backups/restore-firewall`, `GET …/router/blocks`, `POST …/router/block`, `POST …/router/unblock`, `POST …/router/reconcile`, `POST …/router/pause`, `POST …/router/schedule`, `POST …/router/schedule/delete`, `POST …/router/schedule/enable`, `GET …/router/usage` (`?minutes=`), `GET …/router/usage/{mac}`, `GET …/router/activity` (`?minutes=`) | **admin** to read or change (password/passphrase never logged); `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wifi`, `POST /api/v1/wifi/radios/{mac}/scan`, `POST …/radios/{mac}/survey?passes=3`, `POST …/radios/{mac}/probe` (`{"ssid","bssid","force"}`), `PUT /api/v1/wifi/radios/{mac}` (`{"roles": {"client", "ap", "monitor"}, "force"}`), `PUT /api/v1/wifi/country` (`{"country"}`) | admin token |
 | hub | `GET /api/nodes/{name}/wifi`, `POST …/wifi/radios/{mac}/scan`, `POST …/survey?passes=3`, `POST …/radios/{mac}/probe`, `PUT …/wifi/radios/{mac}`, `PUT …/wifi/country` | viewer to read; admin + `X-Pimon-Request: 1` to change (probe is active and audited) |
 | hub | `GET /api/assessments`; `GET /api/nodes/{name}/assessments`, `GET …/assessments/{id}`; `POST /api/nodes/{name}/assessments` (queue), `DELETE …/assessments/queued` | viewer to read; admin + `X-Pimon-Request: 1` to queue or cancel |

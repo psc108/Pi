@@ -5213,7 +5213,7 @@ async function renderCapturePage(node) {
 
 // ---------------------------------------------------------------- Router (USP)
 
-const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, activity: null, detailMac: null, detail: null, usageMinutes: 1440, fetched: 0, busy: false };
+const rtr = { node: null, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, activity: null, blocks: null, detailMac: null, detail: null, usageMinutes: 1440, fetched: 0, busy: false };
 
 function routerState(st) {
   if (!st || !st.configured) return ["offline", "Not set up"];
@@ -5258,13 +5258,14 @@ function ensureRouterLayout(node) {
       </details>
       <div class="rtr-wifi admin-only"></div>
       <div class="rtr-clients"></div>
+      <div class="rtr-schedules admin-only"></div>
       <div class="rtr-usage admin-only"></div>
       <div class="rtr-pf admin-only"></div>
       <div class="rtr-firewall admin-only"></div>
       <div class="rtr-backups admin-only"></div>
     </section>
   </div>`;
-  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, activity: null, detailMac: null, detail: null, usageMinutes: rtr.usageMinutes || 1440, fetched: 0, busy: false });
+  Object.assign(rtr, { node, status: null, config: null, wifi: null, clients: null, pf: null, firewall: null, backups: null, usage: null, activity: null, blocks: null, detailMac: null, detail: null, usageMinutes: rtr.usageMinutes || 1440, fetched: 0, busy: false });
   const root = $("#rtr-root");
   root.querySelector(".rtr-save").addEventListener("click", () => routerSaveConfig(node));
   root.querySelector(".rtr-forget").addEventListener("click", () => routerForget(node));
@@ -5272,6 +5273,8 @@ function ensureRouterLayout(node) {
   root.querySelector(".rtr-wifi").addEventListener("click", (ev) => routerWifiClick(node, ev));
   root.querySelector(".rtr-pf").addEventListener("click", (ev) => routerPfClick(node, ev));
   root.querySelector(".rtr-clients").addEventListener("click", (ev) => routerClientsClick(node, ev));
+  root.querySelector(".rtr-clients").addEventListener("change", (ev) => routerClientsChange(node, ev));
+  root.querySelector(".rtr-schedules").addEventListener("click", (ev) => routerSchedulesClick(node, ev));
   root.querySelector(".rtr-firewall").addEventListener("click", (ev) => routerFwClick(node, ev));
   root.querySelector(".rtr-backups").addEventListener("click", (ev) => routerBackupsClick(node, ev));
 }
@@ -5303,12 +5306,15 @@ async function renderRouterPage(node) {
       apiGet(`/api/nodes/${enc(node)}/router/backups`).catch(() => null),
       apiGet(`/api/nodes/${enc(node)}/router/usage?minutes=${rtr.usageMinutes}`).catch(() => null),
     ]);
-    const activity = await apiGet(`/api/nodes/${enc(node)}/router/activity?minutes=${rtr.usageMinutes}`).catch(() => null);
+    const [activity, blocks] = await Promise.all([
+      apiGet(`/api/nodes/${enc(node)}/router/activity?minutes=${rtr.usageMinutes}`).catch(() => null),
+      apiGet(`/api/nodes/${enc(node)}/router/blocks`).catch(() => null),
+    ]);
     if (rtr.node !== node) return;
     rtr.wifi = wifi; rtr.clients = clients; rtr.pf = pf;
-    rtr.firewall = firewall; rtr.backups = backups; rtr.usage = usage; rtr.activity = activity;
+    rtr.firewall = firewall; rtr.backups = backups; rtr.usage = usage; rtr.activity = activity; rtr.blocks = blocks;
   } else {
-    rtr.wifi = rtr.clients = rtr.pf = rtr.firewall = rtr.backups = rtr.usage = rtr.activity = null;
+    rtr.wifi = rtr.clients = rtr.pf = rtr.firewall = rtr.backups = rtr.usage = rtr.activity = rtr.blocks = null;
   }
   rtr.fetched = Date.now();
   renderRouter(node);
@@ -5350,6 +5356,7 @@ function renderRouter(node) {
 
   renderRouterWifi(root);
   renderRouterClients(root);
+  renderRouterSchedules(root);
   renderRouterUsage(root);
   renderRouterPf(root);
   renderRouterFirewall(root);
@@ -5380,11 +5387,25 @@ function renderRouterClients(root) {
   if (!c) { root.querySelector(".rtr-clients").innerHTML = ""; return; }
   const admin = isAdmin();
   const rows = (c.clients || []).map((h) => {
-    const act = admin
-      ? `<td class="wt-act"><button type="button" class="btn ${h.blocked ? "" : "danger"}" data-block="${esc(h.mac)}" data-on="${h.blocked ? 0 : 1}">${h.blocked ? "Unblock" : "Block"}</button></td>`
-      : "";
-    return `<tr class="${h.active ? "" : "muted"}${h.blocked ? " rtr-blocked" : ""}">
-      <td>${esc(h.hostname)}${h.blocked ? ` ${badge("critical", "blocked")}` : ""}</td>
+    let act = "";
+    if (admin) {
+      if (h.blocked) {
+        act = `<button type="button" class="btn" data-block="${esc(h.mac)}" data-on="0">Unblock</button>`;
+      } else if (h.paused_until) {
+        act = `<button type="button" class="btn" data-resume="${esc(h.mac)}">Resume</button>`;
+      } else {
+        act = `<button type="button" class="btn danger" data-block="${esc(h.mac)}" data-on="1">Block</button>
+          <select class="rtr-pause-sel" data-pause="${esc(h.mac)}" title="Pause internet for a while"><option value="">Pause…</option>${RTR_PAUSE_DURATIONS.map(([m, l]) => `<option value="${m}">${l}</option>`).join("")}</select>`;
+      }
+      act = `<td class="wt-act">${act}</td>`;
+    }
+    let tag = "";
+    if (h.blocked) tag = ` ${badge("critical", "blocked")}`;
+    else if (h.paused_until) tag = ` ${badge("warn", `paused to ${fmtClock(h.paused_until)}`)}`;
+    else if (h.block_reason === "schedule") tag = ` ${badge("warn", "scheduled")}`;
+    const off = h.blocked || h.paused_until || h.block_reason === "schedule";
+    return `<tr class="${h.active ? "" : "muted"}${off ? " rtr-blocked" : ""}">
+      <td>${esc(h.hostname)}${tag}</td>
       <td class="mono">${esc(h.mac)}</td>
       <td class="mono">${esc(h.ip || "")}</td>
       <td>${badge(h.active ? "good" : "offline", h.active ? "active" : "idle")}</td>
@@ -5398,7 +5419,56 @@ function renderRouterClients(root) {
   if (re) re.addEventListener("click", () => routerReapply(root.dataset.node || rtr.node));
 }
 
+function renderRouterSchedules(root) {
+  const el = root.querySelector(".rtr-schedules");
+  if (!el) return;
+  if (!isAdmin() || !rtr.blocks) { el.innerHTML = ""; return; }
+  const names = {};
+  for (const h of (rtr.clients?.clients || [])) names[h.mac] = h.hostname;
+  const scheds = rtr.blocks.schedules || [];
+  const rows = scheds.map((s) => `<tr class="${s.enabled ? "" : "muted"}">
+      <td>${esc(names[s.mac] || s.mac)}<br><span class="mono muted">${esc(s.mac)}</span></td>
+      <td>${esc(fmtDays(s.days))}</td>
+      <td class="mono">${fmtMins(s.start_min)}–${fmtMins(s.end_min)}</td>
+      <td>${esc(s.label || "")}</td>
+      <td>${s.enabled ? badge("good", "on") : badge("offline", "off")}</td>
+      <td class="wt-act">
+        <button type="button" class="btn" data-sched-enable="${esc(s.id)}" data-on="${s.enabled ? 0 : 1}">${s.enabled ? "Disable" : "Enable"}</button>
+        <button type="button" class="btn danger" data-sched-del="${esc(s.id)}">Remove</button>
+      </td></tr>`).join("");
+  const opts = (rtr.clients?.clients || [])
+    .slice().sort((a, b) => (a.hostname || "").localeCompare(b.hostname || ""))
+    .map((h) => `<option value="${esc(h.mac)}">${esc(h.hostname || h.mac)}</option>`).join("");
+  const dayboxes = RTR_DAYS.map((d, i) => `<label class="rtr-day"><input type="checkbox" name="day" value="${i}"> ${d}</label>`).join("");
+  el.innerHTML = `<h3>Access schedules <span class="muted">(recurring internet blocks)</span></h3>
+    <p class="muted rtr-sched-hint">The hub re-applies schedules every few minutes, so a window opens and closes on its own — no need to keep this page open.</p>
+    ${rows ? `<table class="wt-table rtr-sched-table"><thead><tr><th>Device</th><th>Days</th><th>Window</th><th>Label</th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted">No schedules yet.</p>`}
+    <div class="rtr-confirm-sched"></div>
+    <form class="rtr-sched-add" autocomplete="off">
+      <label>Device <select name="mac">${opts || "<option value=''>(no devices)</option>"}</select></label>
+      <div class="rtr-days">${dayboxes} <span class="muted">(none = every day)</span></div>
+      <label>From <input name="start" type="time" value="22:00" required></label>
+      <label>To <input name="end" type="time" value="07:00" required></label>
+      <label>Label <input name="label" maxlength="60" placeholder="e.g. bedtime"></label>
+      <button type="button" class="btn primary rtr-sched-save">Add schedule</button>
+    </form>`;
+  const save = el.querySelector(".rtr-sched-save");
+  if (save) save.addEventListener("click", () => routerScheduleAdd(root.dataset.node || rtr.node));
+}
+
 const RTR_USAGE_RANGES = [[60, "1h"], [1440, "24h"], [10080, "7d"], [43200, "30d"]];
+const RTR_PAUSE_DURATIONS = [[15, "15 min"], [60, "1 hour"], [180, "3 hours"], [480, "8 hours"]];
+const RTR_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+function fmtMins(min) {  // minutes-from-midnight -> HH:MM
+  return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+}
+function fmtDays(days) {
+  if (!days) return "every day";
+  const set = days.split(",").filter((d) => d !== "").map(Number);
+  if (set.length === 7) return "every day";
+  return set.sort((a, b) => a - b).map((d) => RTR_DAYS[d]).join(" ");
+}
 
 // --- tiny inline SVG charts (self-contained; no canvas/chartState) ---------
 function svgBars(values) {
@@ -5700,8 +5770,13 @@ function routerPfAdd(node) {
   routerDo(node, "/router/portmapping", body, "Adding the port forward…");
 }
 
-// -- blocking --------------------------------------------------------------
+// -- blocking, pauses & schedules ------------------------------------------
 function routerClientsClick(node, ev) {
+  const resume = ev.target.closest("button[data-resume]");
+  if (resume) {
+    routerDo(node, "/router/unblock", { mac: resume.dataset.resume }, "Resuming internet…");
+    return;
+  }
   const b = ev.target.closest("button[data-block]");
   if (!b) return;
   const mac = b.dataset.block;
@@ -5716,8 +5791,43 @@ function routerClientsClick(node, ev) {
   }
 }
 
+function routerClientsChange(node, ev) {
+  const sel = ev.target.closest("select[data-pause]");
+  if (!sel || !sel.value) return;
+  const mac = sel.dataset.pause, minutes = Number(sel.value);
+  sel.value = "";  // reset the picker
+  routerDo(node, "/router/pause", { mac, minutes }, "Pausing internet…");
+}
+
 function routerReapply(node) {
   routerDo(node, "/router/reconcile", null, "Re-applying device blocks…");
+}
+
+function routerSchedulesClick(node, ev) {
+  const en = ev.target.closest("button[data-sched-enable]");
+  if (en) {
+    routerDo(node, "/router/schedule/enable", { id: en.dataset.schedEnable, enabled: en.dataset.on === "1" }, "Updating the schedule…");
+    return;
+  }
+  const del = ev.target.closest("button[data-sched-del]");
+  if (del) {
+    askConfirm($("#rtr-root .rtr-confirm-sched"), {
+      title: "Remove this access schedule?",
+      body: "The recurring block is deleted. If the window is active now, the device's internet is restored at the next re-apply.",
+      action: "Remove schedule", danger: true,
+    }, () => routerDo(node, "/router/schedule/delete", { id: del.dataset.schedDel }, "Removing the schedule…"));
+  }
+}
+
+function routerScheduleAdd(node) {
+  const form = $("#rtr-root .rtr-sched-add");
+  if (!form) return;
+  const mac = form.mac.value;
+  if (!mac) { setRtrResult("critical", "Pick a device for the schedule."); return; }
+  const days = [...form.querySelectorAll("input[name=day]:checked")].map((c) => c.value).join(",");
+  const start = form.start.value, end = form.end.value;
+  if (!start || !end || start === end) { setRtrResult("critical", "Set a start and end time that differ."); return; }
+  routerDo(node, "/router/schedule", { mac, days, start, end, label: form.label.value || "" }, "Adding the schedule…");
 }
 
 // -- firewall --------------------------------------------------------------

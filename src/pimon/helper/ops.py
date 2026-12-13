@@ -276,6 +276,10 @@ class Helper:
                 "router_block": self._op_router_block,
                 "router_unblock": self._op_router_unblock,
                 "router_reconcile": self._op_router_reconcile,
+                "router_pause": self._op_router_pause,
+                "router_schedule_add": self._op_router_schedule_add,
+                "router_schedule_delete": self._op_router_schedule_delete,
+                "router_schedule_enable": self._op_router_schedule_enable,
             }.get(op if isinstance(op, str) else "")
             if handler is None:
                 raise HelperError("invalid", f"unknown op {op!r}")
@@ -962,6 +966,36 @@ class Helper:
         router = self._router()
         with self._lock():
             return router.reconcile()
+
+    def _op_router_pause(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.pause_client(
+                str(request.get("mac") or ""), int(request.get("minutes") or 0)
+            )
+
+    def _op_router_schedule_add(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.schedule_add(
+                str(request.get("mac") or ""),
+                str(request.get("days") or ""),
+                request.get("start"),
+                request.get("end"),
+                str(request.get("label") or ""),
+            )
+
+    def _op_router_schedule_delete(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.schedule_delete(str(request.get("id") or ""))
+
+    def _op_router_schedule_enable(self, request: dict[str, Any]) -> dict[str, Any]:
+        router = self._router()
+        with self._lock():
+            return router.schedule_set_enabled(
+                str(request.get("id") or ""), bool(request.get("enabled"))
+            )
 
     # ------------------------------------------------------------ write path
 

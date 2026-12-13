@@ -290,6 +290,35 @@ async def test_poll_router_records_client_traffic(
 
 
 @pytest.mark.anyio
+async def test_poll_router_reconciles_when_due(tmp_path: Path) -> None:
+    """When the router has active block intent, each poll re-applies it."""
+    cfg = _router_config(tmp_path)
+    store = Store(cfg.database)
+    posted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/metrics":
+            return httpx.Response(200, json={**SNAPSHOT, "timestamp": time.time()})
+        if request.url.path == "/api/v1/info":
+            return httpx.Response(200, json={"hostname": "pi1"})
+        if request.url.path == "/api/v1/router/clients":
+            return httpx.Response(
+                200, json={"clients": [], "count": 0, "reconcile_due": True}
+            )
+        if request.url.path == "/api/v1/router/reconcile":
+            posted.append(request.url.path)
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    poller = Poller(cfg, store, transport=httpx.MockTransport(handler))
+    await poller.poll_all()
+    await poller.poll_router(poller.nodes["pi1"])
+    assert posted == ["/api/v1/router/reconcile"]  # reconcile was triggered
+    await poller.stop()
+    store.close()
+
+
+@pytest.mark.anyio
 async def test_poll_router_disables_on_403(tmp_path: Path) -> None:
     cfg = _router_config(tmp_path)
     store = Store(cfg.database)

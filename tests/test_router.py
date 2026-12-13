@@ -20,6 +20,23 @@ def rc(tmp_path: Path) -> RouterController:
     return RouterController(cfg)
 
 
+def _seed(
+    ctl: RouterController,
+    blocked: set[str] | None = None,
+    reservations: dict[str, str] | None = None,
+    pauses: dict[str, int] | None = None,
+    schedules: list[dict[str, Any]] | None = None,
+) -> None:
+    ctl._write_state(
+        {
+            "blocked": set(blocked or set()),
+            "reservations": reservations or {},
+            "pauses": pauses or {},
+            "schedules": schedules or [],
+        }
+    )
+
+
 _GOOD = {
     "host": "192.168.1.254",
     "port": 443,
@@ -415,9 +432,7 @@ def test_block_rejects_bad_mac(connected: RouterController) -> None:
 
 
 def test_unblock_removes_rules_and_reservation(connected: RouterController) -> None:
-    connected._write_blocks(
-        {"AA:BB:CC:DD:EE:FF"}, {"AA:BB:CC:DD:EE:FF": "192.168.1.50"}
-    )
+    _seed(connected, {"AA:BB:CC:DD:EE:FF"}, {"AA:BB:CC:DD:EE:FF": "192.168.1.50"})
     FakeUsp.flat = {
         **_IFACES,  # device now idle / absent from Hosts
         "Device.Firewall.Chain.1.Rule.7.Description": "pimon-block:AA:BB:CC:DD:EE:FF",
@@ -439,7 +454,7 @@ def test_unblock_removes_rules_and_reservation(connected: RouterController) -> N
 
 
 def test_block_does_not_duplicate_existing_rule(connected: RouterController) -> None:
-    connected._write_blocks({"AA:BB:CC:DD:EE:FF"}, {})
+    _seed(connected, {"AA:BB:CC:DD:EE:FF"})
     FakeUsp.flat = {
         **_IFACES,
         "Device.Hosts.Host.1.PhysAddress": "AA:BB:CC:DD:EE:FF",
@@ -455,7 +470,7 @@ def test_block_does_not_duplicate_existing_rule(connected: RouterController) -> 
 
 
 def test_reconcile_reports_unresolved(connected: RouterController) -> None:
-    connected._write_blocks({"AA:BB:CC:DD:EE:FF"}, {})
+    _seed(connected, {"AA:BB:CC:DD:EE:FF"})
     FakeUsp.flat = dict(_IFACES)  # MAC is not among the current Hosts
     out = connected.reconcile()
     assert out["added"] == 0
@@ -463,14 +478,14 @@ def test_reconcile_reports_unresolved(connected: RouterController) -> None:
 
 
 def test_reconcile_needs_lan_and_wan(connected: RouterController) -> None:
-    connected._write_blocks({"AA:BB:CC:DD:EE:FF"}, {})
+    _seed(connected, {"AA:BB:CC:DD:EE:FF"})
     FakeUsp.flat = {"Device.IP.Interface.1.Name": "lan"}  # no wan/lte
     with pytest.raises(HelperError):
         connected.reconcile()
 
 
 def test_clients_marks_blocked(connected: RouterController) -> None:
-    connected._write_blocks({"AA:BB:CC:DD:EE:FF"}, {})
+    _seed(connected, {"AA:BB:CC:DD:EE:FF"})
     FakeUsp.flat = {
         "Device.Hosts.Host.1.PhysAddress": "AA:BB:CC:DD:EE:FF",
         "Device.Hosts.Host.1.Active": "1",
@@ -483,3 +498,105 @@ def test_clients_marks_blocked(connected: RouterController) -> None:
     assert by["11:22:33:44:55:66"]["blocked"] is False
     assert cl["blocked_count"] == 1
     assert connected.blocks_list()["blocked"] == ["AA:BB:CC:DD:EE:FF"]
+
+
+# ---------------------------------------------------- pause & schedules (4b/2)
+import datetime  # noqa: E402
+
+from pimon.helper.router import _schedule_active  # noqa: E402
+
+
+def test_schedule_active_simple_window() -> None:
+    mon_8pm = datetime.datetime(2026, 12, 14, 20, 0)  # Monday
+    # 19:00-22:00 on Mondays (day 0)
+    assert _schedule_active("0", 19 * 60, 22 * 60, mon_8pm) is True
+    assert _schedule_active("0", 21 * 60, 22 * 60, mon_8pm) is False  # before window
+    assert _schedule_active("1", 19 * 60, 22 * 60, mon_8pm) is False  # wrong day
+
+
+def test_schedule_active_wraps_midnight() -> None:
+    # 22:00-07:00 starting Monday: the Tuesday 02:00 slot belongs to Monday's window.
+    tue_2am = datetime.datetime(2026, 12, 15, 2, 0)  # Tuesday
+    assert _schedule_active("0", 22 * 60, 7 * 60, tue_2am) is True  # Monday's window
+    mon_11pm = datetime.datetime(2026, 12, 14, 23, 0)  # Monday
+    assert _schedule_active("0", 22 * 60, 7 * 60, mon_11pm) is True
+    tue_8am = datetime.datetime(2026, 12, 15, 8, 0)
+    assert _schedule_active("0", 22 * 60, 7 * 60, tue_8am) is False  # window closed
+
+
+def test_schedule_active_everyday_when_days_blank() -> None:
+    any_day = datetime.datetime(2026, 12, 17, 23, 30)  # Thursday
+    assert _schedule_active("", 23 * 60, 7 * 60, any_day) is True
+
+
+def test_pause_blocks_then_lifts_on_reconcile(connected: RouterController) -> None:
+    FakeUsp.flat = {
+        **_IFACES,
+        "Device.Hosts.Host.1.PhysAddress": "AA:BB:CC:DD:EE:FF",
+        "Device.Hosts.Host.1.IPAddress": "192.168.1.50",
+    }
+    out = connected.pause_client("aa:bb:cc:dd:ee:ff", 60)
+    assert out["blocked"] == 1 and out["added"] == 1  # v4 Drop rule added
+    bl = connected.blocks_list()
+    assert "AA:BB:CC:DD:EE:FF" in bl["pauses"]
+    assert bl["effective"] == ["AA:BB:CC:DD:EE:FF"]
+    assert bl["blocked"] == []  # a pause is not a manual block
+    # Make the pause already-elapsed, then reconcile: the rule is withdrawn.
+    st = connected._read_state()
+    st["pauses"]["AA:BB:CC:DD:EE:FF"] = 1  # epoch in the past
+    connected._write_state(st)
+    FakeUsp.flat["Device.Firewall.Chain.1.Rule.7.Description"] = (
+        "pimon-block:AA:BB:CC:DD:EE:FF"
+    )
+    FakeUsp.flat["Device.Firewall.Chain.1.Rule.7.SourceIP"] = "192.168.1.50"
+    out = connected.reconcile()
+    assert out["blocked"] == 0 and out["removed"] == 1
+    assert connected._read_state()["pauses"] == {}  # elapsed pause pruned
+
+
+def test_schedule_add_delete_and_enable(connected: RouterController) -> None:
+    FakeUsp.flat = dict(_IFACES)
+    connected.schedule_add("aa:bb:cc:dd:ee:ff", "0,1,2", "22:00", "07:00", "night")
+    scheds = connected.blocks_list()["schedules"]
+    assert len(scheds) == 1
+    s = scheds[0]
+    assert s["mac"] == "AA:BB:CC:DD:EE:FF" and s["days"] == "0,1,2"
+    assert s["start_min"] == 22 * 60 and s["end_min"] == 7 * 60
+    assert s["enabled"] is True and s["label"] == "night"
+    sid = s["id"]
+    connected.schedule_set_enabled(sid, False)
+    assert connected.blocks_list()["schedules"][0]["enabled"] is False
+    connected.schedule_delete(sid)
+    assert connected.blocks_list()["schedules"] == []
+
+
+def test_active_schedule_blocks_via_effective(connected: RouterController) -> None:
+    FakeUsp.flat = {
+        **_IFACES,
+        "Device.Hosts.Host.1.PhysAddress": "AA:BB:CC:DD:EE:FF",
+        "Device.Hosts.Host.1.IPAddress": "192.168.1.50",
+    }
+    now = datetime.datetime.now()
+    # a window spanning right now, every day
+    start = (now.hour * 60 + now.minute - 5) % 1440
+    end = (now.hour * 60 + now.minute + 55) % 1440
+    _seed(
+        connected,
+        schedules=[
+            {
+                "id": "abc123",
+                "mac": "AA:BB:CC:DD:EE:FF",
+                "days": "",
+                "start_min": start,
+                "end_min": end,
+                "enabled": True,
+            }
+        ],
+    )
+    out = connected.reconcile()
+    assert out["blocked"] == 1 and out["added"] == 1
+    # clients() reports the schedule reason, but not as a manual block
+    cl = connected.clients()
+    h = next(c for c in cl["clients"] if c["mac"] == "AA:BB:CC:DD:EE:FF")
+    assert h["block_reason"] == "schedule" and h["blocked"] is False
+    assert cl["reconcile_due"] is True

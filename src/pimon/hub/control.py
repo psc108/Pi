@@ -201,6 +201,28 @@ class RouterMacBody(BaseModel):
     mac: str = Field(min_length=12, max_length=17)
 
 
+class RouterPauseBody(BaseModel):
+    mac: str = Field(min_length=12, max_length=17)
+    minutes: int = Field(ge=1, le=7 * 24 * 60)
+
+
+class RouterScheduleAddBody(BaseModel):
+    mac: str = Field(min_length=12, max_length=17)
+    days: str = Field(default="", max_length=20)
+    start: str = Field(min_length=1, max_length=5)
+    end: str = Field(min_length=1, max_length=5)
+    label: str = Field(default="", max_length=60)
+
+
+class RouterScheduleIdBody(BaseModel):
+    id: str = Field(min_length=1, max_length=16)
+
+
+class RouterScheduleEnableBody(BaseModel):
+    id: str = Field(min_length=1, max_length=16)
+    enabled: bool
+
+
 class CaptureInspectBody(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(pcap|pcapng)$")
     packet: int | None = Field(default=None, ge=1, le=10_000_000)
@@ -993,6 +1015,47 @@ def create_router(
         return await audited(
             request, name, "router", "re-apply device blocks", state,
             "POST", "/router/reconcile", None,
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/pause", dependencies=mutating)
+    async def router_pause(request: Request, name: str, body: RouterPauseBody) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router",
+            f"pause device {body.mac} for {body.minutes} min", state,
+            "POST", "/router/pause", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/schedule", dependencies=mutating)
+    async def router_schedule_add(
+        request: Request, name: str, body: RouterScheduleAddBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router",
+            f"add access schedule for {body.mac}", state,
+            "POST", "/router/schedule", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/schedule/delete", dependencies=mutating)
+    async def router_schedule_delete(
+        request: Request, name: str, body: RouterScheduleIdBody
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "router", f"delete access schedule {body.id}", state,
+            "POST", "/router/schedule/delete", body.model_dump(),
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/router/schedule/enable", dependencies=mutating)
+    async def router_schedule_enable(
+        request: Request, name: str, body: RouterScheduleEnableBody
+    ) -> Any:
+        state = control.node(name)
+        verb = "enable" if body.enabled else "disable"
+        return await audited(
+            request, name, "router", f"{verb} access schedule {body.id}", state,
+            "POST", "/router/schedule/enable", body.model_dump(),
         )  # fmt: skip
 
     @router.get("/nodes/{name}/capture/keys")
