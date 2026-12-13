@@ -5404,6 +5404,18 @@ function renderRouterPf(root) {
 }
 
 const RTR_RULE_KIND = { access: ["warning", "block"], custom: ["good", "custom"], system: ["offline", "system"] };
+const IP_PROTO = { 1: "ICMP", 2: "IGMP", 6: "TCP", 17: "UDP", 41: "IPv6", 47: "GRE", 50: "ESP", 51: "AH", 58: "ICMPv6", 132: "SCTP", 255: "any" };
+function fwProto(p) {
+  if (p === "" || p == null || p === "-1" || p === "0" || Number(p) === 255) return "any";
+  return IP_PROTO[Number(p)] || `proto ${p}`;
+}
+function fwPort(p) { return (p === "" || p == null || p === "-1" || p === "0") ? "" : `:${p}`; }
+function fwMatch(r) {
+  const left = [r.src_iface_name || r.SourceInterface, r.SourceIP].filter(Boolean).join(" ");
+  const right = [r.dst_iface_name || r.DestInterface, r.DestIP].filter(Boolean).join(" ") + fwPort(r.DestPort);
+  if (!left && !right) return "any";
+  return `${left || "*"} → ${right || "*"}`;
+}
 
 function renderRouterFirewall(root) {
   const fw = rtr.firewall;
@@ -5415,12 +5427,11 @@ function renderRouterFirewall(root) {
   const rulesFor = (ch) => (ch.rules || []).map((r) => {
     const [bk, bl] = RTR_RULE_KIND[r.kind] || RTR_RULE_KIND.system;
     const sys = r.kind === "system";
-    const where = [r.src_iface_name || r.SourceInterface, r.SourceIP, "→", r.dst_iface_name || r.DestInterface, r.DestIP, r.DestPort ? `:${r.DestPort}` : ""].filter(Boolean).join(" ");
     return `<tr class="${sys ? "muted" : ""}">
-      <td>${esc(r.Order || "")}</td>
+      <td>${esc(r.idx)}</td>
       <td>${esc(r.Target || "")}</td>
-      <td class="muted">${esc(r.Protocol || "any")}</td>
-      <td class="mono rtr-fw-where">${esc(where || "")}</td>
+      <td class="muted">${esc(fwProto(r.Protocol))}</td>
+      <td class="mono rtr-fw-where">${esc(fwMatch(r))}</td>
       <td>${esc(r.Description || "")} ${badge(bk, bl)}</td>
       <td>${badge(r.Enable === "1" || r.Enable === 1 ? "good" : "offline", (r.Enable === "1" || r.Enable === 1) ? "on" : "off")}</td>
       <td class="wt-act">
@@ -5440,7 +5451,7 @@ function renderRouterFirewall(root) {
       <h4>Add a rule</h4>
       <label>Chain <input name="chain" type="number" min="1" max="64" value="${(fw.chains && fw.chains[0]) ? fw.chains[0].idx : 1}"></label>
       <label>Action <select name="target"><option>Drop</option><option>Accept</option><option>Reject</option></select></label>
-      <label>Protocol <select name="proto"><option value="">any</option><option>TCP</option><option>UDP</option></select></label>
+      <label>Protocol <select name="proto"><option value="">any</option><option value="6">TCP</option><option value="17">UDP</option><option value="1">ICMP</option></select></label>
       <label>Source IP <input name="srcip" maxlength="45" placeholder="optional"></label>
       <label>Dest IP <input name="dstip" maxlength="45" placeholder="optional"></label>
       <label>Dest port <input name="dport" maxlength="11" placeholder="optional"></label>
