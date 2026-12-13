@@ -221,3 +221,26 @@ def test_port_forward_add_validates_and_adds(connected: RouterController) -> Non
 def test_set_wifi_passphrase_rejects_short(connected: RouterController) -> None:
     with pytest.raises(HelperError):
         connected.set_wifi_passphrase(1, "short")
+
+
+def test_set_wifi_passphrase_resolves_accesspoint(connected: RouterController) -> None:
+    # SSID index 3 is served by AccessPoint 5 (indices need not match).
+    FakeUsp.flat = {
+        "Device.WiFi.AccessPoint.5.SSIDReference": "Device.WiFi.SSID.3.",
+        "Device.WiFi.AccessPoint.9.SSIDReference": "Device.WiFi.SSID.7.",
+    }
+    connected.set_wifi_passphrase(3, "goodpassphrase")
+    sets = [c for c in FakeUsp.calls if c[0] == "set"]
+    assert sets == [
+        (
+            "set",
+            "Device.WiFi.AccessPoint.5.Security.",
+            {"KeyPassphrase": "goodpassphrase"},
+        )
+    ]
+
+
+def test_set_wifi_passphrase_unknown_ssid_errors(connected: RouterController) -> None:
+    FakeUsp.flat = {"Device.WiFi.AccessPoint.5.SSIDReference": "Device.WiFi.SSID.3."}
+    with pytest.raises(HelperError):
+        connected.set_wifi_passphrase(99, "goodpassphrase")

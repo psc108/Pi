@@ -397,15 +397,39 @@ class RouterController:
         self._call(lambda c: c.set(f"{WIFI_SSID}{index}.", {"SSID": name}))
         return {"ok": True}
 
-    def set_wifi_passphrase(self, ap_index: int, passphrase: str) -> dict[str, Any]:
+    @staticmethod
+    def _ap_index_for_ssid(client, ssid_index: int) -> int | None:
+        """The AccessPoint whose SSIDReference points at Device.WiFi.SSID.<n>.
+
+        On a multi-band hub the AccessPoint and SSID index numbers do not line
+        up, so the passphrase must be set on the resolved AccessPoint, not on
+        the SSID's own index."""
+        flat = client.get(["Device.WiFi.AccessPoint."])
+        for idx, d in _group_by_instance(flat, "Device.WiFi.AccessPoint.").items():
+            ref = _first(d, "SSIDReference", "SSID")
+            m = re.search(r"SSID\.(\d+)", ref)
+            if m and int(m.group(1)) == ssid_index:
+                return idx
+        return None
+
+    def set_wifi_passphrase(self, ssid_index: int, passphrase: str) -> dict[str, Any]:
+        """Set the WPA passphrase for the network at Device.WiFi.SSID.<ssid_index>
+        by resolving its AccessPoint first."""
         if not 8 <= len(passphrase) <= 63:
             raise HelperError("invalid", "passphrase must be 8–63 characters")
-        self._call(
-            lambda c: c.set(
-                f"Device.WiFi.AccessPoint.{ap_index}.Security.",
+
+        def op(c) -> None:
+            ap = self._ap_index_for_ssid(c, ssid_index)
+            if ap is None:
+                raise HelperError(
+                    "invalid", "could not find the access point for that network"
+                )
+            c.set(
+                f"Device.WiFi.AccessPoint.{ap}.Security.",
                 {"KeyPassphrase": passphrase},
             )
-        )
+
+        self._call(op)
         return {"ok": True}
 
     def port_forward_add(
