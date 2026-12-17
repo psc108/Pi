@@ -60,9 +60,11 @@ def verify_password(password: str, encoded: str) -> bool:
 _OPERATOR_PATHS = re.compile(r"^/api/nodes/[^/]+/services/")
 # Reads that are not for everyone: a captured pcap holds real traffic, so
 # downloading one needs admin even though it is a GET; so does the live Kismet
-# map, which lists device addresses (and locations when GPS is present).
+# map, which lists device addresses (and locations when GPS is present), and
+# the catalogue status, which has install logs and settings.
 _ADMIN_GET_PATHS = re.compile(
     r"^/api/nodes/[^/]+/(capture/files/|capture/keys$|capture/owned$"
+    r"|catalogue$"
     r"|router(/config|/clients|/wifi|/portmappings|/firewall|/backups"
     r"|/blocks|/usage(/[^/]+)?|/activity|/speedtests)?$|kismet/graph$)"
 )

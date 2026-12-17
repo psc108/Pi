@@ -159,6 +159,7 @@ function route() {
   const pm = hash.match(/^#\/node\/([^/]+)\/capture$/);
   const rm = hash.match(/^#\/node\/([^/]+)\/router$/);
   const cm = hash === "#/cluster";
+  const im = hash.match(/^#\/catalogue\/([a-z0-9-]+)$/);
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
     : um ? { kind: "updates", name: decodeURIComponent(um[1]) }
@@ -171,6 +172,8 @@ function route() {
           : pm ? { kind: "capture", name: decodeURIComponent(pm[1]) }
           : rm ? { kind: "router", name: decodeURIComponent(rm[1]) }
           : hash === "#/images" ? { kind: "images" }
+          : hash === "#/catalogue" ? { kind: "catalogue" }
+          : im ? { kind: "catalogue-item", name: im[1] }
           : cm ? { kind: "cluster" }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
   svcCards.node = null;
@@ -200,6 +203,8 @@ async function tick() {
     else if (current.kind === "router") await renderRouterPage(current.name);
     else if (current.kind === "images") await renderImagesPage();
     else if (current.kind === "cluster") await renderClusterPage();
+    else if (current.kind === "catalogue") await renderCataloguePage();
+    else if (current.kind === "catalogue-item") await renderCatalogueItem(current.name);
     else await renderNode(current.name);
     $("#last-refresh").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (err) {
@@ -5967,6 +5972,287 @@ function routerRenderRestorePlan(node, file, res) {
       await routerDo(node, "/router/backups/restore-firewall", { file, apply: true }, "Applying the firewall restore…");
     });
   });
+}
+
+// ---------------------------------------------------------------- catalogue
+
+// Software that can be installed on any Pi in the fleet. Items ship with pimon
+// (src/pimon/catalogue/items); each Pi runs its own copy, matched by revision.
+const ctg = { items: [], nodes: [], status: new Map(), fetched: 0, seq: 0, form: null, shown: null };
+const CTG_REFRESH_MS = 9000;
+const CTG_STATE = {
+  installed: ["good", "Installed"], installing: ["warning", "Installing"],
+  removing: ["warning", "Removing"], failed: ["critical", "Failed"],
+};
+
+async function loadCatalogue(force = false) {
+  if (!force && Date.now() - ctg.fetched < CTG_REFRESH_MS) return true;
+  const seq = ++ctg.seq;
+  const [cat, fleet] = await Promise.all([api("/api/catalogue"), api("/api/nodes")]);
+  // Status has install logs and settings in it: admins only.
+  const nodes = fleet.nodes.filter((n) => n.control);
+  const status = new Map(isAdmin() ? await Promise.all(nodes.map(async (n) => {
+    if (!n.online) return [n.name, { problem: "offline" }];
+    try { return [n.name, await apiGet(`/api/nodes/${enc(n.name)}/catalogue`)]; } catch (err) {
+      return [n.name, { problem: err.status === 404 ? "needs a pimon update" : err.message }];
+    }
+  })) : []);
+  if (seq !== ctg.seq) return false; // a newer refresh is on its way
+  Object.assign(ctg, { items: cat.items, nodes, status, fetched: Date.now() });
+  return true;
+}
+
+function ctgRunning() { return [...ctg.status.values()].some((s) => s.running); }
+
+// Why this item can't be installed on this Pi right now, or "".
+function ctgBlocked(item, name) {
+  const st = ctg.status.get(name);
+  if (!st) return "no status";
+  if (st.problem) return st.problem;
+  if (st.available[item.id] !== item.revision) return "needs a pimon update";
+  return st.running ? "busy with another job" : "";
+}
+
+function ctgStateBadge(e) {
+  const down = (e.units || []).filter((u) => u.state !== "active");
+  if (e.state === "installed" && down.length) return badge("serious", "Service down");
+  return badge(...(CTG_STATE[e.state] || ["offline", e.state]));
+}
+
+async function renderCataloguePage() {
+  setCrumbs(`<a href="#/">Fleet</a> / catalogue`);
+  if (!await loadCatalogue() || current.kind !== "catalogue") return;
+  pollInterval = ctgRunning() ? 3000 : 5000;
+  const cats = [...new Set(ctg.items.map((i) => i.category))].sort();
+  const card = (i) => {
+    const on = [...ctg.status].filter(([, s]) => s.installed?.[i.id]);
+    return `<a class="card" href="#/catalogue/${enc(i.id)}">
+      <div class="card-head"><span class="name">${esc(i.name)}</span><span class="muted">${esc(i.version)}</span></div>
+      <div class="ctg-summary muted">${esc(i.summary)}</div>
+      <div class="badges">${on.map(([n, s]) => `<span class="ctg-on"><span class="muted">${esc(n)}</span> ${ctgStateBadge(s.installed[i.id])}</span>`).join("")
+        || (isAdmin() ? `<span class="muted">Not installed on any Pi</span>` : "")}</div>
+    </a>`;
+  };
+  const html = `<div class="svc-head"><h2>Catalogue</h2><span class="muted">software to install on any Pi in the fleet</span></div>
+    ${ctg.items.length ? cats.map((c) => `<h3 class="fleet-group">${esc(c)}</h3>
+      <div class="grid">${ctg.items.filter((i) => i.category === c).map(card).join("")}</div>`).join("")
+      : `<div class="panel empty">The catalogue is empty. Items live in <span class="mono">src/pimon/catalogue/items</span>; its README says how to add one.</div>`}`;
+  if (ctg.shown !== html || !view.innerHTML) { ctg.shown = html; view.innerHTML = html; }
+}
+
+// -------- one item
+
+function ctgField(o) {
+  const hint = [o.help, o.required || o.type === "bool" ? "" : "optional"].filter(Boolean).join(" · ");
+  const attrs = `data-key="${esc(o.key)}" data-type="${o.type}"`;
+  const label = `<span>${esc(o.label)}</span>`;
+  const help = hint ? `<span class="muted hint">${esc(hint)}</span>` : "";
+  if (o.type === "bool") return `<label class="wf-inline"><input type="checkbox" ${attrs} ${o.default ? "checked" : ""}> ${label} ${help}</label>`;
+  if (o.type === "choice") {
+    const choices = o.default == null ? ["", ...o.choices] : o.choices;
+    return `<label>${label}<select ${attrs}>${choices.map((c) => wfOpt(c, c || "Choose…", o.default ?? "")).join("")}</select>${help}</label>`;
+  }
+  if (o.type === "secret") return `<label>${label}<span class="ctg-secret"><input type="password" ${attrs} autocomplete="new-password"><button type="button" class="btn small ctg-gen">Generate</button></span>${help}</label>`;
+  const num = o.type === "int" ? `type="number" ${o.min == null ? "" : `min="${o.min}"`} ${o.max == null ? "" : `max="${o.max}"`}` : `type="text"`;
+  return `<label>${label}<input ${num} ${attrs} value="${esc(o.default ?? "")}" autocomplete="off">${help}</label>`;
+}
+
+function ctgPassword() {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  let out = "";
+  while (out.length < 24) {
+    const [b] = crypto.getRandomValues(new Uint8Array(1));
+    if (b < 256 - (256 % abc.length)) out += abc[b % abc.length]; // no modulo bias
+  }
+  return out;
+}
+
+function ensureItemLayout(item) {
+  if ($("#ctg-root")?.dataset.item === item.id) return;
+  const ports = item.ports.map((p) => `${p.port}/${p.proto}${p.label ? ` (${p.label})` : ""}`).join(", ");
+  const open = item.ports.filter((p) => !p.from_option).map((p) => p.port).join(", ");
+  const facts = [["Packages", item.packages.join(", ")], ["Services", item.units.join(", ")], ["Ports", ports]].filter(([, v]) => v);
+  const secrets = item.options.some((o) => o.type === "secret");
+  view.innerHTML = `<div id="ctg-root" data-item="${esc(item.id)}">
+    <section class="panel wide">
+      <div class="svc-head"><h2>${esc(item.name)}</h2><span class="muted">${esc(item.version)} · ${esc(item.category)}</span></div>
+      <p class="ctg-desc">${esc(item.description || item.summary)}</p>
+      ${facts.length ? kv(facts.map(([k, v]) => [k, esc(v)])) : ""}
+    </section>
+    <div class="svc-result ctg-result" role="status" aria-live="polite"></div>
+    <div class="ctg-confirm"></div>
+    <section class="panel wide admin-only">
+      <h3>On your Pis</h3>
+      <div class="ctg-nodes"></div>
+    </section>
+    <section class="panel wide admin-only">
+      <h3>Install</h3>
+      <form class="ctg-form" autocomplete="off">
+        <div class="wf-fields">
+          <label><span>Pi</span><select class="ctg-node"></select></label>
+          ${item.options.map(ctgField).join("")}
+          ${open ? `<label><span>Allow from</span><input type="text" class="ctg-from" placeholder="192.168.1.0/24" autocomplete="off"><span class="muted hint">address or network let through the Pi's firewall to port ${esc(open)}; blank keeps it closed</span></label>` : ""}
+        </div>
+        ${secrets ? `<p class="muted">Save any password before installing: pimon doesn't keep it, and it can't be shown again.</p>` : ""}
+        <button type="submit" class="btn primary ctg-go">Install…</button>
+      </form>
+    </section>
+    <section class="panel wide ctg-job-panel" hidden><h3>Latest job</h3><div class="ctg-job"></div></section>
+  </div>`;
+  const root = $("#ctg-root");
+  root.querySelectorAll(".ctg-gen").forEach((b) => b.addEventListener("click", () => {
+    const input = b.parentElement.querySelector("input");
+    input.type = "text"; // shown, so it can be copied
+    input.value = ctgPassword();
+    input.select();
+  }));
+  root.querySelector(".ctg-node").addEventListener("change", () => updateItemForm(item));
+  root.querySelector(".ctg-form").addEventListener("submit", (ev) => { ev.preventDefault(); confirmInstall(item); });
+  root.querySelector(".ctg-nodes").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-act]");
+    if (!b) return;
+    if (b.dataset.act === "remove") confirmRemove(item, b.dataset.node);
+    else prefillInstall(item, b.dataset.node);
+  });
+}
+
+function setCtgResult(kind, msg, extra) {
+  const el = $("#ctg-root .ctg-result");
+  if (!el) return;
+  const cls = { good: "ok-box", pending: "info-box", critical: "error-box" }[kind];
+  el.innerHTML = msg ? `<div class="${cls}">${kind === "critical" ? badge("critical", "Failed") + " " : ""}<span class="msg">${esc(msg)}</span>
+    ${extra?.output ? `<pre class="mono out">${esc(extra.output)}</pre>` : ""}</div>` : "";
+}
+
+// Again on a Pi that has it: the settings it was installed with, less secrets.
+function prefillInstall(item, node) {
+  const root = $("#ctg-root");
+  const entry = ctg.status.get(node)?.installed?.[item.id];
+  root.querySelector(".ctg-node").value = node;
+  for (const el of root.querySelectorAll("[data-key]")) {
+    const v = entry?.options?.[el.dataset.key];
+    if (v === undefined) continue;
+    if (el.dataset.type === "bool") el.checked = v;
+    else el.value = v;
+  }
+  const from = root.querySelector(".ctg-from");
+  if (from) from.value = entry?.allow_from || "";
+  updateItemForm(item);
+  root.querySelector(".ctg-form").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function updateItemForm(item) {
+  const root = $("#ctg-root");
+  const sel = root.querySelector(".ctg-node");
+  const opts = ctg.nodes.map((n) => {
+    const why = ctgBlocked(item, n.name);
+    return `<option value="${esc(n.name)}" ${why ? "disabled" : ""}>${esc(n.name)}${why ? ` (${esc(why)})` : ""}</option>`;
+  }).join("");
+  const html = `<option value="">Choose a Pi…</option>${opts}`;
+  if (sel.dataset.html !== html && document.activeElement !== sel) {
+    const was = sel.value;
+    sel.innerHTML = html;
+    sel.dataset.html = html;
+    if (ctg.nodes.some((n) => n.name === was)) sel.value = was;
+  }
+  const again = !!ctg.status.get(sel.value)?.installed?.[item.id];
+  const go = root.querySelector(".ctg-go");
+  go.textContent = again ? "Install again…" : "Install…";
+  go.disabled = !sel.value || !!ctgBlocked(item, sel.value);
+}
+
+function confirmInstall(item) {
+  const root = $("#ctg-root");
+  const node = root.querySelector(".ctg-node").value;
+  if (!node) return;
+  const options = {};
+  for (const el of root.querySelectorAll("[data-key]")) {
+    const { key, type } = el.dataset;
+    if (type === "bool") options[key] = el.checked;
+    else if (el.value !== "") options[key] = type === "int" ? Number(el.value) : el.value;
+  }
+  const missing = item.options.filter((o) => o.required && o.type !== "bool" && options[o.key] === undefined);
+  if (missing.length) { setCtgResult("critical", `Fill in: ${missing.map((o) => o.label).join(", ")}.`); return; }
+  const allow_from = root.querySelector(".ctg-from")?.value.trim() || null;
+  const open = item.ports.filter((p) => !p.from_option).map((p) => p.port).join(", ");
+  const again = !!ctg.status.get(node)?.installed?.[item.id];
+  setCtgResult();
+  askConfirm(root.querySelector(".ctg-confirm"), {
+    title: again ? `Install ${item.name} on ${node} again?` : `Install ${item.name} on ${node}?`,
+    body: [again ? "Re-runs the setup with the settings below; its services may restart." : "",
+      open ? (allow_from ? `Opens port ${esc(open)} to ${esc(allow_from)}.` : `Port ${esc(open)} stays closed in the Pi's firewall.`) : "",
+      `Can take up to ${plural(item.timeout_min, "minute")}.`].filter(Boolean).join(" "),
+    action: "Install",
+  }, () => catalogueCall(item, node, "install", { options, allow_from }));
+  root.querySelector(".ctg-confirm").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function confirmRemove(item, node) {
+  setCtgResult();
+  askConfirm($("#ctg-root .ctg-confirm"), {
+    title: `Remove ${item.name} from ${node}?`,
+    body: `Stops it and removes the packages and firewall rules it added.${item.keeps ? ` Left on the Pi: ${esc(item.keeps)}` : ""}`,
+    action: "Remove",
+    danger: true,
+  }, () => catalogueCall(item, node, "remove"));
+}
+
+async function catalogueCall(item, node, action, body) {
+  setCtgResult("pending", `Starting the ${action === "install" ? "install" : "removal"} on ${node}…`);
+  try {
+    await apiSend("POST", `/api/nodes/${enc(node)}/catalogue/${enc(item.id)}/${action}`, body);
+    setCtgResult();
+    // Don't leave a password sitting in the page.
+    $("#ctg-root")?.querySelectorAll("[data-type=secret]").forEach((el) => { el.value = ""; el.type = "password"; });
+  } catch (err) {
+    setCtgResult("critical", err.message, err.detail);
+  }
+  ctg.fetched = 0;
+  clearTimeout(pollTimer);
+  tick();
+}
+
+async function renderCatalogueItem(id) {
+  setCrumbs(`<a href="#/">Fleet</a> / <a href="#/catalogue">catalogue</a> / ${esc(id)}`);
+  if (!await loadCatalogue(ctgRunning()) || current.kind !== "catalogue-item" || current.name !== id) return;
+  const item = ctg.items.find((i) => i.id === id);
+  if (!item) {
+    view.innerHTML = `<div class="panel empty">There is no catalogue item “${esc(id)}”. <a href="#/catalogue">See the catalogue</a>.</div>`;
+    return;
+  }
+  ensureItemLayout(item);
+  pollInterval = ctgRunning() ? 3000 : 5000;
+  const root = $("#ctg-root");
+  const rows = ctg.nodes.map((n) => [n.name, ctg.status.get(n.name)]).filter(([, s]) => s?.installed?.[id]).map(([name, s]) => {
+    const e = s.installed[id];
+    const off = ctgBlocked(item, name) ? "disabled" : "";
+    const units = (e.units || []).filter((u) => u.state !== "active").map((u) => `${u.unit}: ${u.state}`).join(", ");
+    return [
+      `<a href="#/node/${enc(name)}"><b>${esc(name)}</b></a>`,
+      `${ctgStateBadge(e)}${e.error ? `<div class="warn-text">${esc(e.error)}</div>` : units && e.state === "installed" ? `<div class="warn-text">${esc(units)}</div>` : ""}`,
+      esc(e.version) + (e.revision !== item.revision ? ` <span class="muted">· changed since; install again to update</span>` : ""),
+      fmtTime(e.installed),
+      `<button type="button" class="btn" data-act="again" data-node="${esc(name)}" ${off}>Install again…</button>
+       <button type="button" class="btn danger" data-act="remove" data-node="${esc(name)}" ${off}>Remove…</button>`,
+    ];
+  });
+  const html = rows.length ? table(["Pi", "Status", "Version", "Installed", ""], rows) : `<p class="muted">Not installed on any Pi yet.</p>`;
+  const nodesEl = root.querySelector(".ctg-nodes");
+  if (nodesEl.dataset.html !== html) { nodesEl.innerHTML = html; nodesEl.dataset.html = html; }
+  updateItemForm(item);
+
+  // The running job for this item, or else the last one to finish.
+  const jobs = [...ctg.status].filter(([, s]) => s.job?.item === id)
+    .sort(([, a], [, b]) => (b.running - a.running) || (b.job.started - a.job.started));
+  root.querySelector(".ctg-job-panel").hidden = !jobs.length;
+  if (jobs.length) {
+    const [name, s] = jobs[0];
+    const what = `${s.job.action === "install" ? "Install" : "Removal"} on ${esc(name)}`;
+    const head = s.running ? `${badge("warning", "Working")} ${what} · ${esc(s.job.step)}`
+      : s.job.status === "failed" ? `${badge("critical", "Failed")} ${what}: ${esc(s.job.error || "")}`
+        : `${badge("good", "Done")} ${what} · ${fmtTime(s.job.finished)}`;
+    renderJob(root.querySelector(".ctg-job"), head, s.log, `${id}-${name}.log`);
+  }
 }
 
 loadMe().finally(route);

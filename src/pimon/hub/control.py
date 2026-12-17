@@ -19,6 +19,13 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from pimon.catalogue import (
+    ITEM_ID_PATTERN,
+    Item,
+    OptionError,
+    check_source,
+    load_items,
+)
 from pimon.common import ConfigError, read_secret
 from pimon.hub.config import HubConfig
 from pimon.hub.poller import NodeState, Poller
@@ -94,6 +101,15 @@ class KismetStartBody(BaseModel):
 
 class WToolsBody(BaseModel):
     tools: list[str] = Field(min_length=1, max_length=16)
+
+
+ItemId = Annotated[str, Path(pattern=ITEM_ID_PATTERN)]
+
+
+class CatalogueInstallBody(BaseModel):
+    # Checked against the item's own definition, which names the bad field.
+    options: dict[str, str | int | bool] = Field(default_factory=dict)
+    allow_from: str | None = Field(default=None, max_length=64)
 
 
 class CaptureStartBody(BaseModel):
@@ -387,11 +403,14 @@ def create_router(
     store: Store,
     control: AgentControl | None = None,
     assessments: Any = None,
+    catalogue: dict[str, Item] | None = None,
 ) -> APIRouter:
     """`assessments` (pimon.hub.assess.Assessments) records every finished
     stress run the dashboard sees and follows runs started from it."""
     control = control or AgentControl(cfg, poller)
     router = APIRouter(prefix="/api")
+    # Read once: the files only change with a deploy, which restarts the hub.
+    items = load_items() if catalogue is None else catalogue
     mutating = [Depends(require_csrf_header)]
 
     async def audited(
@@ -700,6 +719,48 @@ def create_router(
         # Admin-gated as a GET (see hub/auth); the live map is polled, so a GET
         # avoids a CSRF header on every refresh.
         return await control.call(control.node(name), "GET", "/kismet/graph")
+
+    def catalogue_item(item_id: str) -> Item:
+        if item_id not in items:
+            raise HTTPException(
+                status_code=404, detail=f"no catalogue item {item_id!r}"
+            )
+        return items[item_id]
+
+    @router.get("/catalogue")
+    async def catalogue_list() -> Any:
+        return {"items": [i.model_dump() for i in items.values()]}
+
+    @router.get("/nodes/{name}/catalogue")
+    async def catalogue_status(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/catalogue")
+
+    @router.post("/nodes/{name}/catalogue/{item}/install", dependencies=mutating)
+    async def catalogue_install(
+        request: Request, name: str, item: ItemId, body: CatalogueInstallBody
+    ) -> Any:
+        state = control.node(name)
+        found = catalogue_item(item)
+        try:
+            options = found.check_options(body.options)
+            source = check_source(body.allow_from) if body.allow_from else None
+        except OptionError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # Options may hold passwords, so they stay out of the audit log.
+        return await audited(
+            request, name, "catalogue", f"install {item} {found.version}", state,
+            "POST", f"/catalogue/{item}/install",
+            {"revision": found.revision, "options": options, "allow_from": source},
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/catalogue/{item}/remove", dependencies=mutating)
+    async def catalogue_remove(request: Request, name: str, item: ItemId) -> Any:
+        state = control.node(name)
+        found = catalogue_item(item)
+        return await audited(
+            request, name, "catalogue", f"remove {item}", state,
+            "POST", f"/catalogue/{item}/remove", {"revision": found.revision},
+        )  # fmt: skip
 
     @router.get("/nodes/{name}/wtools")
     async def wtools_status(name: str) -> Any:

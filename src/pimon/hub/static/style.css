@@ -550,3 +550,14 @@ tr.rtr-blocked td { background: color-mix(in srgb, var(--g-deauth, #ef4444) 10%,
 .garrow.attempt path { fill: var(--g-attempt); }
 .garrow.probe path { fill: var(--g-probe); }
 .garrow.deauth path { fill: var(--g-deauth); }
+
+/* Catalogue */
+.ctg-summary { margin-bottom: 4px; }
+.ctg-on { display: inline-flex; align-items: center; gap: 4px; }
+.ctg-desc { margin: 0 0 12px; max-width: 80ch; white-space: pre-line; }
+#ctg-root > section { margin-bottom: 14px; }
+.ctg-form { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
+.ctg-form .wf-fields { width: 100%; align-items: start; }
+.ctg-form p, .ctg-form .hint { margin: 0; }
+.ctg-form input[type=number] { width: 100%; }
+.ctg-secret { display: flex; gap: 6px; }

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from pimon.helper.capture import CaptureController
+from pimon.helper.catalogue import CatalogueController
 from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, ServiceConfig
 from pimon.helper.deploy import Deployer
 from pimon.helper.imaging import ImageWriter
@@ -145,6 +146,7 @@ class Helper:
         wtools: WToolsController | None = None,
         capture: CaptureController | None = None,
         router: RouterController | None = None,
+        catalogue: CatalogueController | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -194,6 +196,9 @@ class Helper:
         if router is None and cfg.router.enabled:
             router = RouterController(cfg.router)
         self.router = router
+        self.catalogue = catalogue or CatalogueController(
+            cfg.catalogue, runner, config_path
+        )
 
     # ------------------------------------------------------------ dispatch
 
@@ -235,6 +240,9 @@ class Helper:
                 "wtools_status": self._op_wtools_status,
                 "wtools_install": self._op_wtools_install,
                 "wtools_remove": self._op_wtools_remove,
+                "catalogue_status": self._op_catalogue_status,
+                "catalogue_install": self._op_catalogue_install,
+                "catalogue_remove": self._op_catalogue_remove,
                 "capture_status": self._op_capture_status,
                 "capture_start": self._op_capture_start,
                 "capture_stop": self._op_capture_stop,
@@ -720,6 +728,26 @@ class Helper:
 
     def _op_kismet_graph(self, _: dict[str, Any]) -> dict[str, Any]:
         return self._kismet().live_graph()
+
+    # ------------------------------------------------------------ catalogue
+
+    def _op_catalogue_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        if not self.cfg.catalogue.enabled:
+            raise HelperError("forbidden", "the catalogue is disabled in helper.yaml")
+        return self.catalogue.status()
+
+    def _op_catalogue_install(self, request: dict[str, Any]) -> dict[str, Any]:
+        with self._lock():
+            return self.catalogue.install(
+                request.get("item"),
+                request.get("revision"),
+                request.get("options"),
+                request.get("allow_from"),
+            )
+
+    def _op_catalogue_remove(self, request: dict[str, Any]) -> dict[str, Any]:
+        with self._lock():
+            return self.catalogue.remove(request.get("item"), request.get("revision"))
 
     # ------------------------------------------------------------ wireless tools
 

@@ -47,7 +47,7 @@ from pimon.agent.vcgencmd import decode_throttled, parse_throttled
 from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, StressConfig
 from pimon.helper.deploy import UNIT as DEPLOY_UNIT
 from pimon.helper.deploy import _read_json, _write_json
-from pimon.helper.osupdate import APT_ENV, APT_OPTS
+from pimon.helper.osupdate import APT_ENV, APT_OPTS, CATALOGUE_UNIT
 from pimon.helper.osupdate import UNIT as OS_UNIT
 from pimon.helper.protocol import HelperError
 
@@ -656,6 +656,7 @@ class StressTester:
             (UNIT, "a stress test"),
             (OS_UNIT, "an OS update job"),
             (DEPLOY_UNIT, "a pimon deploy"),
+            (CATALOGUE_UNIT, "a catalogue install or removal"),
         ):
             if self._active(unit):
                 raise HelperError("conflict", f"{what} is running")

@@ -275,6 +275,13 @@ class Deployer:
         stress = self._run(["systemctl", "is-active", "pimon-stress.service"], 10.0)
         if stress.stdout.strip() in ("active", "activating"):
             raise HelperError("conflict", "a stress test is running; stop it first")
+        catalogue = self._run(
+            ["systemctl", "is-active", "pimon-catalogue.service"], 10.0
+        )
+        if catalogue.stdout.strip() in ("active", "activating"):
+            raise HelperError(
+                "conflict", "a catalogue install or removal is running; wait for it"
+            )
         job = {
             "id": datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"),
             "target": target,

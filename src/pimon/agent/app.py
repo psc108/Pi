@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from pimon import __version__
 from pimon.agent import speedtest
 from pimon.agent.collectors import Sampler
+from pimon.catalogue import ITEM_ID_PATTERN
 from pimon.helper.protocol import ERROR_STATUS, HelperError
 
 log = logging.getLogger("pimon.agent.control")
@@ -102,6 +103,18 @@ class KismetStartRequest(BaseModel):
 
 class WToolsRequest(BaseModel):
     tools: list[str] = Field(min_length=1, max_length=16)
+
+
+ItemId = Annotated[str, Path(pattern=ITEM_ID_PATTERN)]
+
+
+class CatalogueRequest(BaseModel):
+    """Install or remove; the helper checks the options against its own copy
+    of the item, which must be at `revision`."""
+
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    options: dict[str, str | int | bool] = Field(default_factory=dict)
+    allow_from: str | None = Field(default=None, max_length=64)
 
 
 class CaptureStartRequest(BaseModel):
@@ -494,6 +507,17 @@ def create_app(
     @app.get("/api/v1/kismet/graph", dependencies=admin)
     def kismet_graph() -> Any:
         return call({"op": "kismet_graph"})
+
+    @app.get("/api/v1/catalogue", dependencies=admin)
+    def catalogue_status() -> Any:
+        return call({"op": "catalogue_status"})
+
+    @app.post("/api/v1/catalogue/{item}/{action}", dependencies=admin)
+    def catalogue_start(
+        item: ItemId, action: Literal["install", "remove"], body: CatalogueRequest
+    ) -> Any:
+        log.info("catalogue: %s %s requested", action, item)
+        return call({"op": f"catalogue_{action}", "item": item, **body.model_dump()})
 
     @app.get("/api/v1/wtools", dependencies=admin)
     def wtools_status() -> Any:

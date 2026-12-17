@@ -1,0 +1,40 @@
+name: MySQL (MariaDB)
+version: "1.0"
+category: Databases
+summary: A MySQL-compatible database, on one Pi or as a cluster of Pis
+description: |-
+  Installs MariaDB with an admin account you can sign in to over the network. MariaDB is the MySQL that Raspberry Pi OS packages.
+
+  On one Pi: leave "Cluster members" blank.
+
+  As a cluster, where every Pi has all the data: put the same list of addresses on every Pi. Do the Pi that has your data first, with "Start the cluster" ticked, then install on the others one at a time with it unticked. The first Pi can be one already running on its own: install it again with the list filled in.
+
+  Use three Pis if you can. With two, if one fails without warning the other stops taking queries until it is back, because it can't tell a dead Pi from a broken network.
+
+  If every Pi in the cluster was shut down, install again with "Start the cluster" ticked on the one that was shut down last, then start the others.
+keeps: the databases in /var/lib/mysql.
+packages: [mariadb-server, galera-4, rsync]
+units: [mariadb.service]
+ports:
+  - {port: 3306, label: clients}
+  - {port: 4567, label: cluster, from_option: members}
+  - {port: 4567, proto: udp, label: cluster, from_option: members}
+  - {port: 4568, label: cluster catch-up, from_option: members}
+  - {port: 4444, label: cluster full copy, from_option: members}
+timeout_min: 90
+options:
+  - key: admin_password
+    label: Admin password
+    type: secret
+    required: false
+    pattern: "[^'\\\\]+"
+    help: for the account "admin". Needed on the first Pi; blank keeps the one it has. No quotes or backslashes
+  - key: members
+    label: Cluster members
+    type: addresses
+    required: false
+    help: addresses of every database Pi, this one included; blank for a single Pi
+  - key: start_cluster
+    label: Start the cluster
+    type: bool
+    help: only on the first Pi; the others join it

@@ -83,6 +83,11 @@ services:
 #   enabled: true
 #   state_dir: /var/lib/pimon-helper/wtools
 
+# Catalogue page: install software (the items shipped with pimon) on this Pi.
+# catalogue:
+#   enabled: true
+#   state_dir: /var/lib/pimon-helper/catalogue
+
 # Packet capture card: tcpdump/tshark to a pcap, sharing the adapter with
 # Kismet. Captures run until stopped; max_seconds is a safety cap.
 # capture:

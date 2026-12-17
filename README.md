@@ -38,6 +38,7 @@ ordered groups, with sign-in through an Authelia front door.
 | Wi-Fi | Each radio (onboard or USB) as a client, an access point and/or a monitor, in any combination its driver allows; network scan and channel survey; regulatory country | [Wi-Fi](#wi-fi-client-access-point-and-monitor) |
 | Kismet | Wireless capture (Wi-Fi/Bluetooth) on a node's radio, started/stopped from the dashboard and shown in a frame through the front door; Kismet owns the adapter while it runs and hands it back after | [Kismet](#kismet-wireless-capture) |
 | Router | Administer a BT/EE Smart Hub over USP (TR-369): device info, connected clients, Wi-Fi on/off/rename/password, reboot, port forwarding, the firewall rule editor, per-device internet blocking with timed pauses and recurring access schedules, data-usage analytics, an internet speed test, and config snapshot/restore, from the node on its LAN | [Router](#router-btee-smart-hub) |
+| Catalogue | Install software on any Pi in the fleet from a page of ready-made items, with a form for each one's settings; live log, service check, firewall rules, removal | [Catalogue](#catalogue-installing-software) |
 | Front door | `deploy/frontdoor.sh`: HTTPS from the cluster's own CA, Authelia sign-in (password + TOTP), roles viewer/operator/admin; local-only password login as the fallback | [Front door](#front-door-https-and-sign-in) |
 
 Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
@@ -875,6 +876,60 @@ capture capabilities either way). The Kismet package creates a `kismet`
 *group*, not a `kismet` user, so do not set `kismet.user: kismet` unless you
 have created that user.
 
+### Catalogue: installing software
+
+**Catalogue** in the top bar lists software that can be installed on any Pi in
+the fleet. Open an item, choose a Pi, fill in its settings and press
+**Install**. The page shows the live log, and which Pis have the item and
+whether its services are running.
+
+An install adds the item's apt packages, runs its setup script, opens its ports
+in ufw to the **Allow from** address (blank leaves them closed), then checks its
+services are running. If it fails, fix the cause and install again.
+**Install again** is also how to change settings or move to a newer version.
+
+**Remove** undoes the setup and takes away only the packages and firewall rules
+the install added. Data is kept where the item says so.
+
+- The Pi needs [service control](#service-control-unbound) enabled, and the
+  same pimon version as the hub. Otherwise it is listed as *needs a pimon
+  update*: deploy to it first.
+- Software already on the Pi that the catalogue didn't install is left alone:
+  the install is refused.
+- One catalogue job runs at a time on a Pi, and not during an OS update,
+  deploy, stress test or image write.
+- Passwords are never stored by pimon, logged or written to the audit history.
+  Save them yourself.
+- Only admins can install, remove, or see where items are installed.
+
+Items are directories in `src/pimon/catalogue/items`, shipped with pimon; the
+[README there](src/pimon/catalogue/items/README.md) says how to write one. The
+hub never sends a Pi a script to run: each Pi runs its own deployed copy.
+
+#### MySQL (MariaDB)
+
+Runs on one Pi, or as a Galera cluster in which every Pi has all the data and
+accepts writes. To turn a single Pi into a cluster, keeping its data:
+
+1. On the Pi with the data: **Install again**, list every database Pi's address
+   in **Cluster members** (this one included) and tick **Start the cluster**.
+2. On each other Pi, one at a time: install with the same list, box unticked.
+
+Do step 2 straight after step 1: until a second Pi has joined, the first can't
+restart MariaDB by itself after a reboot. To add a Pi later, install again on
+the existing ones with the longer list (no restart needed), then on the new one.
+
+| Event | Two Pis | Three Pis |
+|---|---|---|
+| One fails without warning | the other stops taking queries until it is back | the other two carry on |
+| One is shut down or rebooted cleanly | the other carries on | the other two carry on |
+| Power cut to all | recovers by itself once all are back | the same |
+| All shut down cleanly | **Install again** with **Start the cluster** on the last one stopped, then start the others | the same |
+
+Joining replaces whatever the joining Pi had, so it is refused if that Pi has
+databases of its own. The cluster ports open only to the listed members. Traffic
+between them is not encrypted: keep them on a trusted LAN.
+
 ### Wireless tools
 
 A companion card to Kismet, **Wireless tools** (admins), installs, updates and
@@ -1283,6 +1338,9 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/kismet`, `POST …/kismet/start`, `POST …/kismet/stop`, `POST …/kismet/install`, `GET …/kismet/graph` | viewer to read status; **admin** for the live map (device addresses); admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/wtools`, `POST /api/v1/wtools/install` (`{"tools":[…]}`), `POST /api/v1/wtools/remove` | admin token |
 | hub | `GET /api/nodes/{name}/wtools`, `POST …/wtools/install`, `POST …/wtools/remove` | viewer to read; admin + `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/catalogue`, `POST /api/v1/catalogue/{item}/install\|remove` (`{"revision","options","allow_from"}`) | admin token |
+| hub | `GET /api/catalogue` (the items) | viewer |
+| hub | `GET /api/nodes/{name}/catalogue`, `POST …/catalogue/{item}/install` (`{"options","allow_from"}`), `POST …/catalogue/{item}/remove` | admin; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"?,"hop"?,"band"?,"dwell_ms"?}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `POST /api/v1/capture/auth` (`{"name"}`), `GET /api/v1/capture/owned`, `POST /api/v1/capture/owned` (`{"kind","value","label"?}`), `POST /api/v1/capture/owned/remove` (`{"kind","value"}`), `GET /api/v1/capture/keys`, `POST /api/v1/capture/keys` (`{"ssid","passphrase"}`), `POST /api/v1/capture/keys/remove` (`{"ssid"}`), `GET /api/v1/capture/files/{name}` | admin token |
 | hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `POST …/capture/devices`, `POST …/capture/auth`, `GET …/capture/owned`, `POST …/capture/owned`, `POST …/capture/owned/remove`, `GET …/capture/keys`, `POST …/capture/keys`, `POST …/capture/keys/remove`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map, read device identities, manage decryption keys or change; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/router`, `GET /api/v1/router/config`, `POST /api/v1/router/config` (`{"host","serial",…,"password"?}`), `POST /api/v1/router/config/clear`, `GET /api/v1/router/clients`, `GET /api/v1/router/wifi`, `GET /api/v1/router/portmappings`, `POST /api/v1/router/reboot`, `POST /api/v1/router/ssid` (`{"index","enabled"}`), `POST /api/v1/router/radio` (`{"index","enabled"}`), `POST /api/v1/router/ssid-name` (`{"index","name"}`), `POST /api/v1/router/passphrase` (`{"index","passphrase"}`), `POST /api/v1/router/portmapping` (`{"external_port","internal_ip","internal_port","protocol"?,"description"?}`), `POST /api/v1/router/portmapping/delete` (`{"index"}`), `GET /api/v1/router/firewall`, `POST /api/v1/router/firewall/security` (`{"synflood"?,"portclamping"?}`), `POST /api/v1/router/firewall/rule` (`{"chain","params"}`), `POST /api/v1/router/firewall/rule/set` (`{"chain","index","params"}`), `POST /api/v1/router/firewall/rule/delete` (`{"chain","index"}`), `GET /api/v1/router/backups`, `POST /api/v1/router/backups`, `POST /api/v1/router/backups/restore-firewall` (`{"file","apply"?}`), `GET /api/v1/router/blocks`, `POST /api/v1/router/block` (`{"mac"}`), `POST /api/v1/router/unblock` (`{"mac"}`), `POST /api/v1/router/reconcile`, `POST /api/v1/router/pause` (`{"mac","minutes"}`), `POST /api/v1/router/schedule` (`{"mac","days","start","end","label"?}`), `POST /api/v1/router/schedule/delete` (`{"id"}`), `POST /api/v1/router/schedule/enable` (`{"id","enabled"}`), `POST /api/v1/router/speedtest` (`{"down_bytes"?,"up_bytes"?}`) | admin token |
@@ -1382,6 +1440,8 @@ dashboard hides them.
 | `kismet.user` | `null` | Unix user Kismet runs as (null = root; the package has no `kismet` user) |
 | `wtools.enabled` | `true` | Show the Wireless tools card and allow install/remove |
 | `wtools.state_dir` | `/var/lib/pimon-helper/wtools` | Job state and log for the tools installer |
+| `catalogue.enabled` | `true` | Allow installing software from the Catalogue page on this node |
+| `catalogue.state_dir` | `/var/lib/pimon-helper/catalogue` | What is installed, and the latest job's state and log |
 | `capture.enabled` | `true` | Show the Packet capture card and allow captures |
 | `capture.out_dir` | `/var/lib/pimon-captures` | Where pcaps are written (agent-readable, for download) |
 | `capture.max_seconds` | `3600` | Safety cap: a running capture stops itself after this |
@@ -1433,6 +1493,11 @@ dashboard hides them.
   network. Anyone with the admin token and dashboard login can rewrite
   unbound's config, so treat both as you would DNS-server admin rights. Over
   anything but a trusted LAN, use TLS between hub and agent.
+- **Catalogue installs run item scripts as root**, but only those shipped in the
+  node's own pimon: the hub sends an item's id, its expected hash and the form
+  values. Values are checked on the hub and again on the node, and reach the
+  script as environment variables. `catalogue: {enabled: false}` in
+  `helper.yaml` turns it off on a node.
 - **Dashboard deploys run whatever is on the deploy branch as root** on each
   node where `deploy:` is configured. Push access to that branch, or the
   dashboard login plus an admin token, is therefore root on those Pis. Protect

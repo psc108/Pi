@@ -313,6 +313,26 @@ class CaptureConfig(BaseModel):
         return v
 
 
+class CatalogueConfig(BaseModel):
+    """Installing software from the catalogue ("Catalogue" page).
+
+    Only items shipped with this node's own pimon can be installed; see
+    pimon.catalogue.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    state_dir: Path = Path("/var/lib/pimon-helper/catalogue")
+
+    @field_validator("state_dir")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+
 class RouterConfig(BaseModel):
     """BT/EE Smart Hub administration over USP ("Router" card).
 
@@ -356,6 +376,7 @@ class HelperConfig(BaseModel):
     wtools: WToolsConfig = Field(default_factory=WToolsConfig)
     capture: CaptureConfig = Field(default_factory=CaptureConfig)
     router: RouterConfig = Field(default_factory=RouterConfig)
+    catalogue: CatalogueConfig = Field(default_factory=CatalogueConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

@@ -34,6 +34,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "pimon.hub" = ["static/*"]
+"pimon.catalogue" = ["items/*/*"]
 
 [tool.black]
 line-length = 88

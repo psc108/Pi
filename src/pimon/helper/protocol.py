@@ -37,6 +37,7 @@ READ_ONLY_OPS = frozenset(
         "kismet_status",
         "kismet_graph",
         "wtools_status",
+        "catalogue_status",
         "capture_status",
         # Reading a saved capture with tshark changes nothing; safe to retry.
         "capture_inspect",

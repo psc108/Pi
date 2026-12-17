@@ -39,7 +39,9 @@ log = logging.getLogger("pimon.helper.osupdate")
 Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
 UNIT = "pimon-os.service"
 REBOOT_UNIT = "pimon-reboot"
-STRESS_UNIT = "pimon-stress.service"  # pimon.helper.stress imports this module
+# These modules import this one, so their unit names live here.
+STRESS_UNIT = "pimon-stress.service"
+CATALOGUE_UNIT = "pimon-catalogue.service"
 ACTIONS = ("refresh", "upgrade", "restart")
 PROC = Path("/proc")
 # Replaced files under these count; deleted shm/memfd/tmp mappings don't.
@@ -378,6 +380,10 @@ class OsUpdater:
             raise HelperError("conflict", "a pimon deploy is running; try again after")
         if self._active(STRESS_UNIT):
             raise HelperError("conflict", "a stress test is running; stop it first")
+        if self._active(CATALOGUE_UNIT):
+            raise HelperError(
+                "conflict", "a catalogue install or removal is running; wait for it"
+            )
         job = {
             "action": action,
             **({"units": units} if action == "restart" else {}),
@@ -426,6 +432,10 @@ class OsUpdater:
             raise HelperError("conflict", "a pimon deploy is running; wait for it")
         if self._active(STRESS_UNIT):
             raise HelperError("conflict", "a stress test is running; stop it first")
+        if self._active(CATALOGUE_UNIT):
+            raise HelperError(
+                "conflict", "a catalogue install or removal is running; wait for it"
+            )
         if self._active(f"{REBOOT_UNIT}.timer"):
             raise HelperError("conflict", "a reboot is already scheduled")
         proc = self._run(
