@@ -26,6 +26,7 @@ ports:                      # opened in ufw to the "Allow from" address
   - {port: 1234, proto: tcp, label: clients}
   - {port: 5678, label: cluster, from_option: members}  # only to those Pis,
                             # and before install.sh runs
+  - {proto: vrrp, from_option: members}    # for a floating address (keepalived)
 timeout_min: 30             # for the whole job, packages included
 options:
   - {key: region, label: Region, default: RegionOne, pattern: "[A-Za-z0-9]+"}

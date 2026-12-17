@@ -930,6 +930,29 @@ Joining replaces whatever the joining Pi had, so it is refused if that Pi has
 databases of its own. The cluster ports open only to the listed members. Traffic
 between them is not encrypted: keep them on a trusted LAN.
 
+#### Keystone
+
+OpenStack's identity service, in a Python virtual environment under
+`/opt/keystone`, served on port 5000. It needs the MySQL item (or any MySQL with
+an `admin` account reachable from the Pi); MySQL's **Allow from** must include
+every Keystone Pi. 64-bit Raspberry Pi OS only.
+
+- **Shared key:** the token keys, credential keys and database password are all
+  worked out from it, so give every Keystone Pi the same one. To change it,
+  install again on each Pi with the new key (the first also needs the MySQL
+  admin password). Tokens issued before the change stay valid, but Pis still on
+  the old key lose the database until they are done.
+- **MySQL Pis:** list every Pi of a MySQL cluster. A local proxy
+  (`keystone-db-proxy`) uses the first one and moves to the next if it fails.
+- **Keystone Pis** and **Shared address:** for two or three Pis. The address
+  sits on the first healthy Pi in the list (`keystone-address`, using VRRP) and
+  is the one Keystone advertises to clients.
+
+To go from one Pi to more, install again on the first with the list and shared
+address filled in (passwords can stay blank), then install on the others with
+the same key, list and address. Traffic is plain HTTP, sign-in passwords
+included: keep it on a trusted LAN.
+
 ### Wireless tools
 
 A companion card to Kismet, **Wireless tools** (admins), installs, updates and

@@ -246,6 +246,7 @@ summary: A clustered thing
 ports:
   - {port: 4242}
   - {port: 4567, from_option: members}
+  - {proto: vrrp, from_option: members}
 options:
   - {key: members, label: Members, type: addresses, required: false}
 """
@@ -268,14 +269,18 @@ def test_cluster_ports_open_first_and_only_to_members(
     assert install(" 10.0.0.1 10.0.0.2,10.0.0.1") == [
         "ufw allow from 10.0.0.1 4567 proto tcp comment pimon cluster",
         "ufw allow from 10.0.0.2 4567 proto tcp comment pimon cluster",
+        "ufw allow from 10.0.0.1 to any proto vrrp comment pimon cluster",
+        "ufw allow from 10.0.0.2 to any proto vrrp comment pimon cluster",
         "script 10.0.0.1,10.0.0.2",
         "ufw allow from 192.168.1.0/24 4242 proto tcp comment pimon cluster",
     ]
     # A changed list only touches what changed.
     assert install("10.0.0.1,10.0.0.3") == [
         "ufw allow from 10.0.0.3 4567 proto tcp comment pimon cluster",
+        "ufw allow from 10.0.0.3 to any proto vrrp comment pimon cluster",
         "script 10.0.0.1,10.0.0.3",
         "ufw delete allow from 10.0.0.2 4567 proto tcp",
+        "ufw delete allow from 10.0.0.2 to any proto vrrp",
     ]
     with pytest.raises(HelperError, match="must be IP addresses"):
         install("pi-db1")

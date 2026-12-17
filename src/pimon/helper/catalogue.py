@@ -505,8 +505,8 @@ class _Job:
 
     @staticmethod
     def _rule(r: dict[str, Any]) -> list[str]:
-        return ["from", r["from"], "to", "any", "port", str(r["port"]),
-                "proto", r["proto"]]  # fmt: skip
+        port = [] if r["port"] is None else ["port", str(r["port"])]
+        return ["from", r["from"], "to", "any", *port, "proto", r["proto"]]
 
     def _wanted_rules(self, item: Item, peers: bool) -> list[dict[str, Any]]:
         """Rules for the ports open to other cluster members, or the rest."""
@@ -539,7 +539,8 @@ class _Job:
                 continue
             cmd = ["ufw", "allow", *self._rule(rule), "comment", f"pimon {item.id}"]
             if self._exec(cmd, 60) != 0:
-                raise JobError(f"could not open {rule['port']}/{rule['proto']} in ufw")
+                what = rule["proto"] if rule["port"] is None else rule["port"]
+                raise JobError(f"could not open {what} in ufw")
             entry["firewall"].append(rule)
             self.ctl._save_entry(item.id, entry)
 
@@ -558,7 +559,7 @@ class _Job:
         peers = self._wanted_rules(item, peers=True)
         rules = self._wanted_rules(item, peers=False)
         if not self._ufw_active():
-            ports = ", ".join(f"{p.port}/{p.proto}" for p in item.ports)
+            ports = ", ".join(str(p) for p in item.ports)
             self.say(f"ufw is not active here, so nothing limits {ports}")
             return
         self._close_ports(entry, keep=[*peers, *rules])
@@ -567,7 +568,7 @@ class _Job:
         if not self.request["allow_from"]:
             closed = [p for p in item.ports if p.from_option is None]
             if closed:
-                ports = ", ".join(f"{p.port}/{p.proto}" for p in closed)
+                ports = ", ".join(str(p) for p in closed)
                 self.say(
                     f"no 'Allow from' given: {ports} stay closed to other machines"
                 )

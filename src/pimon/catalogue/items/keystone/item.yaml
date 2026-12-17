@@ -1,0 +1,54 @@
+name: Keystone
+version: "30.0.0"
+category: OpenStack
+summary: OpenStack's identity service, on one Pi or on several behind one address
+description: |-
+  Installs Keystone (OpenStack 2026.2) in its own Python environment under /opt/keystone, with an "admin" user and project. It keeps its data in MySQL, so install that first, on this Pi or another. MySQL's "Allow from" must include this Pi.
+
+  On one Pi: leave "Keystone Pis" and "Shared address" blank.
+
+  On two or three: give every Pi the same shared key, the same list of Keystone Pis and the same shared address, one at a time. Clients use the shared address, which moves to another Pi if one fails. To add a Pi to one already running, install again on that one with the list and shared address filled in, then on the new one.
+
+  Every Keystone Pi works from the same database, so they don't form a cluster of their own.
+keeps: the users and projects, which are in the "keystone" database in MySQL.
+packages: [python3-venv, haproxy, keepalived]
+units: [keystone.service]
+ports:
+  - {port: 5000, label: clients}
+  - {proto: vrrp, label: shared address, from_option: members}
+timeout_min: 45
+options:
+  - key: admin_password
+    label: Keystone admin password
+    type: secret
+    required: false
+    help: for the user "admin". Needed on the first Pi; blank keeps the one it has
+  - key: shared_key
+    label: Shared key
+    type: secret
+    required: false
+    pattern: ".{24,}"
+    help: the same on every Keystone Pi, at least 24 characters. Needed the first time on each; blank keeps the one it has
+  - key: db_hosts
+    label: MySQL Pis
+    type: addresses
+    help: address of the MySQL Pi, or of every one in its cluster
+  - key: db_admin_password
+    label: MySQL admin password
+    type: secret
+    required: false
+    help: needed on the first Pi, to create the database; not kept
+  - key: region
+    label: Region
+    default: RegionOne
+    pattern: "[A-Za-z0-9_-]{1,64}"
+  - key: members
+    label: Keystone Pis
+    type: addresses
+    required: false
+    help: addresses of every Keystone Pi, this one included; blank for a single Pi
+  - key: shared_address
+    label: Shared address
+    required: false
+    pattern: "\\d{1,3}(\\.\\d{1,3}){3}"
+    help: an unused address on the same network, outside your router's DHCP range; only with Keystone Pis

@@ -6069,7 +6069,7 @@ function ctgPassword() {
 
 function ensureItemLayout(item) {
   if ($("#ctg-root")?.dataset.item === item.id) return;
-  const ports = item.ports.map((p) => `${p.port}/${p.proto}${p.label ? ` (${p.label})` : ""}`).join(", ");
+  const ports = item.ports.map((p) => `${p.port ? `${p.port}/` : ""}${p.proto}${p.label ? ` (${p.label})` : ""}`).join(", ");
   const open = item.ports.filter((p) => !p.from_option).map((p) => p.port).join(", ");
   const facts = [["Packages", item.packages.join(", ")], ["Services", item.units.join(", ")], ["Ports", ports]].filter(([, v]) => v);
   const secrets = item.options.some((o) => o.type === "secret");

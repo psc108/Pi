@@ -135,12 +135,24 @@ class Option(BaseModel):
 class Port(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    port: int = Field(ge=1, le=65535)
-    proto: Literal["tcp", "udp"] = "tcp"
+    port: int | None = Field(default=None, ge=1, le=65535)
+    # vrrp (a floating address shared by cluster members) has no port number.
+    proto: Literal["tcp", "udp", "vrrp"] = "tcp"
     label: str = ""
     # Open it to the Pis listed in this `addresses` option, and only those,
     # instead of to "Allow from". For traffic between cluster members.
     from_option: str | None = None
+
+    @model_validator(mode="after")
+    def _numbered(self) -> Port:
+        if (self.port is None) != (self.proto == "vrrp"):
+            raise ValueError("tcp and udp need a port; vrrp has none")
+        if self.proto == "vrrp" and self.from_option is None:
+            raise ValueError("vrrp is only for cluster members: set from_option")
+        return self
+
+    def __str__(self) -> str:
+        return self.proto if self.port is None else f"{self.port}/{self.proto}"
 
 
 class Item(BaseModel):
@@ -192,7 +204,7 @@ class Item(BaseModel):
         lists = {o.key for o in self.options if o.type == "addresses"}
         for p in self.ports:
             if p.from_option is not None and p.from_option not in lists:
-                raise ValueError(f"port {p.port}: {p.from_option!r} is not an "
+                raise ValueError(f"port {p}: {p.from_option!r} is not an "
                                  "addresses option")  # fmt: skip
         return self
 
