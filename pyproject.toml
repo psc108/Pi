@@ -33,7 +33,7 @@ pimon-helper = "pimon.helper.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"pimon.hub" = ["static/*"]
+"pimon.hub" = ["static/*", "static/vendor/*/*"]
 "pimon.catalogue" = ["items/*/*"]
 
 [tool.black]

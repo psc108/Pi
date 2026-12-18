@@ -87,8 +87,9 @@ UNIT
 check_service() {
     local i
     for (( i = 0; i < 20; i++ )); do
-        if exec 3<>"/dev/tcp/127.0.0.1/${PORT}" 2>/dev/null; then
-            exec 3>&-
+        # stderr first, in a subshell: bash reports a refused connection
+        # itself, before a later 2>/dev/null on the same line applies.
+        if (exec 2>/dev/null 3<>"/dev/tcp/127.0.0.1/${PORT}"); then
             echo "Kiwix is at http://$(hostname -I | awk '{print $1}'):${PORT}/ serving ${DIR}"
             return
         fi

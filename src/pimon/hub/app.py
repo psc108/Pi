@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import mimetypes
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -20,11 +21,14 @@ from pimon.hub.cluster import Registry, create_cluster_router
 from pimon.hub.config import HubConfig
 from pimon.hub.control import AgentControl, create_router
 from pimon.hub.images import ImageStore, create_images_router
+from pimon.hub.maps import Maps, Markers, create_maps_router
 from pimon.hub.poller import NodeState, Poller
 from pimon.hub.profiles import Profiles, create_profiles_router
 from pimon.hub.store import Store
 
 log = logging.getLogger("pimon.hub")
+# MapLibre is an ES module; older Pythons don't know .mjs is JavaScript.
+mimetypes.add_type("text/javascript", ".mjs")
 STATIC_DIR = Path(__file__).parent / "static"
 UI_HEADER = "X-Pimon-UI"
 
@@ -105,6 +109,8 @@ def create_app(
     assessments = Assessments(cfg, store, poller, control)
     images = ImageStore(cfg, store)
     profiles = Profiles(store)
+    maps = Maps(poller, control, transport=transport)
+    markers = Markers(store)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -113,6 +119,7 @@ def create_app(
         images.start()
         yield
         await images.stop()
+        await maps.close()
         await assessments.stop()
         await poller.stop()
         store.close()
@@ -244,6 +251,7 @@ def create_app(
     app.include_router(create_cluster_router(cfg, poller, store, registry, assessments))
     app.include_router(create_assess_router(poller, assessments))
     app.include_router(create_profiles_router(store, profiles))
+    app.include_router(create_maps_router(store, maps, markers))
     app.include_router(
         create_images_router(cfg, store, images, control, poller, registry, profiles)
     )

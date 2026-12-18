@@ -148,6 +148,7 @@ function route() {
   leaveTarget = null;
   clearTimeout(pollTimer);
   hideTooltip();
+  if (current?.kind === "map") mapTeardown();
   const sm = hash.match(/^#\/node\/([^/]+)\/service\/([a-z0-9_-]+)$/);
   const um = hash.match(/^#\/node\/([^/]+)\/updates$/);
   const om = hash.match(/^#\/node\/([^/]+)\/os$/);
@@ -159,6 +160,7 @@ function route() {
   const pm = hash.match(/^#\/node\/([^/]+)\/capture$/);
   const rm = hash.match(/^#\/node\/([^/]+)\/router$/);
   const cm = hash === "#/cluster";
+  const mpm = hash.match(/^#\/map(?:\/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(\d+(?:\.\d+)?))?$/);
   const im = hash.match(/^#\/catalogue\/([a-z0-9-]+)$/);
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
@@ -175,6 +177,7 @@ function route() {
           : hash === "#/catalogue" ? { kind: "catalogue" }
           : im ? { kind: "catalogue-item", name: im[1] }
           : cm ? { kind: "cluster" }
+          : mpm ? { kind: "map", at: mpm[1] ? { lat: Number(mpm[1]), lon: Number(mpm[2]), zoom: Number(mpm[3]) } : null }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
   svcCards.node = null;
   chartState.clear();
@@ -205,6 +208,7 @@ async function tick() {
     else if (current.kind === "cluster") await renderClusterPage();
     else if (current.kind === "catalogue") await renderCataloguePage();
     else if (current.kind === "catalogue-item") await renderCatalogueItem(current.name);
+    else if (current.kind === "map") await renderMapPage();
     else await renderNode(current.name);
     $("#last-refresh").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (err) {
@@ -6590,3 +6594,826 @@ async function renderKiwix() {
 }
 
 loadMe().finally(route);
+
+// ---------------------------------------------------------------- map: coordinates
+
+// Coordinate formats for the Map page: decimal degrees, degrees-minutes-
+// seconds, and Ordnance Survey grid references. WGS84 (GPS) to OSGB36 uses
+// the OS's published seven-parameter Helmert transform, good to about 5 m:
+// fine for finding a place, not for surveying.
+const Geo = (() => {
+  const RAD = Math.PI / 180;
+  const WGS84 = { a: 6378137, b: 6356752.314245 };
+  const AIRY = { a: 6377563.396, b: 6356256.909 };
+  const TO_OSGB = { tx: -446.448, ty: 125.157, tz: -542.06, s: 20.4894, rx: -0.1502, ry: -0.247, rz: -0.8421 };
+  const F0 = 0.9996012717, LAT0 = 49 * RAD, LON0 = -2 * RAD, E0 = 400000, N0 = -100000;
+
+  function toCartesian(lat, lon, { a, b }) {
+    const e2 = 1 - (b * b) / (a * a);
+    const p = lat * RAD, l = lon * RAD;
+    const nu = a / Math.sqrt(1 - e2 * Math.sin(p) ** 2);
+    return [nu * Math.cos(p) * Math.cos(l), nu * Math.cos(p) * Math.sin(l), (1 - e2) * nu * Math.sin(p)];
+  }
+  function fromCartesian([x, y, z], { a, b }) {
+    const e2 = 1 - (b * b) / (a * a);
+    const p = Math.hypot(x, y);
+    let lat = Math.atan2(z, p * (1 - e2));
+    for (let i = 0; i < 10; i++) {
+      const nu = a / Math.sqrt(1 - e2 * Math.sin(lat) ** 2);
+      lat = Math.atan2(z + e2 * nu * Math.sin(lat), p);
+    }
+    return [lat / RAD, Math.atan2(y, x) / RAD];
+  }
+  function helmert([x, y, z], t, sign) {
+    const s1 = 1 + (sign * t.s) / 1e6;
+    const rx = (sign * t.rx / 3600) * RAD, ry = (sign * t.ry / 3600) * RAD, rz = (sign * t.rz / 3600) * RAD;
+    return [
+      sign * t.tx + x * s1 - y * rz + z * ry,
+      sign * t.ty + x * rz + y * s1 - z * rx,
+      sign * t.tz - x * ry + y * rx + z * s1,
+    ];
+  }
+  const { a, b } = AIRY;
+  const e2 = 1 - (b * b) / (a * a);
+  const n = (a - b) / (a + b), n2 = n * n, n3 = n * n * n;
+  function meridional(lat) {
+    const d = lat - LAT0, s = lat + LAT0;
+    return b * F0 * ((1 + n + 1.25 * n2 + 1.25 * n3) * d
+      - (3 * n + 3 * n2 + 2.625 * n3) * Math.sin(d) * Math.cos(s)
+      + (1.875 * n2 + 1.875 * n3) * Math.sin(2 * d) * Math.cos(2 * s)
+      - (35 / 24) * n3 * Math.sin(3 * d) * Math.cos(3 * s));
+  }
+  // OSGB36 latitude/longitude (degrees) to easting/northing (metres).
+  function project(latDeg, lonDeg) {
+    const p = latDeg * RAD, dl = lonDeg * RAD - LON0;
+    const sin = Math.sin(p), cos = Math.cos(p), tan = Math.tan(p), t2 = tan * tan, t4 = t2 * t2;
+    const nu = (a * F0) / Math.sqrt(1 - e2 * sin * sin);
+    const rho = (a * F0 * (1 - e2)) / (1 - e2 * sin * sin) ** 1.5;
+    const eta2 = nu / rho - 1;
+    const I = meridional(p) + N0, II = (nu / 2) * sin * cos;
+    const III = (nu / 24) * sin * cos ** 3 * (5 - t2 + 9 * eta2);
+    const IIIA = (nu / 720) * sin * cos ** 5 * (61 - 58 * t2 + t4);
+    const IV = nu * cos, V = (nu / 6) * cos ** 3 * (nu / rho - t2);
+    const VI = (nu / 120) * cos ** 5 * (5 - 18 * t2 + t4 + 14 * eta2 - 58 * t2 * eta2);
+    return [E0 + IV * dl + V * dl ** 3 + VI * dl ** 5, I + II * dl ** 2 + III * dl ** 4 + IIIA * dl ** 6];
+  }
+  function unproject(E, N) {
+    let p = LAT0, M = 0;
+    do { p = (N - N0 - M) / (a * F0) + p; M = meridional(p); } while (Math.abs(N - N0 - M) >= 0.00001);
+    const sin = Math.sin(p), tan = Math.tan(p), sec = 1 / Math.cos(p), t2 = tan * tan, t4 = t2 * t2, t6 = t4 * t2;
+    const nu = (a * F0) / Math.sqrt(1 - e2 * sin * sin);
+    const rho = (a * F0 * (1 - e2)) / (1 - e2 * sin * sin) ** 1.5;
+    const eta2 = nu / rho - 1;
+    const VII = tan / (2 * rho * nu), VIII = (tan / (24 * rho * nu ** 3)) * (5 + 3 * t2 + eta2 - 9 * t2 * eta2);
+    const IX = (tan / (720 * rho * nu ** 5)) * (61 + 90 * t2 + 45 * t4);
+    const X = sec / nu, XI = (sec / (6 * nu ** 3)) * (nu / rho + 2 * t2);
+    const XII = (sec / (120 * nu ** 5)) * (5 + 28 * t2 + 24 * t4);
+    const XIIA = (sec / (5040 * nu ** 7)) * (61 + 662 * t2 + 1320 * t4 + 720 * t6);
+    const dE = E - E0;
+    return [(p - VII * dE ** 2 + VIII * dE ** 4 - IX * dE ** 6) / RAD,
+      (LON0 + X * dE - XI * dE ** 3 + XII * dE ** 5 - XIIA * dE ** 7) / RAD];
+  }
+
+  // GPS (WGS84) to OS easting/northing, or null outside Great Britain's grid.
+  function toGrid(lat, lon) {
+    if (lat < 49 || lat > 61.5 || lon < -9 || lon > 2.5) return null;
+    const [la, lo] = fromCartesian(helmert(toCartesian(lat, lon, WGS84), TO_OSGB, 1), AIRY);
+    const [E, N] = project(la, lo);
+    return E >= 0 && E < 700000 && N >= 0 && N < 1300000 ? [E, N] : null;
+  }
+  function fromGrid(E, N) {
+    const [la, lo] = unproject(E, N);
+    return fromCartesian(helmert(toCartesian(la, lo, AIRY), TO_OSGB, -1), WGS84);
+  }
+  // "TQ 30046 79948" (10 figures, 1 m) or fewer figures.
+  function gridRef(E, N, digits = 10) {
+    const e100k = Math.floor(E / 100000), n100k = Math.floor(N / 100000);
+    let l1 = (19 - n100k) - ((19 - n100k) % 5) + Math.floor((e100k + 10) / 5);
+    let l2 = (((19 - n100k) * 5) % 25) + (e100k % 5);
+    if (l1 > 7) l1++;
+    if (l2 > 7) l2++;
+    const half = digits / 2, unit = 10 ** (5 - half);
+    const pad = (v) => String(Math.floor((v % 100000) / unit)).padStart(half, "0");
+    return `${String.fromCharCode(l1 + 65, l2 + 65)} ${pad(E)} ${pad(N)}`;
+  }
+  // "TQ3079", "TQ 300 799", "tq 30046 79948" -> the centre of that square.
+  function parseGridRef(text) {
+    const m = text.trim().toUpperCase().match(/^([HJNOST])([A-HJ-Z])\s*(\d+)(?:\s+(\d+))?$/);
+    if (!m) return null;
+    let digits = m[4] === undefined ? m[3] : m[3] + m[4];
+    if (m[4] !== undefined && m[3].length !== m[4].length) return null;
+    if (digits.length % 2 || digits.length > 10) return null;
+    let l1 = m[1].charCodeAt(0) - 65, l2 = m[2].charCodeAt(0) - 65;
+    if (l1 > 7) l1--;
+    if (l2 > 7) l2--;
+    const e100k = (((l1 - 2) % 5) * 5) + (l2 % 5);
+    const n100k = (19 - Math.floor(l1 / 5) * 5) - Math.floor(l2 / 5);
+    if (e100k < 0 || e100k > 6 || n100k < 0 || n100k > 12) return null;
+    const half = digits.length / 2, unit = 10 ** (5 - half);
+    const e = half ? Number(digits.slice(0, half)) : 0, nn = half ? Number(digits.slice(half)) : 0;
+    const E = e100k * 100000 + e * unit + unit / 2, N = n100k * 100000 + nn * unit + unit / 2;
+    return { E, N, precision: unit };
+  }
+
+  function dms(v, pos, neg) {
+    const h = v < 0 ? neg : pos;
+    let s = Math.round(Math.abs(v) * 36000) / 10;
+    const d = Math.floor(s / 3600); s -= d * 3600;
+    const m = Math.floor(s / 60); s -= m * 60;
+    return `${d}°${String(m).padStart(2, "0")}′${s.toFixed(1).padStart(4, "0")}″${h}`;
+  }
+  const toDms = (lat, lon) => `${dms(lat, "N", "S")} ${dms(lon, "E", "W")}`;
+  const toDecimal = (lat, lon) => `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+
+  // "51.5007, -0.1246", "51°30′02.5″N 0°07′28.6″W", "N51 30.04 W0 7.48",
+  // "TQ 30 79", or an easting and northing "530046 179948".
+  function parse(text) {
+    const t = text.trim();
+    let m = t.match(/^(-?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)$/);
+    if (m) {
+      const lat = Number(m[1]), lon = Number(m[2]);
+      return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon, zoom: 15 } : null;
+    }
+    m = t.match(/^(\d{3,6}(?:\.\d+)?)\s*[,;\s]\s*(\d{3,7}(?:\.\d+)?)$/);
+    if (m && Number(m[1]) < 700000 && Number(m[2]) < 1300000) {
+      const [lat, lon] = fromGrid(Number(m[1]), Number(m[2]));
+      return { lat, lon, zoom: 16 };
+    }
+    const g = parseGridRef(t);
+    if (g) {
+      const [lat, lon] = fromGrid(g.E, g.N);
+      return { lat, lon, zoom: g.precision >= 10000 ? 11 : g.precision >= 1000 ? 14 : 16 };
+    }
+    const u = t.toUpperCase().replace(/[°º'′"″,;]/g, " ").replace(/\s+/g, " ").trim();
+    const num = "(\\d+(?:\\.\\d+)?)";
+    const part = `([NSEW])? ?${num}(?: ${num})?(?: ${num})? ?([NSEW])?`;
+    m = u.match(new RegExp(`^${part} ${part}$`));
+    if (!m) return null;
+    const val = (h1, d, mi, s, h2) => {
+      const h = h1 || h2;
+      if (!h || (h1 && h2) || (mi !== undefined && Number(mi) >= 60) || (s !== undefined && Number(s) >= 60)) return null;
+      const v = Number(d) + (mi ? Number(mi) / 60 : 0) + (s ? Number(s) / 3600 : 0);
+      return { h, v: h === "S" || h === "W" ? -v : v };
+    };
+    const p1 = val(m[1], m[2], m[3], m[4], m[5]), p2 = val(m[6], m[7], m[8], m[9], m[10]);
+    if (!p1 || !p2) return null;
+    const lat = "NS".includes(p1.h) ? p1 : p2, lon = lat === p1 ? p2 : p1;
+    if (!"NS".includes(lat.h) || !"EW".includes(lon.h)) return null;
+    if (Math.abs(lat.v) > 90 || Math.abs(lon.v) > 180) return null;
+    return { lat: lat.v, lon: lon.v, zoom: 15 };
+  }
+
+  // Great-circle distance (m) and initial bearing (degrees) between two points.
+  function distance(lat1, lon1, lat2, lon2) {
+    const p1 = lat1 * RAD, p2 = lat2 * RAD, dp = p2 - p1, dl = (lon2 - lon1) * RAD;
+    const h = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+    return 2 * 6371008.8 * Math.asin(Math.min(1, Math.sqrt(h)));
+  }
+  function bearing(lat1, lon1, lat2, lon2) {
+    const p1 = lat1 * RAD, p2 = lat2 * RAD, dl = (lon2 - lon1) * RAD;
+    const y = Math.sin(dl) * Math.cos(p2);
+    const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+    return (Math.atan2(y, x) / RAD + 360) % 360;
+  }
+
+  return { toGrid, fromGrid, gridRef, parseGridRef, toDms, toDecimal, parse, distance, bearing, project, unproject };
+})();
+
+// ---------------------------------------------------------------- map page
+
+// Kiwix map ZIMs on the fleet's Pis, drawn with MapLibre (vendored, loaded
+// only on this page). The hub relays the map's tiles, fonts and style from
+// kiwix-serve. Click a point for its coordinates and what the map shows
+// there; right-click for more. Markers are kept on the hub, for everyone.
+const MP_LAYERS = {
+  poi: "Point of interest", place: "Place", transportation_name: "Road", transportation: "Road or path",
+  housenumber: "Address", building: "Building", mountain_peak: "Peak", water_name: "Water", water: "Water",
+  waterway: "Waterway", park: "Park", landuse: "Land use", landcover: "Land cover", aerodrome_label: "Airport",
+  aeroway: "Airfield", boundary: "Boundary",
+};
+const MP_ORDER = Object.keys(MP_LAYERS);
+const mp = {
+  built: false, lib: null, maps: [], chosen: null, map: null, markers: [], markersAt: 0,
+  pin: null, measure: null, grid: false, view: null, styleFor: null,
+};
+const canMark = () => me.role === "operator" || me.role === "admin";
+const mapKey = (m) => `${m.node}|${m.book}`;
+const mapBase = (m) => `/api/maps/${enc(m.node)}/${enc(m.book)}/c/`;
+const mapTheme = () => document.documentElement.dataset.theme
+  || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+
+function mapTeardown() {
+  if (mp.map) mp.map.remove();
+  Object.assign(mp, { built: false, map: null, pin: null, measure: null, styleFor: null, onMeasureMove: null });
+}
+
+function fmtDistance(m) {
+  const mi = m / 1609.344;
+  return m < 1000 ? `${Math.round(m)} m (${Math.round(m * 3.28084)} ft)` : `${(m / 1000).toFixed(m < 10000 ? 2 : 1)} km (${mi.toFixed(mi < 10 ? 2 : 1)} mi)`;
+}
+
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  // Plain-HTTP pages have no clipboard API: fall back to a selected textarea.
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } finally { ta.remove(); }
+  return Promise.resolve();
+}
+
+function coordRows(lat, lon) {
+  const grid = Geo.toGrid(lat, lon);
+  return [
+    ["Decimal", Geo.toDecimal(lat, lon)],
+    ["Degrees", Geo.toDms(lat, lon)],
+    ...(grid ? [["OS grid", Geo.gridRef(...grid)], ["Easting, northing", `${Math.round(grid[0])}, ${Math.round(grid[1])}`]] : []),
+  ];
+}
+
+function coordTable(lat, lon) {
+  return `<dl class="mp-coords">${coordRows(lat, lon).map(([k, v]) => `<dt>${esc(k)}</dt>
+    <dd><span class="mono">${esc(v)}</span><button type="button" class="btn mini" data-mp-copy="${esc(v)}" title="Copy">Copy</button></dd>`).join("")}</dl>`;
+}
+
+async function renderMapPage() {
+  setCrumbs(`<a href="#/">Fleet</a> / map`);
+  if (!mp.built) {
+    mp.built = true;
+    await buildMapPage();
+  } else if (Date.now() - mp.markersAt > 30000) {
+    await mapLoadMarkers();
+  }
+}
+
+function ensureMapLayout() {
+  view.innerHTML = `<div class="mp-root">
+    <div class="mp-bar">
+      <label class="mp-pick-l"><span>Map</span><select class="mp-pick"></select></label>
+      <form class="mp-goto" autocomplete="off">
+        <input type="search" class="mp-q" placeholder="Go to: a place, 51.5007, -0.1246, 51°30′N 0°07′W or TQ 30 79" aria-label="Go to">
+        <button type="submit" class="btn">Go</button>
+      </form>
+      <label class="wf-inline"><input type="checkbox" class="mp-grid"> Grid lines</label>
+    </div>
+    <div class="mp-results" role="status" aria-live="polite"></div>
+    <div class="mp-wrap">
+      <div class="mp-canvas"></div>
+      <aside class="mp-panel" hidden></aside>
+      <div class="mp-menu" role="menu" hidden></div>
+      <div class="mp-status mono" aria-live="off"></div>
+    </div>
+    <div class="mp-foot muted">Click the map for a point's coordinates and what's there; right-click for more. Esc closes.</div>
+  </div>`;
+  const root = $(".mp-root");
+  root.addEventListener("click", (ev) => {
+    const c = ev.target.closest("[data-mp-copy]");
+    if (c) {
+      copyText(c.dataset.mpCopy).then(() => { c.textContent = "Copied"; setTimeout(() => { c.textContent = "Copy"; }, 1200); });
+    }
+  });
+  $(".mp-pick").addEventListener("change", (ev) => {
+    const m = mp.maps.find((x) => mapKey(x) === ev.target.value);
+    if (m) mapOpen(m, null);
+  });
+  $(".mp-goto").addEventListener("submit", (ev) => { ev.preventDefault(); mapGoto($(".mp-q").value); });
+  $(".mp-grid").addEventListener("change", (ev) => {
+    mp.grid = ev.target.checked;
+    localStorage.setItem("pimon.map.grid", mp.grid ? "1" : "");
+    mapDrawGrid();
+  });
+}
+
+async function buildMapPage() {
+  ensureMapLayout();
+  const status = $(".mp-status");
+  let d;
+  try {
+    d = await apiGet("/api/maps");
+  } catch (err) {
+    $(".mp-wrap").innerHTML = `<div class="warn-text">Couldn't list the maps: ${esc(err.message)}</div>`;
+    return;
+  }
+  mp.maps = d.maps;
+  if (!mp.maps.length) {
+    $(".mp-wrap").innerHTML = `<div class="mp-empty"><p><b>No maps yet.</b></p>
+      <p class="muted">Install the <a href="#/catalogue/kiwix">Kiwix server</a> on a Pi, then in its ZIM files tick a map (search for a country, e.g. “United Kingdom”: they're the ones that say “Full map, including roads and landmarks”) and download it. It appears here once it's in the Pi's library.</p></div>`;
+    return;
+  }
+  $(".mp-pick").innerHTML = mp.maps.map((m) => `<option value="${esc(mapKey(m))}">${esc(m.title)} · ${esc(m.node)}${m.date ? ` · ${esc(m.date.slice(0, 7))}` : ""}</option>`).join("");
+  mp.grid = localStorage.getItem("pimon.map.grid") === "1";
+  $(".mp-grid").checked = mp.grid;
+  status.textContent = "Loading the map…";
+  try {
+    mp.lib = mp.lib || await import("./vendor/maplibre/maplibre-gl.mjs");
+    if (!document.querySelector("link[data-maplibre]")) {
+      const link = Object.assign(document.createElement("link"), { rel: "stylesheet", href: "vendor/maplibre/maplibre-gl.css" });
+      link.dataset.maplibre = "1";
+      document.head.appendChild(link);
+    }
+  } catch (err) {
+    status.textContent = `Couldn't load the map viewer: ${err.message}`;
+    return;
+  }
+  // #/map/@lat,lon,zoom (a shared link) wins over where this browser last was.
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem("pimon.map.view") || "null"); } catch { /* ignore */ }
+  const want = mp.maps.find((m) => saved && mapKey(m) === saved.key) || mp.maps[0];
+  await mapOpen(want, current.at || (saved && saved.key === mapKey(want) ? saved : null));
+  mapLoadMarkers();
+  if (!mp.onKey) {
+    mp.onKey = (ev) => {
+      if (ev.key !== "Escape" || current?.kind !== "map") return;
+      if (!$(".mp-menu")?.hidden) mapHideMenu();
+      else if (mp.measure?.active) mapEndMeasure();
+      else mapClosePanel();
+    };
+    document.addEventListener("keydown", mp.onKey);
+    $("#theme-toggle").addEventListener("click", () => { if (mp.map && mp.chosen) mapSetStyle(); });
+  }
+}
+
+async function mapStyle(m) {
+  const base = location.origin + mapBase(m);
+  const resp = await fetch(`${mapBase(m)}assets/kiwix-${mapTheme()}`);
+  if (!resp.ok) throw new Error(`${resp.status} loading the map's style`);
+  const style = await resp.json();
+  // The style's URLs are relative to the ZIM ("./planet", "./fonts/…").
+  const fix = (u) => (typeof u === "string" && u.startsWith("./") ? base + u.slice(2) : u);
+  for (const src of Object.values(style.sources || {})) {
+    if (src.url) src.url = fix(src.url);
+    if (Array.isArray(src.tiles)) src.tiles = src.tiles.map(fix);
+  }
+  style.glyphs = fix(style.glyphs);
+  style.sprite = fix(style.sprite);
+  return style;
+}
+
+async function mapOpen(m, at) {
+  mp.chosen = m;
+  $(".mp-pick").value = mapKey(m);
+  const status = $(".mp-status");
+  let style, cfg = {};
+  try {
+    style = await mapStyle(m);
+    const r = await fetch(`${mapBase(m)}content/config.json`);
+    if (r.ok) cfg = await r.json();
+  } catch (err) {
+    status.textContent = `Couldn't open ${m.title} on ${m.node}: ${err.message}`;
+    return;
+  }
+  mp.styleFor = mapTheme();
+  const base = location.origin + mapBase(m);
+  // Tile URLs inside the TileJSON ("./tiles/{z}/{x}/{y}.pbf") are relative too.
+  const transformRequest = (url) => ({ url: url.startsWith("./") ? base + url.slice(2) : url });
+  const bounds = Array.isArray(cfg.boundingBox) ? cfg.boundingBox : null;
+  if (mp.map) {
+    mp.map.setTransformRequest(transformRequest);
+    mp.map.setStyle(style);
+    if (at) mp.map.jumpTo({ center: [at.lon, at.lat], zoom: at.zoom });
+    else if (bounds) mp.map.fitBounds(bounds, { padding: 20, animate: false });
+    return;
+  }
+  const L = mp.lib;
+  const map = new L.Map({
+    container: $(".mp-canvas"),
+    style,
+    transformRequest,
+    ...(at ? { center: [at.lon, at.lat], zoom: at.zoom } : bounds ? { bounds, fitBoundsOptions: { padding: 20 } } : { center: [0, 0], zoom: 1 }),
+    maxZoom: 19,
+    attributionControl: { compact: true },
+    dragRotate: false,
+    pitchWithRotate: false,
+  });
+  mp.map = map;
+  map.touchZoomRotate.disableRotation();
+  map.addControl(new L.NavigationControl({ showCompass: false }), "top-right");
+  map.addControl(new L.ScaleControl({ unit: "metric", maxWidth: 120 }), "bottom-left");
+  map.on("style.load", mapAddOverlays);
+  map.on("mousemove", (e) => mapShowStatus(e.lngLat));
+  map.on("mouseout", () => mapShowStatus(null));
+  map.on("moveend", () => {
+    mapShowStatus(null);
+    mapDrawGrid();
+    mapSaveView();
+  });
+  map.on("movestart", mapHideMenu);
+  map.on("click", mapOnClick);
+  map.on("dblclick", (e) => {
+    if (mp.measure?.active) { e.preventDefault(); mapEndMeasure(); }
+  });
+  map.on("contextmenu", (e) => { e.preventDefault(); mapShowMenu(e); });
+  map.on("error", (e) => {
+    // A Pi that stops answering mid-session: say so once, keep the map.
+    const msg = e?.error?.message || "";
+    if (/Failed to fetch|NetworkError|502/.test(msg)) status.textContent = `${m.node} isn't answering: ${msg}`;
+  });
+  for (const layer of ["mp-markers", "mp-marker-labels"]) {
+    map.on("mouseenter", layer, () => { map.getCanvas().style.cursor = "pointer"; });
+    map.on("mouseleave", layer, () => { map.getCanvas().style.cursor = ""; });
+  }
+}
+
+function mapSetStyle() {
+  if (mp.styleFor === mapTheme()) return;
+  mapStyle(mp.chosen).then((s) => { mp.styleFor = mapTheme(); mp.map.setStyle(s, { diff: false }); }).catch(() => {});
+}
+
+function mapSaveView() {
+  if (!mp.map || !mp.chosen) return;
+  const c = mp.map.getCenter(), z = mp.map.getZoom();
+  const v = { key: mapKey(mp.chosen), lat: +c.lat.toFixed(6), lon: +c.lng.toFixed(6), zoom: +z.toFixed(2) };
+  localStorage.setItem("pimon.map.view", JSON.stringify(v));
+  // A link to this view; replaceState doesn't fire hashchange, so no re-render.
+  history.replaceState(null, "", `#/map/@${v.lat},${v.lon},${v.zoom}`);
+}
+
+const MP_EMPTY = { type: "FeatureCollection", features: [] };
+
+function mapAddOverlays() {
+  const map = mp.map;
+  const font = ["Noto Sans Bold"];
+  const dark = mp.styleFor === "dark";
+  const halo = dark ? "#191919" : "#ffffff";
+  const add = (id, data) => { if (!map.getSource(id)) map.addSource(id, { type: "geojson", data }); };
+  add("mp-grid", MP_EMPTY);
+  add("mp-measure", MP_EMPTY);
+  add("mp-markers", MP_EMPTY);
+  add("mp-pin", MP_EMPTY);
+  map.addLayer({ id: "mp-grid-lines", type: "line", source: "mp-grid", paint: { "line-color": "#d02670", "line-width": 1, "line-opacity": 0.6, "line-dasharray": [4, 3] } });
+  map.addLayer({ id: "mp-grid-labels", type: "symbol", source: "mp-grid", layout: { "symbol-placement": "line", "text-field": ["get", "label"], "text-font": ["Noto Sans Regular"], "text-size": 11, "symbol-spacing": 400 }, paint: { "text-color": dark ? "#ff7eb6" : "#d02670", "text-halo-color": halo, "text-halo-width": 1.5 } });
+  map.addLayer({ id: "mp-measure-line", type: "line", source: "mp-measure", filter: ["==", ["geometry-type"], "LineString"], paint: { "line-color": "#f47230", "line-width": 3 } });
+  map.addLayer({ id: "mp-measure-points", type: "circle", source: "mp-measure", filter: ["==", ["geometry-type"], "Point"], paint: { "circle-radius": 4, "circle-color": "#ffffff", "circle-stroke-color": "#f47230", "circle-stroke-width": 2 } });
+  map.addLayer({ id: "mp-markers", type: "circle", source: "mp-markers", paint: { "circle-radius": 7, "circle-color": "#257de0", "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 } });
+  map.addLayer({ id: "mp-marker-labels", type: "symbol", source: "mp-markers", layout: { "text-field": ["get", "label"], "text-font": font, "text-size": 12, "text-offset": [0, 1.2], "text-anchor": "top", "text-optional": true }, paint: { "text-color": dark ? "#9cc3f5" : "#1d4f91", "text-halo-color": halo, "text-halo-width": 1.5 } });
+  map.addLayer({ id: "mp-pin", type: "circle", source: "mp-pin", paint: { "circle-radius": 8, "circle-color": "#dc3c3d", "circle-stroke-color": "#ffffff", "circle-stroke-width": 3 } });
+  mapDrawMarkers();
+  mapDrawPin();
+  mapDrawMeasure();
+  mapDrawGrid();
+  $(".mp-status").textContent = "";
+  mapShowStatus(null);
+}
+
+function mapShowStatus(lngLat) {
+  const el = $(".mp-status");
+  if (!el || !mp.map) return;
+  const at = lngLat || mp.map.getCenter();
+  const grid = Geo.toGrid(at.lat, at.lng);
+  const parts = [
+    lngLat ? "Pointer" : "Centre",
+    Geo.toDecimal(at.lat, at.lng),
+    Geo.toDms(at.lat, at.lng),
+    ...(grid ? [Geo.gridRef(...grid, 8)] : []),
+    `zoom ${mp.map.getZoom().toFixed(1)}`,
+    ...(mp.grid && mp.gridStep ? [`grid ${mp.gridStep}`] : []),
+  ];
+  el.textContent = parts.join("  ·  ");
+}
+
+// ---- grid lines
+
+const MP_STEPS = [10, 5, 2, 1, 0.5, 0.25, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001];
+
+function mapDrawGrid() {
+  const src = mp.map?.getSource("mp-grid");
+  if (!src) return;
+  if (!mp.grid) { src.setData(MP_EMPTY); mp.gridStep = null; mapShowStatus(null); return; }
+  const b = mp.map.getBounds();
+  const span = Math.max(b.getNorth() - b.getSouth(), (b.getEast() - b.getWest()) / 2);
+  // The finest step that keeps it to about a dozen lines each way.
+  const step = [...MP_STEPS].reverse().find((s) => span / s <= 12) ?? MP_STEPS[0];
+  const dp = Math.max(0, -Math.floor(Math.log10(step)) + (step === 0.25 || step === 0.005 ? 1 : 0));
+  const s = Math.max(-85, b.getSouth()), n = Math.min(85, b.getNorth());
+  const w = Math.max(-180, b.getWest()), e = Math.min(180, b.getEast());
+  const features = [];
+  for (let lat = Math.ceil(s / step) * step; lat <= n; lat += step) {
+    const v = +lat.toFixed(6);
+    features.push({ type: "Feature", properties: { label: `${Math.abs(v).toFixed(dp)}°${v < 0 ? "S" : "N"}` }, geometry: { type: "LineString", coordinates: [[w, v], [e, v]] } });
+  }
+  for (let lon = Math.ceil(w / step) * step; lon <= e; lon += step) {
+    const v = +lon.toFixed(6);
+    features.push({ type: "Feature", properties: { label: `${Math.abs(v).toFixed(dp)}°${v < 0 ? "W" : "E"}` }, geometry: { type: "LineString", coordinates: [[v, s], [v, n]] } });
+  }
+  src.setData({ type: "FeatureCollection", features });
+  mp.gridStep = `${step}°`;
+  mapShowStatus(null);
+}
+
+// ---- markers
+
+async function mapLoadMarkers() {
+  try {
+    mp.markers = (await apiGet("/api/maps/markers")).markers;
+    mp.markersAt = Date.now();
+    mapDrawMarkers();
+  } catch { /* keep the last list */ }
+}
+
+function mapDrawMarkers() {
+  mp.map?.getSource("mp-markers")?.setData({
+    type: "FeatureCollection",
+    features: mp.markers.map((k) => ({ type: "Feature", properties: { id: k.id, label: k.label }, geometry: { type: "Point", coordinates: [k.lon, k.lat] } })),
+  });
+}
+
+function mapDrawPin() {
+  mp.map?.getSource("mp-pin")?.setData(mp.pin
+    ? { type: "Feature", properties: {}, geometry: { type: "Point", coordinates: [mp.pin.lon, mp.pin.lat] } }
+    : MP_EMPTY);
+}
+
+// ---- click, details panel
+
+function mapOnClick(e) {
+  mapHideMenu();
+  if (mp.measure?.active) { mapAddMeasurePoint(e.lngLat); return; }
+  const hit = mp.map.queryRenderedFeatures(e.point, { layers: ["mp-markers", "mp-marker-labels"] })[0];
+  if (hit) { mapShowMarker(hit.properties.id); return; }
+  mapShowDetails(e.lngLat.lat, e.lngLat.lng, e.point);
+}
+
+function mapPanel(html) {
+  const p = $(".mp-panel");
+  p.innerHTML = `<button type="button" class="mp-close" aria-label="Close">×</button>${html}`;
+  p.hidden = false;
+  p.querySelector(".mp-close").addEventListener("click", mapClosePanel);
+  return p;
+}
+
+function mapClosePanel() {
+  const p = $(".mp-panel");
+  if (p) p.hidden = true;
+  mp.pin = null;
+  mapDrawPin();
+  if (mp.measure && !mp.measure.active) { mp.measure = null; mapDrawMeasure(); }
+}
+
+function featureLines(point) {
+  const box = [[point.x - 6, point.y - 6], [point.x + 6, point.y + 6]];
+  const seen = new Set();
+  const out = [];
+  for (const f of mp.map.queryRenderedFeatures(box)) {
+    if (f.source !== "openmaptiles" || !MP_LAYERS[f.sourceLayer]) continue;
+    const p = f.properties || {};
+    const name = p["name:latin"] || p.name || p["name:en"] || "";
+    const what = (p.subclass && p.subclass !== p.class ? p.subclass : p.class || "").replace(/_/g, " ");
+    const named = Boolean(name || p.ref || p.housenumber);
+    const extra = [];
+    if (p.ref) extra.push(p.ref);
+    if (p.housenumber) extra.push(`No. ${p.housenumber}`);
+    if (p.ele !== undefined) extra.push(`${p.ele} m (${p.ele_ft ?? Math.round(p.ele * 3.28084)} ft) high`);
+    if (p.brunnel) extra.push(p.brunnel);
+    if (p.oneway === 1) extra.push("one way");
+    if (p.surface) extra.push(`${p.surface} surface`);
+    if (p.admin_level !== undefined && f.sourceLayer === "boundary") extra.push(`admin level ${p.admin_level}`);
+    if (p.render_height && f.sourceLayer === "building") extra.push(`${p.render_height} m tall`);
+    if (p.iata || p.icao) extra.push([p.iata, p.icao].filter(Boolean).join(" / "));
+    if (!name && !extra.length && !what) continue;
+    // Unnamed pieces of the same kind (road segments, buildings) once each.
+    const key = named ? `${f.sourceLayer}|${name}|${what}|${extra.join()}` : `${f.sourceLayer}|${what}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ layer: f.sourceLayer, name, what, extra, named });
+  }
+  out.sort((x, y) => (y.named - x.named) || MP_ORDER.indexOf(x.layer) - MP_ORDER.indexOf(y.layer));
+  return out.slice(0, 14);
+}
+
+function mapShowDetails(lat, lon, point, title = null) {
+  mp.pin = { lat, lon };
+  mapDrawPin();
+  const pt = point || mp.map.project([lon, lat]);
+  const feats = featureLines(pt);
+  const list = feats.length
+    ? `<ul class="mp-feats">${feats.map((f) => `<li><span class="mp-kind">${esc(MP_LAYERS[f.layer])}${f.what ? ` · ${esc(f.what)}` : ""}</span>
+        ${f.name ? `<b>${esc(f.name)}</b>` : ""}${f.extra.length ? ` <span class="muted">${esc(f.extra.join(" · "))}</span>` : ""}</li>`).join("")}</ul>`
+    : `<p class="muted">Nothing named right here${mp.map.getZoom() < 13 ? "; zoom in for streets and buildings" : ""}.</p>`;
+  const p = mapPanel(`<h4>${esc(title || "This point")}</h4>${coordTable(lat, lon)}
+    <h4>What's here</h4>${list}
+    <div class="mp-actions">
+      ${canMark() ? `<button type="button" class="btn" data-act="mark">Add marker…</button>` : ""}
+      <button type="button" class="btn" data-act="measure">Measure from here</button>
+    </div>
+    <div class="mp-form"></div>`);
+  p.querySelector("[data-act=measure]").addEventListener("click", () => mapStartMeasure(lat, lon));
+  p.querySelector("[data-act=mark]")?.addEventListener("click", () => mapMarkerForm(lat, lon));
+}
+
+function mapMarkerForm(lat, lon) {
+  if (!$(".mp-panel") || $(".mp-panel").hidden) mapShowDetails(lat, lon);
+  const slot = $(".mp-panel .mp-form");
+  slot.innerHTML = `<form class="mp-mark">
+    <label><span>Label</span><input name="label" maxlength="80" required></label>
+    <label><span>Note <span class="muted">(optional)</span></span><textarea name="note" rows="2" maxlength="1000"></textarea></label>
+    <div class="mp-actions"><button type="submit" class="btn primary">Save marker</button> <span class="mp-msg" role="status"></span></div>
+    <p class="muted">Everyone who can see the dashboard sees markers.</p>
+  </form>`;
+  const f = slot.querySelector("form");
+  f.label.focus();
+  f.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const msg = f.querySelector(".mp-msg");
+    try {
+      await apiSend("POST", "/api/maps/markers", { lat, lon, label: f.label.value, note: f.note.value });
+      await mapLoadMarkers();
+      slot.innerHTML = `<p class="good-text">Marker saved.</p>`;
+    } catch (err) {
+      msg.textContent = err.message;
+      msg.className = "mp-msg warn-text";
+    }
+  });
+}
+
+function mapShowMarker(id) {
+  const k = mp.markers.find((x) => x.id === id);
+  if (!k) return;
+  mp.pin = null;
+  mapDrawPin();
+  const p = mapPanel(`<h4>${esc(k.label)}</h4>
+    ${k.note ? `<p class="mp-note">${esc(k.note)}</p>` : ""}
+    ${coordTable(k.lat, k.lon)}
+    <p class="muted">Added ${esc(fmtAgo(k.created))}${k.created_by ? ` by ${esc(k.created_by)}` : ""}</p>
+    <div class="mp-actions">
+      <button type="button" class="btn" data-act="here">What's here?</button>
+      <button type="button" class="btn" data-act="measure">Measure from here</button>
+      ${canMark() ? `<button type="button" class="btn" data-act="del">Delete marker</button>` : ""}
+    </div><div class="mp-msg" role="status"></div>`);
+  p.querySelector("[data-act=here]").addEventListener("click", () => mapShowDetails(k.lat, k.lon));
+  p.querySelector("[data-act=measure]").addEventListener("click", () => mapStartMeasure(k.lat, k.lon));
+  const del = p.querySelector("[data-act=del]");
+  del?.addEventListener("click", () => confirmClick(del, async () => {
+    try {
+      await apiSend("DELETE", `/api/maps/markers/${k.id}`);
+      await mapLoadMarkers();
+      mapClosePanel();
+    } catch (err) {
+      p.querySelector(".mp-msg").innerHTML = `<span class="warn-text">${esc(err.message)}</span>`;
+    }
+  }));
+}
+
+// ---- right-click menu
+
+function mapShowMenu(e) {
+  const menu = $(".mp-menu");
+  const { lat, lng } = e.lngLat;
+  const grid = Geo.toGrid(lat, lng);
+  const items = [
+    ["here", "What's here?"],
+    ["copy", `Copy ${Geo.toDecimal(lat, lng)}`],
+    ...(grid ? [["copygrid", `Copy ${Geo.gridRef(...grid)}`]] : []),
+    ["measure", mp.measure?.active ? "Add measuring point" : "Measure distance from here"],
+    ...(canMark() ? [["mark", "Add a marker here…"]] : []),
+    ["centre", "Centre the map here"],
+    ["zoom", "Zoom in here"],
+  ];
+  menu.innerHTML = items.map(([k, label]) => `<button type="button" role="menuitem" data-k="${k}">${esc(label)}</button>`).join("");
+  menu.hidden = false;
+  const wrap = $(".mp-wrap").getBoundingClientRect();
+  const x = Math.min(e.point.x, wrap.width - menu.offsetWidth - 4), y = Math.min(e.point.y, wrap.height - menu.offsetHeight - 4);
+  menu.style.left = `${Math.max(0, x)}px`;
+  menu.style.top = `${Math.max(0, y)}px`;
+  menu.querySelector("button").focus();
+  menu.onclick = (ev) => {
+    const k = ev.target.closest("button")?.dataset.k;
+    if (!k) return;
+    mapHideMenu();
+    if (k === "here") mapShowDetails(lat, lng, e.point);
+    else if (k === "copy") copyText(Geo.toDecimal(lat, lng));
+    else if (k === "copygrid") copyText(Geo.gridRef(...grid));
+    else if (k === "measure") (mp.measure?.active ? mapAddMeasurePoint(e.lngLat) : mapStartMeasure(lat, lng));
+    else if (k === "mark") mapMarkerForm(lat, lng);
+    else if (k === "centre") mp.map.easeTo({ center: [lng, lat] });
+    else if (k === "zoom") mp.map.easeTo({ center: [lng, lat], zoom: Math.min(19, mp.map.getZoom() + 2) });
+  };
+}
+
+function mapHideMenu() {
+  const menu = $(".mp-menu");
+  if (menu) menu.hidden = true;
+}
+
+// ---- measuring
+
+function mapStartMeasure(lat, lon) {
+  mp.measure = { active: true, points: [[lon, lat]], live: null };
+  mp.map.doubleClickZoom.disable();
+  mp.map.getCanvas().style.cursor = "crosshair";
+  if (!mp.onMeasureMove) {
+    mp.onMeasureMove = (e) => {
+      if (!mp.measure?.active) return;
+      mp.measure.live = [e.lngLat.lng, e.lngLat.lat];
+      mapDrawMeasure();
+    };
+    mp.map.on("mousemove", mp.onMeasureMove);
+  }
+  mapDrawMeasure();
+}
+
+function mapAddMeasurePoint(lngLat) {
+  mp.measure.points.push([lngLat.lng, lngLat.lat]);
+  mapDrawMeasure();
+}
+
+function mapEndMeasure() {
+  if (!mp.measure) return;
+  mp.measure.active = false;
+  mp.measure.live = null;
+  mp.map.getCanvas().style.cursor = "";
+  setTimeout(() => mp.map?.doubleClickZoom.enable(), 0);
+  mapDrawMeasure();
+}
+
+function mapDrawMeasure() {
+  const src = mp.map?.getSource("mp-measure");
+  if (!src) return;
+  const m = mp.measure;
+  if (!m) { src.setData(MP_EMPTY); return; }
+  const pts = m.live ? [...m.points, m.live] : m.points;
+  src.setData({
+    type: "FeatureCollection",
+    features: [
+      ...(pts.length > 1 ? [{ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: pts } }] : []),
+      ...m.points.map((c) => ({ type: "Feature", properties: {}, geometry: { type: "Point", coordinates: c } })),
+    ],
+  });
+  let total = 0;
+  const legs = [];
+  for (let i = 1; i < pts.length; i++) {
+    const [lo1, la1] = pts[i - 1], [lo2, la2] = pts[i];
+    const d = Geo.distance(la1, lo1, la2, lo2);
+    total += d;
+    legs.push({ d, b: Geo.bearing(la1, lo1, la2, lo2) });
+  }
+  const last = legs[legs.length - 1];
+  const [lo0, la0] = m.points[0];
+  const p = mapPanel(`<h4>${m.active ? "Measuring" : "Measured"}</h4>
+    <dl class="mp-coords">
+      <dt>Total</dt><dd><b>${legs.length ? esc(fmtDistance(total)) : "—"}</b></dd>
+      ${last ? `<dt>${m.active && m.live ? "To pointer" : "Last leg"}</dt><dd>${esc(fmtDistance(last.d))}, bearing ${Math.round(last.b)}°</dd>` : ""}
+      <dt>Points</dt><dd>${m.points.length}</dd>
+      <dt>From</dt><dd class="mono">${esc(Geo.toDecimal(la0, lo0))}</dd>
+    </dl>
+    <p class="muted">${m.active ? "Click to add points. Double-click or Esc to finish." : "Straight-line (great-circle) distances."}</p>
+    <div class="mp-actions">
+      ${m.active ? `<button type="button" class="btn" data-act="end">Finish</button>` : ""}
+      ${m.active && m.points.length > 1 ? `<button type="button" class="btn" data-act="undo">Undo last point</button>` : ""}
+      <button type="button" class="btn" data-act="clear">Clear</button>
+    </div>`);
+  p.querySelector("[data-act=end]")?.addEventListener("click", mapEndMeasure);
+  p.querySelector("[data-act=undo]")?.addEventListener("click", () => { mp.measure.points.pop(); mapDrawMeasure(); });
+  p.querySelector("[data-act=clear]").addEventListener("click", () => {
+    mapEndMeasure();
+    mp.measure = null;
+    mapDrawMeasure();
+    mapClosePanel();
+  });
+}
+
+// ---- go to
+
+async function mapGoto(text) {
+  const out = $(".mp-results");
+  out.innerHTML = "";
+  const q = text.trim();
+  if (!q || !mp.map) return;
+  const at = Geo.parse(q);
+  if (at) { mapFlyTo(at.lat, at.lon, at.zoom); return; }
+  out.innerHTML = `<span class="muted">Searching ${esc(mp.chosen.title)} for “${esc(q)}”…</span>`;
+  let places;
+  try {
+    places = (await apiGet(`/api/maps/${enc(mp.chosen.node)}/${enc(mp.chosen.book)}/search?q=${enc(q)}`)).places;
+  } catch (err) {
+    out.innerHTML = `<span class="warn-text">${esc(err.message)}</span>`;
+    return;
+  }
+  if (!places.length) {
+    out.innerHTML = `<span class="muted">No place called “${esc(q)}” in ${esc(mp.chosen.title)}. The map's search knows towns, villages and districts, not streets; coordinates and grid references work too.</span>`;
+    return;
+  }
+  out.innerHTML = `<div class="mp-places">${places.map((p, i) => `<button type="button" class="btn mini" data-i="${i}">${esc(p.label)}</button>`).join("")}</div>`;
+  out.querySelectorAll("[data-i]").forEach((b) => b.addEventListener("click", () => {
+    const p = places[Number(b.dataset.i)];
+    mapFlyTo(p.lat, p.lon, Math.max(p.zoom, 12), p.label);
+  }));
+  mapFlyTo(places[0].lat, places[0].lon, Math.max(places[0].zoom, 12), places[0].label);
+}
+
+function mapFlyTo(lat, lon, zoom, title = null) {
+  mapHideMenu();
+  const token = (mp.flyToken = (mp.flyToken || 0) + 1);
+  mp.map.once("moveend", () => {
+    if (token !== mp.flyToken) return;
+    mapShowDetails(lat, lon, null, title);
+    // Name what's there again once the new view's tiles have drawn.
+    mp.map.once("idle", () => {
+      if (token === mp.flyToken && mp.pin?.lat === lat && mp.pin?.lon === lon) mapShowDetails(lat, lon, null, title);
+    });
+  });
+  mp.map.flyTo({ center: [lon, lat], zoom, essential: true });
+}

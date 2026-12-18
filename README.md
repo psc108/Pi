@@ -39,6 +39,7 @@ ordered groups, with sign-in through an Authelia front door.
 | Kismet | Wireless capture (Wi-Fi/Bluetooth) on a node's radio, started/stopped from the dashboard and shown in a frame through the front door; Kismet owns the adapter while it runs and hands it back after | [Kismet](#kismet-wireless-capture) |
 | Router | Administer a BT/EE Smart Hub over USP (TR-369): device info, connected clients, Wi-Fi on/off/rename/password, reboot, port forwarding, the firewall rule editor, per-device internet blocking with timed pauses and recurring access schedules, data-usage analytics, an internet speed test, and config snapshot/restore, from the node on its LAN | [Router](#router-btee-smart-hub) |
 | Catalogue | Install software on any Pi in the fleet from a page of ready-made items, with a form for each one's settings; live log, service check, firewall rules, removal | [Catalogue](#catalogue-installing-software) |
+| Map | Kiwix map ZIMs (OpenStreetMap, any country) drawn on the dashboard: coordinates under the pointer in decimal, degrees-minutes-seconds and OS grid; click for a point's details, right-click for copy, measure, markers; go to a place, coordinates or grid reference; latitude/longitude grid lines | [Map](#map) |
 | Front door | `deploy/frontdoor.sh`: HTTPS from the cluster's own CA, Authelia sign-in (password + TOTP), roles viewer/operator/admin; local-only password login as the fallback | [Front door](#front-door-https-and-sign-in) |
 
 Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
@@ -1023,6 +1024,43 @@ The hub passes on only files in Kiwix's current list, and a Pi builds every URL
 itself on `download.kiwix.org`, so neither can be sent elsewhere. Removing the
 item keeps the ZIM files.
 
+### Map
+
+The **Map** page (top bar) draws any Kiwix map ZIM on a Pi in the fleet. To
+get one, install the Kiwix server item on a Pi, then in its ZIM files tick a
+country or region: the maps are the entries that say "Full map, including
+roads and landmarks" (e.g. United Kingdom, 1.9 GB). Each holds OpenStreetMap
+streets and buildings (detailed to zoom 14 and drawn closer), the fonts and
+icons to draw them, and a gazetteer of place names. Nothing comes from the
+internet: the hub relays the map from the Pi's `kiwix-serve`, which also makes
+it work through the HTTPS front door.
+
+- **Coordinates:** the bar at the bottom shows the pointer's position (or the
+  centre) as decimal degrees, degrees-minutes-seconds and, in Great Britain,
+  an OS grid reference, with the zoom.
+- **Click** a point: a pin and a panel with its coordinates in each format
+  (decimal, DMS, OS grid reference, easting/northing), each with **Copy**,
+  and what the map has there: roads (with numbers), places, buildings, points
+  of interest, peaks with their height. Click a marker for its details.
+- **Right-click** a point: *What's here?*, copy its coordinates or grid
+  reference, *Measure distance from here*, *Add a marker here*, centre or zoom
+  in. Measuring adds a point per click and shows the total and the last leg's
+  bearing; double-click or Esc finishes.
+- **Go to:** a place name from the map's gazetteer (towns, villages, districts;
+  not streets), `51.5007, -0.1246`, `51°30′02″N 0°07′29″W`, `N51 30.04 W0 7.48`,
+  an OS grid reference such as `TQ 30 79` or `TQ 30046 79948`, or an easting
+  and northing.
+- **Grid lines:** latitude/longitude lines, closer together as you zoom in.
+- **Markers** are kept on the hub, so everyone sees them; adding or deleting
+  one needs the operator role. The page's address (`#/map/@lat,lon,zoom`)
+  links to the current view.
+
+OS grid references use the Ordnance Survey's published WGS84-to-OSGB36
+transformation, accurate to about 5 m: right for finding a place, not for
+surveying. Distances are straight-line (great-circle). The hub reaches
+`kiwix-serve` on port 8090, so if the Kiwix item's **Allow from** is narrowed,
+keep the hub's address in it.
+
 ### Wireless tools
 
 A companion card to Kismet, **Wireless tools** (admins), installs, updates and
@@ -1436,6 +1474,7 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/catalogue`, `POST …/catalogue/{item}/install` (`{"options","allow_from"}`), `POST …/catalogue/{item}/remove` | admin; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/kiwix`, `POST /api/v1/kiwix/download` (`{"paths"}`), `POST /api/v1/kiwix/cancel`, `POST /api/v1/kiwix/delete` (`{"file","partial"?}`) | admin token |
 | hub | `GET /api/kiwix/library` (`?refresh=true`); `GET /api/nodes/{name}/kiwix`, `POST …/kiwix/download` (`{"paths"}`, each in the library), `POST …/kiwix/cancel`, `POST …/kiwix/delete` (`{"file","partial"?}`) | viewer to read; admin + `X-Pimon-Request: 1` to change |
+| hub | `GET /api/maps` (`?refresh=true`): map ZIMs on Pis with the Kiwix item; `GET /api/maps/{node}/{book}/c/{path}`: a file of that map, relayed from kiwix-serve; `GET /api/maps/{node}/{book}/search?q=`: places; `GET /api/maps/markers`, `POST /api/maps/markers` (`{"lat","lon","label","note"?}`), `DELETE /api/maps/markers/{id}` | viewer to read; operator + `X-Pimon-Request: 1` for markers |
 | agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"?,"hop"?,"band"?,"dwell_ms"?}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `POST /api/v1/capture/auth` (`{"name"}`), `GET /api/v1/capture/owned`, `POST /api/v1/capture/owned` (`{"kind","value","label"?}`), `POST /api/v1/capture/owned/remove` (`{"kind","value"}`), `GET /api/v1/capture/keys`, `POST /api/v1/capture/keys` (`{"ssid","passphrase"}`), `POST /api/v1/capture/keys/remove` (`{"ssid"}`), `GET /api/v1/capture/files/{name}` | admin token |
 | hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `POST …/capture/devices`, `POST …/capture/auth`, `GET …/capture/owned`, `POST …/capture/owned`, `POST …/capture/owned/remove`, `GET …/capture/keys`, `POST …/capture/keys`, `POST …/capture/keys/remove`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map, read device identities, manage decryption keys or change; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/router`, `GET /api/v1/router/config`, `POST /api/v1/router/config` (`{"host","serial",…,"password"?}`), `POST /api/v1/router/config/clear`, `GET /api/v1/router/clients`, `GET /api/v1/router/wifi`, `GET /api/v1/router/portmappings`, `POST /api/v1/router/reboot`, `POST /api/v1/router/ssid` (`{"index","enabled"}`), `POST /api/v1/router/radio` (`{"index","enabled"}`), `POST /api/v1/router/ssid-name` (`{"index","name"}`), `POST /api/v1/router/passphrase` (`{"index","passphrase"}`), `POST /api/v1/router/portmapping` (`{"external_port","internal_ip","internal_port","protocol"?,"description"?}`), `POST /api/v1/router/portmapping/delete` (`{"index"}`), `GET /api/v1/router/firewall`, `POST /api/v1/router/firewall/security` (`{"synflood"?,"portclamping"?}`), `POST /api/v1/router/firewall/rule` (`{"chain","params"}`), `POST /api/v1/router/firewall/rule/set` (`{"chain","index","params"}`), `POST /api/v1/router/firewall/rule/delete` (`{"chain","index"}`), `GET /api/v1/router/backups`, `POST /api/v1/router/backups`, `POST /api/v1/router/backups/restore-firewall` (`{"file","apply"?}`), `GET /api/v1/router/blocks`, `POST /api/v1/router/block` (`{"mac"}`), `POST /api/v1/router/unblock` (`{"mac"}`), `POST /api/v1/router/reconcile`, `POST /api/v1/router/pause` (`{"mac","minutes"}`), `POST /api/v1/router/schedule` (`{"mac","days","start","end","label"?}`), `POST /api/v1/router/schedule/delete` (`{"id"}`), `POST /api/v1/router/schedule/enable` (`{"id","enabled"}`), `POST /api/v1/router/speedtest` (`{"down_bytes"?,"up_bytes"?}`) | admin token |

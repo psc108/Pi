@@ -54,10 +54,10 @@ def verify_password(password: str, encoded: str) -> bool:
 
 
 # Least role each request needs. Reads are for everyone signed in; service
-# actions (start/stop/reload, config files, unbound records) for operators;
-# every other change (deploys, OS upgrades, reboots, stress tests, the
+# actions (start/stop/reload, config files, unbound records) and map markers
+# for operators; every other change (deploys, OS upgrades, reboots, stress tests, the
 # cluster page) for admins. Unknown changes default to admin.
-_OPERATOR_PATHS = re.compile(r"^/api/nodes/[^/]+/services/")
+_OPERATOR_PATHS = re.compile(r"^/api/nodes/[^/]+/services/|^/api/maps/markers(/|$)")
 # Reads that are not for everyone: a captured pcap holds real traffic, so
 # downloading one needs admin even though it is a GET; so does the live Kismet
 # map, which lists device addresses (and locations when GPS is present), and
