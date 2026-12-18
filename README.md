@@ -953,6 +953,43 @@ address filled in (passwords can stay blank), then install on the others with
 the same key, list and address. Traffic is plain HTTP, sign-in passwords
 included: keep it on a trusted LAN.
 
+#### RabbitMQ
+
+RabbitMQ 4 from Raspberry Pi OS (Trixie or later), with an `admin` user and the
+management page on port 15672; AMQP on 5672. The `guest` user is deleted.
+
+Each node is named `rabbit@mq-<address>` (e.g. `rabbit@mq-192-168-1-20`),
+fixed at the first install, so members find each other from **Cluster members**
+alone, without DNS. Give RabbitMQ Pis fixed addresses (a DHCP reservation): a
+Pi whose address changed can't join a cluster until it gets the old one back.
+
+To turn a single Pi into a cluster, keeping its queues:
+
+1. On the Pi with the queues: **Install again** with every RabbitMQ Pi's
+   address in **Cluster members** (this one included) and a **Cluster key**.
+   It restarts once, to take the key.
+2. On each other Pi, one at a time: the same list and key. It joins the first
+   one that answers; joining wipes what that Pi had, so it is refused if it has
+   queues, virtual hosts or users of its own.
+
+To add a Pi later, install again on every existing Pi with the longer list
+(no restart, unless it goes from two Pis to three), then on the new one. To
+take one out, **Remove** it (it leaves the cluster), then install again on the
+others with the shorter list.
+
+| Event | Two Pis | Three Pis |
+|---|---|---|
+| One fails | the other runs, but quorum queues stop until it is back | the other two carry on |
+| Network split | both sides run; the loser's changes are dropped when it heals (`autoheal`) | the side with one Pi pauses (`pause_minority`) |
+| All back after a power cut or clean shutdown | they wait up to 5 minutes for each other, then carry on | the same |
+| The Pi stopped last can't come back | **Install again** with **Start without the others** on another one | the same |
+
+Only **quorum queues** are copied between Pis; classic queues live on one Pi.
+Clients must ask for them (`x-queue-type: quorum`; OpenStack:
+`[oslo_messaging_rabbit] rabbit_quorum_queue = true`). When a Pi joins, the
+existing quorum queues get a copy on it. Traffic, cluster and client alike, is
+not encrypted: keep it on a trusted LAN.
+
 ### Wireless tools
 
 A companion card to Kismet, **Wireless tools** (admins), installs, updates and

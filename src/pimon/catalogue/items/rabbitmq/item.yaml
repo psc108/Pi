@@ -1,0 +1,44 @@
+name: RabbitMQ
+version: "4.0"
+category: Messaging
+summary: A message broker, on one Pi or as a cluster of Pis
+description: |-
+  Installs RabbitMQ 4 with an "admin" user and its web management page on port 15672. Needs Raspberry Pi OS Trixie or later.
+
+  On one Pi: leave "Cluster members" and "Cluster key" blank.
+
+  As a cluster: give every Pi the same list of addresses and the same cluster key. Do the Pi that has your queues first, then the others one at a time; each joins the ones already running. The first Pi can be one already running on its own: install it again with the list and key filled in. To add a Pi later, install again on the existing ones with the longer list, then on the new one.
+
+  Use three Pis if you can. With two, if one fails the other keeps running but replicated queues stop until it is back.
+
+  Only quorum queues are copied to every Pi: have clients ask for them (OpenStack: rabbit_quorum_queue = true). Other queues live on one Pi and go away with it.
+keeps: the queues, messages and users in /var/lib/rabbitmq, on a Pi not in a cluster. A Pi in a cluster leaves it and its copy is wiped; the others keep everything.
+packages: [rabbitmq-server, python3]
+units: [rabbitmq-server.service]
+ports:
+  - {port: 5672, label: clients}
+  - {port: 15672, label: management page}
+  - {port: 4369, label: cluster name lookup, from_option: members}
+  - {port: 25672, label: cluster, from_option: members}
+timeout_min: 45
+options:
+  - key: admin_password
+    label: Admin password
+    type: secret
+    required: false
+    help: for the user "admin". Needed on the first Pi; blank keeps the one it has. Shared by the whole cluster
+  - key: members
+    label: Cluster members
+    type: addresses
+    required: false
+    help: addresses of every RabbitMQ Pi, this one included; blank for a single Pi
+  - key: cluster_key
+    label: Cluster key
+    type: secret
+    required: false
+    pattern: ".{24,}"
+    help: the same on every Pi of the cluster, at least 24 characters. Needed the first time with Cluster members; blank keeps the one it has
+  - key: force_start
+    label: Start without the others
+    type: bool
+    help: only to recover a cluster after every Pi was shut down and the one stopped last can't come back
