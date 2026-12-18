@@ -1005,14 +1005,17 @@ The item's page has a **ZIM files** section:
   together), fetched by the hub from `library.kiwix.org` and kept for six
   hours, with search, language, kind and size order. It is fetched rather than
   shipped because Kiwix publishes new editions monthly and removes old ones.
-- **Download** on a Pi that has the item: the Pi reads the file's size and
-  SHA-256 from Kiwix's metalink, downloads it from the mirrors listed there
-  (HTTPS only), checks it, and adds it to the library. `kiwix-serve` picks it
-  up without a restart. One download at a time, in the background
-  (`pimon-kiwix.service`, low CPU and disk priority).
+- **Tick** the files you want (up to 20 at a time; the ticks stay while you
+  search, and **Ticked only** shows just those), then **Download to <Pi>**.
+  The bar above the list says why it can't yet, e.g. no Pi has the item.
+- The Pi downloads them one after another in the background
+  (`pimon-kiwix.service`, low CPU and disk priority). For each it reads the
+  size and SHA-256 from Kiwix's metalink, downloads from the mirrors listed
+  there (HTTPS only), checks it, and adds it to the library; `kiwix-serve`
+  picks it up without a restart. One that fails doesn't stop the rest.
 - **Stop** keeps what has arrived; downloading the same file again resumes.
 - A newer edition of a book replaces the older file once it has been checked
-  (**Update** in the list). **Delete** removes a file, or a partly downloaded
+  (**Older edition on this Pi** in the list). **Delete** removes a file, or a partly downloaded
   one.
 
 Nothing is downloaded unless you ask: installing the item fetches no ZIM files.

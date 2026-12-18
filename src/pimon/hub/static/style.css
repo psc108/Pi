@@ -564,6 +564,12 @@ tr.rtr-blocked td { background: color-mix(in srgb, var(--g-deauth, #ef4444) 10%,
 #kz h4 { margin: 16px 0 6px; }
 .kz-filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin: 8px 0; }
 .kz-filters label { display: flex; flex-direction: column; gap: 4px; }
+.kz-filters label.wf-inline { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 8px; }
 .kz-filters input[type=search] { min-width: 18em; }
 .kz-sum { font-size: 12px; max-width: 70ch; }
 .kz-job .btn { margin-top: 6px; }
+.kz-sel:not(:empty) { position: sticky; top: 0; z-index: 2; background: var(--surface-1); padding: 8px 0; border-bottom: 1px solid var(--border); margin-bottom: 6px; }
+.kz-selbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.kz-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.kz-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px 2px 8px; border: 1px solid var(--border); border-radius: 12px; font-size: 12px; }
+.kz-list input[type=checkbox] { width: 18px; height: 18px; }

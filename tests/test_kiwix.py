@@ -372,3 +372,22 @@ def test_hub_only_passes_on_files_in_the_library() -> None:
     with pytest.raises(HTTPException) as e:
         asyncio.run(lib.find(["other/climbing_en_2026-11.zim"]))
     assert e.value.status_code == 404
+
+
+def test_one_failure_does_not_stop_the_queue(setup) -> None:  # type: ignore[no-untyped-def]
+    ctl, runner, net, library = setup
+    gone = "other/gone_en_2026-01.zim"
+    real = net
+
+    def opener(req: urllib.request.Request, timeout: float) -> FakeResponse:
+        if "gone_en" in req.full_url:  # Kiwix took it down
+            raise urllib.error.HTTPError(req.full_url, 404, "gone", {}, None)  # type: ignore[arg-type]
+        return real(req, timeout)
+
+    ctl._open = opener
+    net.mirrors[MIRROR] = "ok"
+    assert run(ctl, runner, [gone, PATH]) == 1
+    job = ctl.status()["job"]
+    assert job["done"] == [PATH] and (library / NAME).read_bytes() == BODY
+    assert [f["path"] for f in job["failed"]] == [gone]
+    assert job["error"].startswith("1 of 2 failed (gone_en_2026-01.zim)")

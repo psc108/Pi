@@ -6260,7 +6260,8 @@ async function renderCatalogueItem(id) {
 // -------- Kiwix: the ZIM files on each Pi, and every one Kiwix offers
 
 const kz = { lib: null, libError: "", libLoading: false, node: "", status: null, statusError: "",
-  query: "", lang: "", cat: "", sort: "title", shown: 100, prev: null };
+  query: "", lang: "", cat: "", sort: "title", shown: 100, prev: null, selected: new Set(), onlySelected: false };
+const KZ_MAX_BATCH = 20; // what one download job takes
 const KZ_SORT = {
   title: (a, b) => a.title.localeCompare(b.title) || b.size - a.size,
   small: (a, b) => a.size - b.size,
@@ -6301,8 +6302,10 @@ function ensureKiwixLayout(el) {
       <label><span>Order</span><select class="kz-sort">
         <option value="title">Title</option><option value="small">Smallest first</option>
         <option value="big">Biggest first</option><option value="new">Newest first</option></select></label>
+      <label class="wf-inline"><input type="checkbox" class="kz-only"> Ticked only</label>
       <button type="button" class="btn kz-refresh">Fetch the list again</button>
     </div>
+    <div class="kz-sel"></div>
     <div class="kz-count muted"></div>
     <div class="kz-list"></div>
     <button type="button" class="btn kz-more" hidden>Show more</button>`;
@@ -6311,12 +6314,21 @@ function ensureKiwixLayout(el) {
   on(".kz-lang", "change", (e) => { kz.lang = e.target.value; kz.shown = 100; kzRenderList(el); });
   on(".kz-cat", "change", (e) => { kz.cat = e.target.value; kz.shown = 100; kzRenderList(el); });
   on(".kz-sort", "change", (e) => { kz.sort = e.target.value; kzRenderList(el); });
+  on(".kz-only", "change", (e) => { kz.onlySelected = e.target.checked; kz.shown = 100; kzRenderList(el); });
+  el.addEventListener("change", (ev) => {
+    const box = ev.target.closest("input[data-kz-pick]");
+    if (!box) return;
+    if (box.checked) kz.selected.add(box.dataset.kzPick); else kz.selected.delete(box.dataset.kzPick);
+    kzRenderList(el);
+  });
   on(".kz-more", "click", () => { kz.shown += 200; kzRenderList(el); });
   on(".kz-refresh", "click", async () => { await kzLoadLibrary(true); kzFillFilters(el, true); kzRenderList(el); });
   el.addEventListener("click", (ev) => {
     const b = ev.target.closest("button[data-kz]");
     if (!b) return;
-    if (b.dataset.kz === "get") kzConfirmDownload(el, b.dataset.path);
+    if (b.dataset.kz === "get") kzConfirmDownload(el);
+    else if (b.dataset.kz === "clear") { kz.selected.clear(); kzRenderList(el); }
+    else if (b.dataset.kz === "unpick") { kz.selected.delete(b.dataset.path); kzRenderList(el); }
     else if (b.dataset.kz === "del") kzConfirmDelete(el, b.dataset.file, b.dataset.partial === "1");
     else if (b.dataset.kz === "stop") kzConfirmStop(el);
   });
@@ -6366,31 +6378,66 @@ function kzRenderList(el) {
   }
   const words = kz.query.toLowerCase().split(/\s+/).filter(Boolean);
   const hits = kz.lib.entries.filter((e) =>
-    (!kz.lang || e.language.split(",").includes(kz.lang))
+    (!kz.onlySelected || kz.selected.has(e.path))
+    && (!kz.lang || e.language.split(",").includes(kz.lang))
     && (!kz.cat || e.category === kz.cat)
     && words.every((w) => `${e.title} ${e.summary} ${e.path}`.toLowerCase().includes(w)));
   hits.sort(KZ_SORT[kz.sort]);
   const total = hits.reduce((t, e) => t + e.size, 0);
   countEl.textContent = `${hits.length} of ${kz.lib.entries.length} ZIM files · ${fmtBytes(total)} together · list fetched ${fmtAgo(kz.lib.fetched)}`;
-  const busy = !!kz.status?.running;
-  const canGet = isAdmin() && kz.node && kz.status?.installed && !kz.status?.problem;
   const rows = hits.slice(0, kz.shown).map((e) => {
-    const have = canGet ? kzHave(e) : "";
-    const act = !canGet ? ""
-      : have === "here" ? badge("good", "On this Pi")
-        : `<button type="button" class="btn small" data-kz="get" data-path="${esc(e.path)}" ${busy ? "disabled title=\"A download is running\"" : ""}>${have === "older" ? "Update" : "Download"}</button>`;
+    const have = kzHave(e);
+    const picked = kz.selected.has(e.path);
+    const note = have === "here" ? badge("good", "On this Pi") : have === "older" ? badge("warning", "Older edition on this Pi") : "";
     return [
+      `<input type="checkbox" data-kz-pick="${esc(e.path)}" aria-label="Tick ${esc(e.title)} ${esc(e.flavour)}" ${picked ? "checked" : ""} ${have === "here" ? "disabled" : ""}>`,
       `<b>${esc(e.title)}</b>${e.flavour ? ` <span class="muted">${esc(e.flavour)}</span>` : ""}<div class="muted kz-sum">${esc(e.summary)}</div>`,
       esc(e.language),
       esc(e.date || "–"),
       fmtNum(e.articles, 0),
       fmtBytes(e.size),
-      act,
+      note,
     ];
   });
-  const html = table(["Title", "Language", "Edition", "Articles", "Size", ""], rows, [3, 4]);
+  const html = table(["", "Title", "Language", "Edition", "Articles", "Size", ""], rows, [4, 5]);
   if (list.dataset.html !== html) { list.innerHTML = html; list.dataset.html = html; }
   more.hidden = hits.length <= kz.shown;
+  kzRenderSelection(el);
+}
+
+// Why the ticked files can't be downloaded now, or "".
+function kzBlocked(picked) {
+  if (!isAdmin()) return "Downloading needs an admin.";
+  if (!kz.node) return "Install the Kiwix server on a Pi first (above); then download the ticked files to it.";
+  if (kz.statusError || kz.status?.problem) return `${kz.node} can't take downloads now: ${kz.statusError || kz.status.problem}.`;
+  if (!kz.status?.installed) return `Checking ${kz.node}…`;
+  if (kz.status.running) return `A download is running on ${kz.node}: wait for it, or stop it.`;
+  if (picked.length > KZ_MAX_BATCH) return `Tick at most ${KZ_MAX_BATCH} at a time.`;
+  return "";
+}
+
+function kzPicked() {
+  const byPath = new Map((kz.lib?.entries || []).map((e) => [e.path, e]));
+  // A file that has left Kiwix's list (a newer edition came out) can't be fetched.
+  for (const p of kz.selected) if (!byPath.has(p)) kz.selected.delete(p);
+  return [...kz.selected].map((p) => byPath.get(p));
+}
+
+function kzRenderSelection(el) {
+  const box = el.querySelector(".kz-sel");
+  const picked = kzPicked();
+  let html = "";
+  if (picked.length) {
+    const total = picked.reduce((t, e) => t + e.size, 0);
+    const why = kzBlocked(picked);
+    const chips = picked.map((e) => `<span class="kz-chip">${esc(e.title)}${e.flavour ? ` <span class="muted">${esc(e.flavour)}</span>` : ""} · ${fmtBytes(e.size)}
+      <button type="button" class="btn small" data-kz="unpick" data-path="${esc(e.path)}" aria-label="Untick ${esc(e.title)}">×</button></span>`).join("");
+    html = `<div class="kz-selbar"><b>${plural(picked.length, "file")} ticked · ${fmtBytes(total)}</b>
+      ${kz.node && isAdmin() ? `<button type="button" class="btn primary" data-kz="get" ${why ? "disabled" : ""}>Download to ${esc(kz.node)}…</button>` : ""}
+      <button type="button" class="btn" data-kz="clear">Untick all</button>
+      ${why ? `<span class="muted">${esc(why)}</span>` : ""}</div><div class="kz-chips">${chips}</div>`;
+  }
+  if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html; }
 }
 
 function kzRenderPi(el, nodes) {
@@ -6436,7 +6483,7 @@ function kzRenderJob(el) {
   } else if (job.status === "success") {
     head = `${badge("good", "Done")} Downloaded ${esc((job.done || []).map((p) => p.split("/").pop()).join(", "))} · ${fmtTime(job.finished)}`;
   } else {
-    head = `${badge(job.status === "stopped" ? "warning" : "critical", job.status === "stopped" ? "Stopped" : "Failed")} ${esc(file)}: ${esc(job.error || "")}`;
+    head = `${badge(job.status === "stopped" ? "warning" : "critical", job.status === "stopped" ? "Stopped" : "Failed")} ${n > 1 ? "" : `${esc(file)}: `}${esc(job.error || "")}${job.done?.length ? ` · done: ${esc(job.done.map((p) => p.split("/").pop()).join(", "))}` : ""}`;
   }
   renderJob(box, head, job.log, `kiwix-${kz.node}.log`);
 }
@@ -6480,19 +6527,25 @@ async function kzCall(el, path, body, pending) {
   tick();
 }
 
-function kzConfirmDownload(el, path) {
-  const e = kz.lib?.entries.find((x) => x.path === path);
-  if (!e || !kz.status) return;
-  const older = (kz.status.files || []).filter((f) => f.book === e.book && f.date && f.date < e.date);
-  const tight = e.size + 512 * 1024 * 1024 > kz.status.free;
+function kzConfirmDownload(el) {
+  const picked = kzPicked();
+  if (!picked.length || kzBlocked(picked) || !kz.status) return;
+  const total = picked.reduce((t, e) => t + e.size, 0);
+  const older = picked.flatMap((e) => (kz.status.files || []).filter((f) => f.book === e.book && f.date && f.date < e.date).map((f) => f.file));
+  const tight = total + 512 * 1024 * 1024 > kz.status.free;
+  const names = picked.map((e) => esc(e.path.split("/").pop())).join(", ");
   askConfirm(el.querySelector(".kz-confirm"), {
-    title: `Download ${e.title}${e.flavour ? ` (${e.flavour})` : ""} to ${kz.node}?`,
-    body: [`${esc(path.split("/").pop())}, ${fmtBytes(e.size)}; ${fmtBytes(kz.status.free)} free in ${esc(kz.status.library_dir)}.`,
-      tight ? "<b>That is not enough room: it will stop before it starts.</b>" : "",
-      older.length ? `Replaces ${esc(older.map((f) => f.file).join(", "))} once it has been checked.` : "",
-      "It runs on the Pi in the background and can be stopped and resumed. The file is checked against Kiwix's SHA-256 before Kiwix serves it."].filter(Boolean).join(" "),
+    title: `Download ${plural(picked.length, "ZIM file")} (${fmtBytes(total)}) to ${kz.node}?`,
+    body: [`${names}. ${fmtBytes(kz.status.free)} free in ${esc(kz.status.library_dir)}.`,
+      tight ? "<b>That is not enough room for all of them: the ones that don't fit will fail.</b>" : "",
+      older.length ? `Replaces ${esc(older.join(", "))} once the new edition has been checked.` : "",
+      picked.length > 1 ? "They download one after another on the Pi, in the background; one that fails doesn't stop the rest." : "It downloads on the Pi, in the background.",
+      "Stopping keeps what has arrived. Each file is checked against Kiwix's SHA-256 before Kiwix serves it."].filter(Boolean).join(" "),
     action: "Download",
-  }, () => kzCall(el, "download", { paths: [path] }, `Starting the download on ${kz.node}…`));
+  }, async () => {
+    await kzCall(el, "download", { paths: picked.map((e) => e.path) }, `Starting the download on ${kz.node}…`);
+    if (!el.querySelector(".kz-result .error-box")) { kz.selected.clear(); kzRenderList(el); }
+  });
   el.querySelector(".kz-confirm").scrollIntoView({ behavior: "smooth", block: "center" });
 }
 

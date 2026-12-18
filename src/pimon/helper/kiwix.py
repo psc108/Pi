@@ -300,26 +300,52 @@ class KiwixController:
             log.info("%s", msg)
             save()
 
-        job.update(status="running", step="starting")
+        job.update(status="running", step="starting", failed=[])
         save()
-        try:
-            library = Path(job["library_dir"])
-            if not library.is_dir():
-                raise JobError(f"the library folder {library} is missing")
-            for path in job["queue"]:
+        library = Path(job["library_dir"])
+        if not library.is_dir():
+            return self._end(job, say, f"the library folder {library} is missing")
+        # One file failing (gone from Kiwix, a bad checksum, no room) doesn't
+        # stop the rest of the queue.
+        for path in job["queue"]:
+            job.update(current=path, bytes_done=0, bytes_total=0)
+            try:
                 check_path(path)
-                job.update(current=path, bytes_done=0, bytes_total=0)
                 self._fetch_one(library, path, job, say, save)
-                job["done"].append(path)
-                save()
-        except (JobError, ZimError) as exc:
-            job.update(status="failed", step="done", error=str(exc), finished=_now())
-            say(f"ERROR: {exc}")
-            return 1
-        job.update(status="success", step="done", current=None, error=None,
-                   finished=_now())  # fmt: skip
-        say(f"done: {len(job['done'])} file(s)")
-        return 0
+            except (JobError, ZimError) as exc:
+                name = path.rsplit("/", 1)[-1]
+                job["failed"].append({"path": path, "error": str(exc)})
+                say(f"ERROR: {name}: {exc}")
+                continue
+            job["done"].append(path)
+            save()
+        job["current"] = None
+        failed = job["failed"]
+        if not failed:
+            job.update(status="success", step="done", error=None, finished=_now())
+            say(f"done: {len(job['done'])} file(s)")
+            return 0
+        if len(failed) == 1 and len(job["queue"]) == 1:
+            return self._end(job, say, failed[0]["error"], logged=True)
+        names = ", ".join(f["path"].rsplit("/", 1)[-1] for f in failed)
+        return self._end(
+            job, say, f"{len(failed)} of {len(job['queue'])} failed ({names}); "
+            "see the log. Downloading them again resumes them", logged=True,
+        )  # fmt: skip
+
+    def _end(
+        self,
+        job: dict[str, Any],
+        say: Callable[[str], None],
+        error: str,
+        logged: bool = False,
+    ) -> int:
+        job.update(status="failed", step="done", error=error, finished=_now())
+        if not logged:
+            say(f"ERROR: {error}")
+        else:
+            say(f"finished: {len(job['done'])} done, {len(job['failed'])} failed")
+        return 1
 
     def _fetch_one(
         self,
