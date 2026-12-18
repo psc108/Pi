@@ -1074,7 +1074,9 @@ it work through the HTTPS front door.
   a link to it on openstreetmap.org; a clicked point's panel lists the nearest
   of each within 300 m. They come from OpenStreetMap, which Kiwix's map tiles
   leave out: an admin presses **Fetch for this map**, and the hub asks the
-  public Overpass API once for everything in the open map's area (the UK:
+  public Overpass API once for everything in the open map's area (trying
+  `overpass-api.de`, then `overpass.private.coffee`, then
+  `overpass.kumi.systems`, since any of them can be busy or down for a while) (the UK:
   about 2.5 minutes and 26 MB, about 125,000 items, stored as `roadside.db`,
   24 MB, next to `hub.db`). Fetching another map's area adds to it, and
   **Fetch again** replaces that area. It's volunteers' mapping, not an

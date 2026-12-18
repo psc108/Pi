@@ -27,7 +27,13 @@ from fastapi import HTTPException
 
 log = logging.getLogger("pimon.hub.roadside")
 
-OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+# Public Overpass servers, tried in turn: any one of them is often busy or
+# down for a while, and some answer an error page with HTTP 200.
+OVERPASS_URLS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+)
 ATTRIBUTION = (
     'Road features © <a href="https://www.openstreetmap.org/copyright" '
     'target="_blank">OpenStreetMap</a> contributors (ODbL)'
@@ -296,48 +302,71 @@ class Roadside:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
 
-    async def _update(self, bbox: tuple[float, float, float, float]) -> None:
+    async def _ask(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        bbox: tuple[float, float, float, float],
+    ) -> dict[str, Any]:
+        """One server's answer, or ValueError saying why it isn't usable."""
+        host = httpx.URL(url).host
+        self.step = f"asking OpenStreetMap ({host}); a country takes a few minutes"
+        async with client.stream("POST", url, data={"data": query(*bbox)}) as resp:
+            if resp.status_code != 200:
+                raise ValueError(f"HTTP {resp.status_code}")
+            if "json" not in resp.headers.get("content-type", ""):
+                # Overpass reports runtime errors as an HTML page, even with 200.
+                raise ValueError("answered with an error page, not data")
+            chunks = []
+            size = 0
+            async for chunk in resp.aiter_bytes():
+                size += len(chunk)
+                if size > _MAX_BYTES:
+                    raise ValueError("the answer is unexpectedly large")
+                chunks.append(chunk)
+                self.step = f"downloading from {host}: {size / 1e6:.0f} MB"
         try:
-            async with (
-                httpx.AsyncClient(
-                    transport=self._transport,
-                    timeout=_TIMEOUT,
-                    headers={"User-Agent": "pimon-map/1"},
-                ) as client,
-                client.stream(
-                    "POST", OVERPASS_URL, data={"data": query(*bbox)}
-                ) as resp,
-            ):
-                if resp.status_code != 200:
-                    raise ValueError(
-                        f"Overpass answered HTTP {resp.status_code}"
-                        + (
-                            " (busy: try again later)"
-                            if resp.status_code in (429, 504)
-                            else ""
-                        )
-                    )
-                chunks = []
-                size = 0
-                async for chunk in resp.aiter_bytes():
-                    size += len(chunk)
-                    if size > _MAX_BYTES:
-                        raise ValueError("Overpass's answer is unexpectedly large")
-                    chunks.append(chunk)
-                    self.step = f"downloading from OpenStreetMap: {size / 1e6:.0f} MB"
             payload = json.loads(b"".join(chunks))
-            if not isinstance(payload, dict) or "elements" not in payload:
-                raise ValueError("Overpass's answer isn't the expected JSON")
-            remark = str(payload.get("remark") or "")
-            if "error" in remark.lower() or "timed out" in remark.lower():
-                raise ValueError(f"Overpass: {remark[:200]}")
+        except json.JSONDecodeError as exc:
+            raise ValueError("the answer was cut short") from exc
+        if not isinstance(payload, dict) or "elements" not in payload:
+            raise ValueError("the answer isn't the expected JSON")
+        remark = str(payload.get("remark") or "")
+        if "error" in remark.lower() or "timed out" in remark.lower():
+            raise ValueError(remark[:200])
+        return payload
+
+    async def _update(self, bbox: tuple[float, float, float, float]) -> None:
+        tried: list[str] = []
+        try:
+            payload = None
+            async with httpx.AsyncClient(
+                transport=self._transport,
+                timeout=_TIMEOUT,
+                headers={"User-Agent": "pimon-map/1"},
+            ) as client:
+                for url in OVERPASS_URLS:
+                    try:
+                        payload = await self._ask(client, url, bbox)
+                        break
+                    except (httpx.HTTPError, ValueError) as exc:
+                        reason = str(exc) or type(exc).__name__
+                        log.warning("roadside: %s: %s", url, reason)
+                        tried.append(f"{httpx.URL(url).host}: {reason}")
+            if payload is None:
+                raise ValueError(
+                    "no OpenStreetMap (Overpass) server could answer just now; "
+                    "they're public and often busy, so try again later ("
+                    + "; ".join(tried)
+                    + ")"
+                )
             self.step = "saving"
             counts = await asyncio.to_thread(store, self.path, bbox, payload)
             log.info("roadside: %s for %s", counts, bbox)
             self.step = ""
-        except (httpx.HTTPError, ValueError, sqlite3.Error, OSError) as exc:
+        except (ValueError, sqlite3.Error, OSError) as exc:
             log.warning("roadside: fetch failed: %s", exc)
-            self.error = f"{type(exc).__name__}: {exc}"
+            self.error = str(exc)
             self.step = ""
         finally:
             self.updating = False

@@ -92,16 +92,23 @@ def test_store_replaces_only_inside_the_area(tmp_path: Path) -> None:
     assert rs.nearby(10, 10) == []
 
 
-def _overpass(status: int = 200, body: Any = None) -> httpx.MockTransport:
+def _overpass(*answers: tuple[int, Any]) -> httpx.MockTransport:
+    """Each server in turn gives the next (status, body); a str body is HTML."""
+    asked: list[str] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url == "https://overpass-api.de/api/interpreter"
         assert request.headers["user-agent"] == "pimon-map/1"
         assert b"bbox%3A49.4%2C-14.9%2C61.2%2C2.7" in request.content
-        if status != 200:
-            return httpx.Response(status, text="busy")
-        return httpx.Response(200, json=body)
+        asked.append(request.url.host)
+        status, body = answers[min(len(asked), len(answers)) - 1]
+        if isinstance(body, str):
+            return httpx.Response(status, text=body,
+                                  headers={"content-type": "text/html"})  # fmt: skip
+        return httpx.Response(status, json=body)
 
-    return httpx.MockTransport(handler)
+    transport = httpx.MockTransport(handler)
+    transport.asked = asked  # type: ignore[attr-defined]
+    return transport
 
 
 def _fetch(rs: Roadside, bbox: tuple[float, float, float, float] = UK) -> None:
@@ -113,34 +120,50 @@ def _fetch(rs: Roadside, bbox: tuple[float, float, float, float] = UK) -> None:
     asyncio.run(run())
 
 
+GOOD = {"elements": ELEMENTS, "osm3s": {"timestamp_osm_base": "2026-12-18T00:00:00Z"}}
+HTML_ERROR = "<html><p><strong>Error</strong>: runtime error: open64</p></html>"
+
+
 def test_fetch_from_overpass(tmp_path: Path) -> None:
-    rs = Roadside(tmp_path / "roadside.db", transport=_overpass(body={
-        "elements": ELEMENTS, "osm3s": {"timestamp_osm_base": "2026-12-18T00:00:00Z"}
-    }))  # fmt: skip
+    transport = _overpass((200, GOOD))
+    rs = Roadside(tmp_path / "roadside.db", transport=transport)
     _fetch(rs)
     st = rs.status()
     assert st["error"] == "" and st["totals"]["speed_camera"] == 3
+    assert transport.asked == ["overpass-api.de"]  # type: ignore[attr-defined]
+
+
+def test_a_busy_server_falls_back_to_the_next(tmp_path: Path) -> None:
+    transport = _overpass((502, None), (200, HTML_ERROR), (200, GOOD))
+    rs = Roadside(tmp_path / "roadside.db", transport=transport)
+    _fetch(rs)
+    assert rs.status()["error"] == "" and rs.status()["loaded"]
+    assert transport.asked == [  # type: ignore[attr-defined]
+        "overpass-api.de",
+        "overpass.private.coffee",
+        "overpass.kumi.systems",
+    ]
 
 
 @pytest.mark.parametrize(
-    ("status", "body", "why"),
+    ("answer", "why"),
     [
-        (429, None, "busy"),
-        (
-            200,
-            {"elements": [], "remark": "runtime error: Query timed out"},
-            "timed out",
-        ),
-        (200, {"nope": 1}, "expected JSON"),
+        ((429, None), "HTTP 429"),
+        ((200, HTML_ERROR), "error page"),
+        ((200, {"elements": [], "remark": "runtime error: Query timed out"}),
+         "timed out"),
+        ((200, {"nope": 1}), "expected JSON"),
     ],
-)
+)  # fmt: skip
 def test_fetch_failures_are_reported(
-    tmp_path: Path, status: int, body: Any, why: str
+    tmp_path: Path, answer: tuple[int, Any], why: str
 ) -> None:
-    rs = Roadside(tmp_path / "roadside.db", transport=_overpass(status, body))
+    rs = Roadside(tmp_path / "roadside.db", transport=_overpass(answer))
     _fetch(rs)
     st = rs.status()
-    assert why in st["error"] and not st["loaded"] and not st["updating"]
+    assert why in st["error"] and "try again later" in st["error"]
+    assert "overpass.kumi.systems" in st["error"]
+    assert not st["loaded"] and not st["updating"]
 
 
 def test_areas_are_checked(tmp_path: Path) -> None:
