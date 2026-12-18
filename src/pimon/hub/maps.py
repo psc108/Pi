@@ -25,10 +25,11 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
 
 from pimon.hub.control import AgentControl, require_csrf_header
+from pimon.hub.mesh import NETS, Mesh
 from pimon.hub.poller import Poller
 from pimon.hub.postcodes import LEVELS, Postcodes
 from pimon.hub.roadside import KINDS, Roadside
@@ -346,6 +347,7 @@ def create_maps_router(
     markers: Markers,
     postcodes: Postcodes,
     roadside: Roadside,
+    mesh: Mesh,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/maps")
     mutating = [Depends(require_csrf_header)]
@@ -382,6 +384,58 @@ def create_maps_router(
         store.audit_write(
             request.scope.get("pimon.user"), "-", "map",
             "fetch road features (OpenStreetMap)", True,
+            "area " + ", ".join(f"{v:.3f}" for v in bbox),
+        )  # fmt: skip
+        return {"started": True}
+
+    # ---- LoRa networks (public maps, on the hub)
+
+    @router.get("/mesh")
+    async def mesh_status() -> Any:
+        return await asyncio.to_thread(mesh.status)
+
+    @router.get("/mesh/within")
+    async def mesh_within(
+        nets: str,
+        s: float = Query(ge=-90, le=90),
+        w: float = Query(ge=-180, le=180),
+        n: float = Query(ge=-90, le=90),
+        e: float = Query(ge=-180, le=180),
+        days: float | None = Query(default=None, gt=0, le=3650),
+    ) -> Any:
+        wanted = [k for k in nets.split(",") if k]
+        if any(k not in NETS for k in wanted):
+            raise HTTPException(status_code=422, detail=f"nets are {list(NETS)}")
+        since = time.time() - days * 86400 if days else None
+        return await asyncio.to_thread(mesh.within, wanted, s, w, n, e, since)
+
+    @router.get("/mesh/node/{node_id}")
+    async def mesh_node(node_id: str = Path(max_length=200)) -> Any:
+        got = await asyncio.to_thread(mesh.node, node_id)
+        if got is None:
+            raise HTTPException(status_code=404, detail="no such node")
+        return got
+
+    @router.get("/mesh/nearby")
+    async def mesh_nearby(
+        nets: str,
+        lat: float = Query(ge=-90, le=90),
+        lon: float = Query(ge=-180, le=180),
+        days: float | None = Query(default=None, gt=0, le=3650),
+    ) -> Any:
+        wanted = [k for k in nets.split(",") if k]
+        if any(k not in NETS for k in wanted):
+            raise HTTPException(status_code=422, detail=f"nets are {list(NETS)}")
+        since = time.time() - days * 86400 if days else None
+        return {"nearby": await asyncio.to_thread(mesh.nearby, lat, lon, wanted, since)}
+
+    @router.post("/mesh/update", dependencies=mutating)
+    async def mesh_update(request: Request, body: AreaBody) -> Any:
+        bbox = (body.s, body.w, body.n, body.e)
+        mesh.start_update(bbox)
+        store.audit_write(
+            request.scope.get("pimon.user"), "-", "map",
+            "fetch LoRa networks (public maps)", True,
             "area " + ", ".join(f"{v:.3f}" for v in bbox),
         )  # fmt: skip
         return {"started": True}

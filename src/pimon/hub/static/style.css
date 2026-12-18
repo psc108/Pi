@@ -634,17 +634,21 @@ tr.rtr-blocked td { background: color-mix(in srgb, var(--g-deauth, #ef4444) 10%,
 .good-text { color: var(--good); }
 .mp-layers { position: relative; }
 .mp-layers summary { cursor: pointer; user-select: none; }
-.mp-layers[open] .mp-rs {
+.mp-layers[open] .mp-rs, .mp-layers[open] .mp-mesh {
   position: absolute; z-index: 6; top: calc(100% + 6px); right: 0; width: 380px; max-width: 90vw;
   background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18); font-size: 13px;
 }
 .mp-rs-kinds { display: flex; flex-direction: column; gap: 6px; }
 .mp-rs-kinds label { display: flex; align-items: center; gap: 6px; }
-.mp-rs p { margin: 8px 0 4px; }
+.mp-rs p, .mp-mesh p { margin: 8px 0 4px; }
+.mp-mesh > .wf-inline { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .mp-sw { display: inline-block; width: 12px; height: 12px; border-radius: 50%; box-sizing: border-box; flex: none; }
 .mp-sw-signals { background: #1a1a1a; border: 2px solid #f5b400; }
 .mp-sw-speed { background: #fff; border: 3px solid #d32f2f; }
 .mp-sw-red { background: #d32f2f; }
 .mp-sw-anpr { background: #7b1fa2; }
 .mp-sw-cctv { background: #1e88e5; }
+.mp-sw-mt { background: #2e9e5b; }
+.mp-sw-mc { background: #e8590c; }
+.mp-sw-gw { background: #1565c0; }

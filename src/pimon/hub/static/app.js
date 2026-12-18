@@ -6874,6 +6874,7 @@ function ensureMapLayout() {
       <label class="wf-inline"><input type="checkbox" class="mp-grid"> Grid lines</label>
       <label class="wf-inline" title="Great Britain's postcodes, from Ordnance Survey's Code-Point Open"><input type="checkbox" class="mp-pc"> Postcodes</label>
       <details class="mp-layers"><summary>Traffic lights &amp; cameras</summary><div class="mp-rs"></div></details>
+      <details class="mp-layers"><summary>LoRa networks</summary><div class="mp-mesh"></div></details>
     </div>
     <div class="mp-pcbar" role="status" aria-live="polite"></div>
     <div class="mp-results" role="status" aria-live="polite"></div>
@@ -6934,6 +6935,8 @@ async function buildMapPage() {
   mapPostcodeStatus();
   try { mp.rsOn = new Set(JSON.parse(localStorage.getItem("pimon.map.roadside") || "[]").filter((k) => MP_RS[k])); } catch { mp.rsOn = new Set(); }
   mapRoadsideStatus();
+  mapMeshPrefs();
+  mapMeshStatus();
   status.textContent = "Loading the map…";
   try {
     mp.lib = mp.lib || await import("./vendor/maplibre/maplibre-gl.mjs");
@@ -7004,6 +7007,7 @@ async function mapOpen(m, at) {
   const bounds = Array.isArray(cfg.boundingBox) ? cfg.boundingBox : null;
   mp.bounds = bounds;
   mapRoadsideBar();
+  mapMeshBar();
   if (mp.map) {
     mp.map.setTransformRequest(transformRequest);
     mp.map.setStyle(style);
@@ -7035,6 +7039,7 @@ async function mapOpen(m, at) {
     mapSaveView();
     mapLoadPostcodes();
     mapLoadRoadside();
+    mapLoadMesh();
   });
   map.on("movestart", mapHideMenu);
   map.on("click", mapOnClick);
@@ -7047,7 +7052,7 @@ async function mapOpen(m, at) {
     const msg = e?.error?.message || "";
     if (/Failed to fetch|NetworkError|502/.test(msg)) status.textContent = `${m.node} isn't answering: ${msg}`;
   });
-  for (const layer of ["mp-markers", "mp-marker-labels", ...MP_RS_LAYERS]) {
+  for (const layer of ["mp-markers", "mp-marker-labels", ...MP_RS_LAYERS, ...MP_MESH_LAYERS]) {
     map.on("mouseenter", layer, () => { map.getCanvas().style.cursor = "pointer"; });
     map.on("mouseleave", layer, () => { map.getCanvas().style.cursor = ""; });
   }
@@ -7078,6 +7083,7 @@ function mapAddOverlays() {
   add("mp-grid", MP_EMPTY);
   add("mp-measure", MP_EMPTY);
   add("mp-markers", MP_EMPTY);
+  if (!map.getSource("mp-mesh")) map.addSource("mp-mesh", { type: "geojson", data: MP_EMPTY, attribution: MP_MESH_ATTR });
   if (!map.getSource("mp-roadside")) map.addSource("mp-roadside", { type: "geojson", data: MP_EMPTY, attribution: MP_RS_ATTR });
   if (!map.getSource("mp-postcodes")) map.addSource("mp-postcodes", { type: "geojson", data: MP_EMPTY, attribution: MP_PC_ATTR });
   add("mp-pin", MP_EMPTY);
@@ -7087,6 +7093,7 @@ function mapAddOverlays() {
   map.addLayer({ id: "mp-measure-points", type: "circle", source: "mp-measure", filter: ["==", ["geometry-type"], "Point"], paint: { "circle-radius": 4, "circle-color": "#ffffff", "circle-stroke-color": "#f47230", "circle-stroke-width": 2 } });
   map.addLayer({ id: "mp-pc-dots", type: "circle", source: "mp-postcodes", filter: ["==", ["get", "level"], "unit"], paint: { "circle-radius": 3, "circle-color": dark ? "#e8a33d" : "#a2560f", "circle-stroke-color": halo, "circle-stroke-width": 1 } });
   map.addLayer({ id: "mp-pc-labels", type: "symbol", source: "mp-postcodes", layout: { "text-field": ["get", "label"], "text-font": font, "text-size": ["match", ["get", "level"], "area", 16, "district", 13, "sector", 12, 11], "text-offset": ["match", ["get", "level"], "unit", ["literal", [0, 0.8]], ["literal", [0, 0]]], "text-anchor": ["match", ["get", "level"], "unit", "top", "center"], "text-padding": 1 }, paint: { "text-color": dark ? "#f2c27b" : "#8a4300", "text-halo-color": halo, "text-halo-width": 1.6 } });
+  mapAddMeshLayers(map, dark, halo);
   mapAddRoadsideLayers(map, dark, halo);
   map.addLayer({ id: "mp-markers", type: "circle", source: "mp-markers", paint: { "circle-radius": 7, "circle-color": "#257de0", "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 } });
   map.addLayer({ id: "mp-marker-labels", type: "symbol", source: "mp-markers", layout: { "text-field": ["get", "label"], "text-font": font, "text-size": 12, "text-offset": [0, 1.2], "text-anchor": "top", "text-optional": true }, paint: { "text-color": dark ? "#9cc3f5" : "#1d4f91", "text-halo-color": halo, "text-halo-width": 1.5 } });
@@ -7097,6 +7104,11 @@ function mapAddOverlays() {
   mapDrawGrid();
   mapDrawPostcodes();
   mapDrawRoadside();
+  mapDrawMesh();
+  // Their status may have come back before the map was ready: load now.
+  mapLoadPostcodes();
+  mapLoadRoadside();
+  mapLoadMesh();
   $(".mp-status").textContent = "";
   mapShowStatus(null);
 }
@@ -7179,6 +7191,8 @@ function mapOnClick(e) {
   const box = [[e.point.x - 4, e.point.y - 4], [e.point.x + 4, e.point.y + 4]];
   const rs = mp.map.queryRenderedFeatures(box, { layers: MP_RS_LAYERS.filter((l) => mp.map.getLayer(l)) })[0];
   if (rs) { mapShowRoadside(mp.rsById.get(rs.properties.id)); return; }
+  const node = mp.map.queryRenderedFeatures(box, { layers: MP_MESH_LAYERS.filter((l) => mp.map.getLayer(l) && l !== "mp-mesh-links") })[0];
+  if (node) { mapShowMeshNode(node.properties.id); return; }
   mapShowDetails(e.lngLat.lat, e.lngLat.lng, e.point);
 }
 
@@ -7238,7 +7252,7 @@ function mapShowDetails(lat, lon, point, title = null) {
     ? `<ul class="mp-feats">${feats.map((f) => `<li><span class="mp-kind">${esc(MP_LAYERS[f.layer])}${f.what ? ` · ${esc(f.what)}` : ""}</span>
         ${f.name ? `<b>${esc(f.name)}</b>` : ""}${f.extra.length ? ` <span class="muted">${esc(f.extra.join(" · "))}</span>` : ""}</li>`).join("")}</ul>`
     : `<p class="muted">Nothing named right here${mp.map.getZoom() < 13 ? "; zoom in for streets and buildings" : ""}.</p>`;
-  const p = mapPanel(`<h4>${esc(title || "This point")}</h4>${coordTable(lat, lon)}<div class="mp-pcnear"></div><div class="mp-rsnear"></div>
+  const p = mapPanel(`<h4>${esc(title || "This point")}</h4>${coordTable(lat, lon)}<div class="mp-pcnear"></div><div class="mp-rsnear"></div><div class="mp-meshnear"></div>
     <h4>What's here</h4>${list}
     <div class="mp-actions">
       ${canMark() ? `<button type="button" class="btn" data-act="mark">Add marker…</button>` : ""}
@@ -7248,6 +7262,7 @@ function mapShowDetails(lat, lon, point, title = null) {
   p.querySelector("[data-act=measure]").addEventListener("click", () => mapStartMeasure(lat, lon));
   p.querySelector("[data-act=mark]")?.addEventListener("click", () => mapMarkerForm(lat, lon));
   mapRoadsideNearby(lat, lon, p);
+  mapMeshNearby(lat, lon, p);
   mapNearestPostcode(lat, lon).then((near) => {
     const slot = p.querySelector(".mp-pcnear");
     if (!near || !slot || mp.pin?.lat !== lat || mp.pin?.lon !== lon) return;
@@ -7792,5 +7807,264 @@ async function mapRoadsideNearby(lat, lon, panel) {
   slot.querySelectorAll("[data-rs-i]").forEach((a) => a.addEventListener("click", (ev) => {
     ev.preventDefault();
     mapShowRoadside(near[Number(a.dataset.rsI)]);
+  }));
+}
+
+// ---- LoRa networks: Meshtastic, MeshCore, LoRaWAN gateways (public maps, kept on the hub)
+
+const MP_MESH_ATTR = 'LoRa: <a href="https://meshtastic.liamcottle.net/" target="_blank" rel="noopener">meshtastic.liamcottle.net</a>, <a href="https://meshmap.net/" target="_blank" rel="noopener">meshmap.net</a>, <a href="https://map.meshcore.dev/" target="_blank" rel="noopener">MeshCore map</a>, <a href="https://www.packetbroker.net/" target="_blank" rel="noopener">Packet Broker</a>';
+const MP_MESH = {
+  meshtastic: { name: "Meshtastic nodes", one: "Meshtastic node", minZoom: 5, swatch: "mp-sw-mt", colour: "#2e9e5b" },
+  meshcore: { name: "MeshCore nodes", one: "MeshCore node", minZoom: 7, swatch: "mp-sw-mc", colour: "#e8590c" },
+  lorawan: { name: "LoRaWAN gateways", one: "LoRaWAN gateway", minZoom: 7, swatch: "mp-sw-gw", colour: "#1565c0" },
+};
+// Heard within: days (0 = any time). Online gateways always show.
+const MP_MESH_AGES = [[1, "a day"], [7, "a week"], [30, "a month"], [365, "a year"], [0, "any time"]];
+const MP_MESH_LAYERS = ["mp-mesh-links", "mp-mesh-gw", "mp-mesh-gw-t", "mp-mesh-mc", "mp-mesh-mt", "mp-mesh-labels"];
+mp.meshOn = new Set();
+mp.meshById = new Map();
+
+function mapMeshPrefs() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("pimon.map.mesh") || "{}"); } catch { saved = {}; }
+  mp.meshOn = new Set((saved.on || []).filter((k) => MP_MESH[k]));
+  mp.meshDays = MP_MESH_AGES.some(([d]) => d === saved.days) ? saved.days : 7;
+  mp.meshLinks = saved.links !== false;
+}
+
+function mapMeshSave() {
+  localStorage.setItem("pimon.map.mesh", JSON.stringify({ on: [...mp.meshOn], days: mp.meshDays, links: mp.meshLinks }));
+}
+
+function mapAddMeshLayers(map, dark, halo) {
+  const net = (k) => ["==", ["get", "net"], k];
+  // Not heard for a week: drawn fainter.
+  const fade = ["case", ["<", ["get", "age"], 7], 1, 0.45];
+  // Nodes heard by one of the fleet's own radios get a gold ring.
+  const ring = () => ["case", ["get", "own"], "#f5b400", halo];
+  map.addLayer({ id: "mp-mesh-links", type: "line", source: "mp-mesh", filter: ["==", ["geometry-type"], "LineString"], paint: { "line-color": ["interpolate", ["linear"], ["get", "snr"], -20, "#d32f2f", -10, "#f5b400", 0, "#2e9e5b"], "line-width": 1.5, "line-opacity": 0.6 } });
+  map.addLayer({ id: "mp-mesh-gw", type: "circle", source: "mp-mesh", filter: ["all", ["==", ["geometry-type"], "Point"], net("lorawan")], paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 7, 4, 13, 7], "circle-color": ["case", ["==", ["get", "state"], "online"], MP_MESH.lorawan.colour, "#8a94a6"], "circle-stroke-color": ring(), "circle-stroke-width": 1.5 } });
+  map.addLayer({ id: "mp-mesh-gw-t", type: "symbol", source: "mp-mesh", minzoom: 11, filter: ["all", ["==", ["geometry-type"], "Point"], net("lorawan")], layout: { "text-field": "G", "text-font": ["Noto Sans Bold"], "text-size": 9, "text-allow-overlap": true }, paint: { "text-color": "#ffffff" } });
+  map.addLayer({ id: "mp-mesh-mc", type: "circle", source: "mp-mesh", filter: ["all", ["==", ["geometry-type"], "Point"], net("meshcore")], paint: { "circle-radius": ["case", ["==", ["get", "kind"], "Repeater"], 6, 4], "circle-color": MP_MESH.meshcore.colour, "circle-opacity": fade, "circle-stroke-color": ring(), "circle-stroke-width": ["case", ["get", "own"], 3, 1.5], "circle-stroke-opacity": fade } });
+  map.addLayer({ id: "mp-mesh-mt", type: "circle", source: "mp-mesh", filter: ["all", ["==", ["geometry-type"], "Point"], net("meshtastic")], paint: { "circle-radius": ["case", ["in", "ROUTER", ["get", "kind"]], 7, 5], "circle-color": MP_MESH.meshtastic.colour, "circle-opacity": fade, "circle-stroke-color": ring(), "circle-stroke-width": ["case", ["get", "own"], 3, 1.5], "circle-stroke-opacity": fade } });
+  map.addLayer({ id: "mp-mesh-labels", type: "symbol", source: "mp-mesh", minzoom: 11, filter: ["all", ["==", ["geometry-type"], "Point"], ["!=", ["get", "net"], "lorawan"]], layout: { "text-field": ["get", "label"], "text-font": ["Noto Sans Regular"], "text-size": 11, "text-offset": [0, 1], "text-anchor": "top", "text-optional": true }, paint: { "text-color": dark ? "#d8e2dc" : "#24412f", "text-halo-color": halo, "text-halo-width": 1.5 } });
+}
+
+async function mapMeshStatus() {
+  try {
+    mp.meshStatus = await apiGet("/api/maps/mesh");
+  } catch {
+    mp.meshStatus = null;
+  }
+  mapMeshBar();
+  if (mp.meshStatus?.updating) {
+    clearTimeout(mp.meshPoll);
+    mp.meshPoll = setTimeout(() => { if (current?.kind === "map") mapMeshStatus(); }, 3000);
+  } else {
+    mapLoadMesh();
+  }
+}
+
+function mapMeshCovered() {
+  const b = mp.bounds;
+  if (!b || !mp.meshStatus) return false;
+  return mp.meshStatus.fetches.some((a) => a.bbox[0] <= b[0][0] + 1e-6 && a.bbox[1] <= b[0][1] + 1e-6 && a.bbox[2] >= b[1][0] - 1e-6 && a.bbox[3] >= b[1][1] - 1e-6);
+}
+
+function mapMeshBar() {
+  const el = $(".mp-mesh");
+  if (!el) return;
+  const st = mp.meshStatus;
+  const z = mp.map ? mp.map.getZoom() : 0;
+  const boxes = Object.entries(MP_MESH).map(([k, d]) => `<label class="wf-inline"><input type="checkbox" data-mesh="${k}" ${mp.meshOn.has(k) ? "checked" : ""}>
+      <span class="mp-sw ${d.swatch}"></span> ${esc(d.name)} <span class="muted">${st?.loaded ? st.totals[k].toLocaleString("en-GB") : ""}${mp.meshOn.has(k) && z < d.minZoom ? ` · zoom in (${d.minZoom}+)` : ""}</span></label>`).join("");
+  const ages = MP_MESH_AGES.map(([d, label]) => `<option value="${d}" ${d === mp.meshDays ? "selected" : ""}>${esc(label)}</option>`).join("");
+  let foot = `<label class="wf-inline">Heard in the last <select class="mp-mesh-days">${ages}</select></label>
+    <label class="wf-inline"><input type="checkbox" class="mp-mesh-links" ${mp.meshLinks ? "checked" : ""}> Lines between Meshtastic nodes that hear each other</label>`;
+  const covered = mapMeshCovered();
+  if (st?.updating) {
+    foot += `<p class="muted">${esc(st.step || "working")}…</p>`;
+  } else if (st) {
+    const last = st.fetches.length ? Math.max(...st.fetches.map((f) => f.fetched)) : null;
+    foot += `<p class="muted">${st.loaded
+      ? `From public maps, fetched ${esc(fmtAgo(last))}. Only nodes whose owners publish them, often with their position rounded; fainter ones haven't been heard for a week. Grey gateways are offline.${covered ? "" : " This map's area hasn't been fetched yet."}`
+      : "Not on the hub yet: they come from public Meshtastic, MeshCore and LoRaWAN maps, fetched once for this map's area (about 25 MB; a minute or so)."}</p>`;
+    if (isAdmin() && mp.bounds) foot += `<button type="button" class="btn small ${covered ? "" : "primary"}" data-mesh-fetch>${covered ? "Fetch again" : "Fetch for this map"}</button>`;
+    else if (!covered) foot += `<p class="muted">An admin can fetch them here.</p>`;
+  }
+  if (st && !st.updating) {
+    for (const [src, why] of Object.entries(st.errors || {})) {
+      foot += `<p class="warn-text">${esc(st.sources[src] || src)} couldn't be fetched: ${esc(why)}</p>`;
+    }
+  }
+  el.innerHTML = `<div class="mp-rs-kinds">${boxes}</div>${foot}`;
+  el.querySelectorAll("[data-mesh]").forEach((b) => b.addEventListener("change", () => {
+    if (b.checked) mp.meshOn.add(b.dataset.mesh); else mp.meshOn.delete(b.dataset.mesh);
+    mapMeshSave();
+    mapMeshBar();
+    mapLoadMesh();
+  }));
+  el.querySelector(".mp-mesh-days").addEventListener("change", (ev) => {
+    mp.meshDays = Number(ev.target.value);
+    mapMeshSave();
+    mapLoadMesh();
+  });
+  el.querySelector(".mp-mesh-links").addEventListener("change", (ev) => {
+    mp.meshLinks = ev.target.checked;
+    mapMeshSave();
+    mapMeshFeatures();
+  });
+  const fetchBtn = el.querySelector("[data-mesh-fetch]");
+  fetchBtn?.addEventListener("click", async () => {
+    fetchBtn.disabled = true;
+    const [[w, s], [e, n]] = mp.bounds;
+    try {
+      await apiSend("POST", "/api/maps/mesh/update", { s, w, n, e });
+    } catch (err) {
+      el.insertAdjacentHTML("beforeend", `<p class="warn-text">${esc(err.message)}</p>`);
+      return;
+    }
+    mapMeshStatus();
+  });
+}
+
+async function mapLoadMesh() {
+  if (!mp.map?.getSource("mp-mesh")) return;
+  const z = mp.map.getZoom();
+  const nets = [...mp.meshOn].filter((k) => z >= MP_MESH[k].minZoom);
+  mapMeshBar();
+  if (!nets.length || !mp.meshStatus?.loaded) { mp.meshNodes = []; mapMeshFeatures(); return; }
+  const b = mp.map.getBounds();
+  const token = (mp.meshToken = (mp.meshToken || 0) + 1);
+  try {
+    const d = await apiGet(`/api/maps/mesh/within?nets=${nets.join(",")}&s=${b.getSouth().toFixed(5)}&w=${b.getWest().toFixed(5)}&n=${b.getNorth().toFixed(5)}&e=${b.getEast().toFixed(5)}${mp.meshDays ? `&days=${mp.meshDays}` : ""}`);
+    if (token !== mp.meshToken) return;
+    mp.meshNodes = d.nodes;
+    mp.meshById = new Map(d.nodes.map((n) => [n.id, n]));
+  } catch {
+    return;
+  }
+  mapMeshFeatures();
+}
+
+function mapMeshFeatures() {
+  const now = Date.now() / 1000;
+  const nodes = mp.meshNodes || [];
+  const feats = nodes.map((n) => ({
+    type: "Feature",
+    properties: {
+      id: n.id, net: n.net, state: n.state, own: n.source !== "public",
+      kind: n.info.role || n.info.type || "",
+      label: n.info.short || n.name,
+      age: n.heard ? (now - n.heard) / 86400 : 9999,
+    },
+    geometry: { type: "Point", coordinates: [n.lon, n.lat] },
+  }));
+  if (mp.meshLinks) {
+    const seen = new Set();
+    for (const n of nodes) {
+      for (const l of n.info.links || []) {
+        const to = mp.meshById.get(l.to);
+        const key = [n.id, l.to].sort().join("|");
+        if (!to || seen.has(key)) continue;
+        seen.add(key);
+        feats.push({ type: "Feature", properties: { snr: Number.isFinite(l.snr) ? l.snr : -10 }, geometry: { type: "LineString", coordinates: [[n.lon, n.lat], [to.lon, to.lat]] } });
+      }
+    }
+  }
+  mp.meshFeatures = feats;
+  mapDrawMesh();
+}
+
+function mapDrawMesh() {
+  mp.map?.getSource("mp-mesh")?.setData({ type: "FeatureCollection", features: mp.meshFeatures || [] });
+}
+
+function meshRows(n) {
+  const i = n.info || {};
+  const rows = [];
+  const add = (k, v) => { if (v !== undefined && v !== null && v !== "") rows.push([k, String(v)]); };
+  if (n.net === "lorawan") {
+    add("Status", i.online ? "online" : "offline");
+    add("Network", i.network === "ttn" ? "The Things Network" : i.network === "ttnv2" ? "The Things Network (v2, retired)" : i.network);
+    add("EUI", i.eui);
+    add("Antennas", i.antennas);
+    add("Placement", i.placement);
+    add("Altitude", i.altitude !== undefined ? `${i.altitude} m` : "");
+  } else {
+    add("Name", n.name !== i.short ? n.name : "");
+    add("Short name", i.short);
+    add("ID", i.hex || (i.key ? `${i.key}…` : ""));
+    add(n.net === "meshcore" ? "Type" : "Role", i.role || i.type);
+    add("Hardware", i.hardware);
+    add("Firmware", i.firmware);
+    add("Radio", [i.region, i.preset].filter(Boolean).join(" · ") || (i.freq ? `${i.freq} MHz · BW ${i.bw} kHz · SF${i.sf} · CR ${i.cr}` : ""));
+    add("Battery", i.battery !== undefined ? (i.battery > 100 ? "mains powered" : `${i.battery}%${i.voltage ? ` (${Number(i.voltage).toFixed(2)} V)` : ""}`) : "");
+    add("Altitude", i.altitude !== undefined ? `${i.altitude} m` : "");
+    add("Position", i.precision_m ? `rounded by its owner: somewhere within about ${fmtDistance(i.precision_m)}` : "");
+  }
+  add(n.net === "lorawan" ? "Last updated" : "Last heard", n.heard ? fmtHeard(n.heard) : "");
+  add("Heard by", n.source !== "public" ? `your radio on ${n.source.replace(/^radio:/, "")}` : "");
+  add("From", (i.via || []).join(", "));
+  return rows;
+}
+
+async function mapShowMeshNode(id) {
+  let n = mp.meshById.get(id);
+  if (!n) {
+    try { n = await apiGet(`/api/maps/mesh/node/${enc(id)}`); } catch { return; }
+  }
+  mp.pin = null;
+  mapDrawPin();
+  const d = MP_MESH[n.net];
+  const rows = meshRows(n);
+  const links = (n.info.links || []).map((l) => ({ ...l, node: mp.meshById.get(l.to) }));
+  const num = n.net === "meshtastic" ? n.id.slice(3) : "";
+  const p = mapPanel(`<h4>${esc(d.one)}${n.net !== "lorawan" ? `: ${esc(n.name)}` : ""}</h4>
+    ${rows.length ? `<dl class="mp-coords">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>` : ""}
+    ${links.length ? `<h4>Hears</h4><ul class="mp-feats">${links.map((l, i) => `<li>${l.node ? `<a href="#" data-link="${i}">${esc(l.node.name)}</a>` : `<span class="muted">${esc(l.to.slice(3))} (not on the map)</span>`}
+      ${Number.isFinite(l.snr) ? `<span class="muted">SNR ${esc(l.snr)} dB${l.node ? ` · ${esc(fmtDistance(geoDistance(n, l.node)))}` : ""}</span>` : ""}</li>`).join("")}</ul>` : ""}
+    ${coordTable(n.lat, n.lon)}
+    ${num ? `<p class="muted"><a href="https://meshtastic.liamcottle.net/?node_id=${esc(num)}" target="_blank" rel="noopener noreferrer">On the public Meshtastic map</a></p>` : ""}
+    <div class="mp-actions">
+      <button type="button" class="btn" data-act="here">What's here?</button>
+      <button type="button" class="btn" data-act="measure">Measure from here</button>
+    </div>`);
+  p.querySelectorAll("[data-link]").forEach((a) => a.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    const to = links[Number(a.dataset.link)].node;
+    mapShowMeshNode(to.id);
+  }));
+  p.querySelector("[data-act=here]").addEventListener("click", () => mapShowDetails(n.lat, n.lon));
+  p.querySelector("[data-act=measure]").addEventListener("click", () => mapStartMeasure(n.lat, n.lon));
+}
+
+// "3h 5m ago" for the last couple of days, then a date: "on 12 Nov 2025".
+function fmtHeard(ts) {
+  return Date.now() / 1000 - ts < 2 * 86400
+    ? fmtAgo(ts)
+    : `on ${new Date(ts * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}`;
+}
+
+function geoDistance(a, b) {
+  return Geo.distance(a.lat, a.lon, b.lat, b.lon);
+}
+
+async function mapMeshNearby(lat, lon, panel) {
+  const nets = [...mp.meshOn];
+  if (!mp.meshStatus?.loaded || !nets.length) return;
+  let near;
+  try {
+    near = (await apiGet(`/api/maps/mesh/nearby?nets=${nets.join(",")}&lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}${mp.meshDays ? `&days=${mp.meshDays}` : ""}`)).nearby;
+  } catch {
+    return;
+  }
+  const slot = panel.querySelector(".mp-meshnear");
+  if (!slot || !near.length || mp.pin?.lat !== lat || mp.pin?.lon !== lon) return;
+  slot.innerHTML = `<h4>Nearest LoRa, within 5 km</h4><ul class="mp-feats">${near.map((n, i) => `<li><a href="#" data-mesh-i="${i}">${esc(MP_MESH[n.net].one)}</a>
+    <span class="muted">${esc(n.name)} · ${esc(fmtDistance(n.metres))}${n.heard ? ` · ${n.net === "lorawan" ? "updated" : "heard"} ${esc(fmtHeard(n.heard))}` : ""}</span></li>`).join("")}</ul>`;
+  slot.querySelectorAll("[data-mesh-i]").forEach((a) => a.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    mapShowMeshNode(near[Number(a.dataset.meshI)].id);
   }));
 }

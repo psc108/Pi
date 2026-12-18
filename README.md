@@ -39,7 +39,7 @@ ordered groups, with sign-in through an Authelia front door.
 | Kismet | Wireless capture (Wi-Fi/Bluetooth) on a node's radio, started/stopped from the dashboard and shown in a frame through the front door; Kismet owns the adapter while it runs and hands it back after | [Kismet](#kismet-wireless-capture) |
 | Router | Administer a BT/EE Smart Hub over USP (TR-369): device info, connected clients, Wi-Fi on/off/rename/password, reboot, port forwarding, the firewall rule editor, per-device internet blocking with timed pauses and recurring access schedules, data-usage analytics, an internet speed test, and config snapshot/restore, from the node on its LAN | [Router](#router-btee-smart-hub) |
 | Catalogue | Install software on any Pi in the fleet from a page of ready-made items, with a form for each one's settings; live log, service check, firewall rules, removal | [Catalogue](#catalogue-installing-software) |
-| Map | Kiwix map ZIMs (OpenStreetMap, any country) drawn on the dashboard: coordinates under the pointer in decimal, degrees-minutes-seconds and OS grid; click for a point's details, right-click for copy, measure, markers; go to a place, postcode, coordinates or grid reference; latitude/longitude grid lines; Great Britain's postcodes (OS Code-Point Open); traffic lights and speed, red-light, ANPR and CCTV cameras (OpenStreetMap) | [Map](#map) |
+| Map | Kiwix map ZIMs (OpenStreetMap, any country) drawn on the dashboard: coordinates under the pointer in decimal, degrees-minutes-seconds and OS grid; click for a point's details, right-click for copy, measure, markers; go to a place, postcode, coordinates or grid reference; latitude/longitude grid lines; Great Britain's postcodes (OS Code-Point Open); traffic lights and speed, red-light, ANPR and CCTV cameras (OpenStreetMap); Meshtastic and MeshCore nodes and LoRaWAN gateways (public maps) | [Map](#map) |
 | Front door | `deploy/frontdoor.sh`: HTTPS from the cluster's own CA, Authelia sign-in (password + TOTP), roles viewer/operator/admin; local-only password login as the fallback | [Front door](#front-door-https-and-sign-in) |
 
 Planned next, for when the three new Pi 4s arrive and pi-dns1 becomes the
@@ -1083,6 +1083,29 @@ it work through the HTTPS front door.
   official list: traffic lights are well covered, fixed speed cameras
   reasonably, CCTV and ANPR only where someone has mapped them; mobile speed
   camera sites aren't included.
+- **LoRa networks:** a drop-down with a tick box each for Meshtastic nodes
+  (green; routers larger), MeshCore nodes (orange; repeaters larger) and
+  LoRaWAN gateways (blue, grey when offline; The Things Network and the
+  networks it peers with). Choose how recently they must have been heard
+  (a day to any time; online gateways always show; ones not heard for a week
+  are drawn fainter), and whether to draw lines between Meshtastic nodes that
+  hear each other, coloured by signal (SNR). Click a node for its role,
+  hardware, firmware, radio settings, battery, when it was last heard, the
+  nodes it hears and how far away they are, and, for Meshtastic, a link to it
+  on the public map; a clicked point's panel lists the nearest of each
+  network within 5 km. They come from public maps, which an admin fetches
+  with **Fetch for this map**: Meshtastic from meshtastic.liamcottle.net and
+  meshmap.net (merged; both listen to Meshtastic's public MQTT server),
+  MeshCore from map.meshcore.io, gateways from Packet Broker's mapper (the UK:
+  about 25 MB in about 15 seconds, about 12,700 nodes, stored as `mesh.db`,
+  5 MB, next to `hub.db`). If one source is down the rest still load, and the
+  drop-down says which failed. Only nodes whose owners publish them appear,
+  often with their position deliberately rounded (the panel says by how
+  much), so it's what the public maps know, not everything in range. Every
+  node records where it came from: these are all `public`, and nodes heard
+  by a Meshtastic radio on one of the fleet's Pis (not built yet) will go in
+  the same layer as `radio:<pi>`, ringed in gold, without being replaced by a
+  public fetch.
 - **Markers** are kept on the hub, so everyone sees them; adding or deleting
   one needs the operator role. The page's address (`#/map/@lat,lon,zoom`)
   links to the current view; `#/map/on/{node}/{book}` opens a given map.
@@ -1509,6 +1532,7 @@ dashboard hides them.
 | hub | `GET /api/maps` (`?refresh=true`): map ZIMs on Pis with the Kiwix item; `GET /api/maps/{node}/{book}/c/{path}`: a file of that map, relayed from kiwix-serve; `GET /api/maps/{node}/{book}/search?q=`: places; `GET /api/maps/markers`, `POST /api/maps/markers` (`{"lat","lon","label","note"?}`), `DELETE /api/maps/markers/{id}` | viewer to read; operator + `X-Pimon-Request: 1` for markers |
 | hub | `GET /api/maps/postcodes` (status); `GET /api/maps/postcodes/within?level=unit|sector|district|area&e1&n1&e2&n2` (OS grid box); `GET /api/maps/postcodes/nearest?e&n`; `GET /api/maps/postcodes/find?q=`; `POST /api/maps/postcodes/update` (fetch Code-Point Open from OS) | viewer to read; admin + `X-Pimon-Request: 1` to fetch |
 | hub | `GET /api/maps/roadside` (status); `GET /api/maps/roadside/within?kinds=traffic_signals,speed_camera,red_light_camera,anpr,cctv&s&w&n&e`; `GET /api/maps/roadside/nearby?lat&lon` (nearest of each within 300 m); `POST /api/maps/roadside/update` (`{"s","w","n","e"}`: fetch from Overpass) | viewer to read; admin + `X-Pimon-Request: 1` to fetch |
+| hub | `GET /api/maps/mesh` (status); `GET /api/maps/mesh/within?nets=meshtastic,meshcore,lorawan&s&w&n&e[&days]`; `GET /api/maps/mesh/node/{id}`; `GET /api/maps/mesh/nearby?nets&lat&lon[&days]` (nearest of each within 5 km); `POST /api/maps/mesh/update` (`{"s","w","n","e"}`: fetch from the public maps) | viewer to read; admin + `X-Pimon-Request: 1` to fetch |
 | agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"?,"hop"?,"band"?,"dwell_ms"?}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `POST /api/v1/capture/auth` (`{"name"}`), `GET /api/v1/capture/owned`, `POST /api/v1/capture/owned` (`{"kind","value","label"?}`), `POST /api/v1/capture/owned/remove` (`{"kind","value"}`), `GET /api/v1/capture/keys`, `POST /api/v1/capture/keys` (`{"ssid","passphrase"}`), `POST /api/v1/capture/keys/remove` (`{"ssid"}`), `GET /api/v1/capture/files/{name}` | admin token |
 | hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `POST …/capture/devices`, `POST …/capture/auth`, `GET …/capture/owned`, `POST …/capture/owned`, `POST …/capture/owned/remove`, `GET …/capture/keys`, `POST …/capture/keys`, `POST …/capture/keys/remove`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map, read device identities, manage decryption keys or change; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/router`, `GET /api/v1/router/config`, `POST /api/v1/router/config` (`{"host","serial",…,"password"?}`), `POST /api/v1/router/config/clear`, `GET /api/v1/router/clients`, `GET /api/v1/router/wifi`, `GET /api/v1/router/portmappings`, `POST /api/v1/router/reboot`, `POST /api/v1/router/ssid` (`{"index","enabled"}`), `POST /api/v1/router/radio` (`{"index","enabled"}`), `POST /api/v1/router/ssid-name` (`{"index","name"}`), `POST /api/v1/router/passphrase` (`{"index","passphrase"}`), `POST /api/v1/router/portmapping` (`{"external_port","internal_ip","internal_port","protocol"?,"description"?}`), `POST /api/v1/router/portmapping/delete` (`{"index"}`), `GET /api/v1/router/firewall`, `POST /api/v1/router/firewall/security` (`{"synflood"?,"portclamping"?}`), `POST /api/v1/router/firewall/rule` (`{"chain","params"}`), `POST /api/v1/router/firewall/rule/set` (`{"chain","index","params"}`), `POST /api/v1/router/firewall/rule/delete` (`{"chain","index"}`), `GET /api/v1/router/backups`, `POST /api/v1/router/backups`, `POST /api/v1/router/backups/restore-firewall` (`{"file","apply"?}`), `GET /api/v1/router/blocks`, `POST /api/v1/router/block` (`{"mac"}`), `POST /api/v1/router/unblock` (`{"mac"}`), `POST /api/v1/router/reconcile`, `POST /api/v1/router/pause` (`{"mac","minutes"}`), `POST /api/v1/router/schedule` (`{"mac","days","start","end","label"?}`), `POST /api/v1/router/schedule/delete` (`{"id"}`), `POST /api/v1/router/schedule/enable` (`{"id","enabled"}`), `POST /api/v1/router/speedtest` (`{"down_bytes"?,"up_bytes"?}`) | admin token |
