@@ -161,6 +161,7 @@ function route() {
   const rm = hash.match(/^#\/node\/([^/]+)\/router$/);
   const cm = hash === "#/cluster";
   const mpm = hash.match(/^#\/map(?:\/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(\d+(?:\.\d+)?))?$/);
+  const mpo = hash.match(/^#\/map\/on\/([^/]+)\/(maps_[A-Za-z0-9._-]+)$/);
   const im = hash.match(/^#\/catalogue\/([a-z0-9-]+)$/);
   const m = hash.match(/^#\/node\/([^/]+)$/);
   current = sm ? { kind: "service", name: decodeURIComponent(sm[1]), svc: sm[2] }
@@ -178,6 +179,7 @@ function route() {
           : im ? { kind: "catalogue-item", name: im[1] }
           : cm ? { kind: "cluster" }
           : mpm ? { kind: "map", at: mpm[1] ? { lat: Number(mpm[1]), lon: Number(mpm[2]), zoom: Number(mpm[3]) } : null }
+          : mpo ? { kind: "map", at: null, open: `${decodeURIComponent(mpo[1])}|${mpo[2]}` }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
   svcCards.node = null;
   chartState.clear();
@@ -6361,6 +6363,14 @@ function kzFillFilters(el, force = false) {
 }
 
 // What this Pi has of a library entry: "here", "older" (an earlier edition), or "".
+// A map ZIM on the Pi opens on pimon's Map page, which adds coordinates,
+// details on click and markers to what Kiwix's own map viewer shows.
+function kzMapLink(file) {
+  const book = file.replace(/\.zim$/, "");
+  if (!kz.node || !/^maps_[A-Za-z0-9._-]+$/.test(book)) return "";
+  return `<a class="btn small" href="#/map/on/${enc(kz.node)}/${enc(book)}" title="Open on pimon's Map page, with coordinates, grid references and markers">Open with Co-Ordinates</a> `;
+}
+
 function kzHave(entry) {
   const files = kz.status?.files || [];
   const name = entry.path.split("/").pop();
@@ -6392,7 +6402,7 @@ function kzRenderList(el) {
   const rows = hits.slice(0, kz.shown).map((e) => {
     const have = kzHave(e);
     const picked = kz.selected.has(e.path);
-    const note = have === "here" ? badge("good", "On this Pi") : have === "older" ? badge("warning", "Older edition on this Pi") : "";
+    const note = have === "here" ? `${badge("good", "On this Pi")} ${kzMapLink(e.path.split("/").pop())}` : have === "older" ? badge("warning", "Older edition on this Pi") : "";
     return [
       `<input type="checkbox" data-kz-pick="${esc(e.path)}" aria-label="Tick ${esc(e.title)} ${esc(e.flavour)}" ${picked ? "checked" : ""} ${have === "here" ? "disabled" : ""}>`,
       `<b>${esc(e.title)}</b>${e.flavour ? ` <span class="muted">${esc(e.flavour)}</span>` : ""}<div class="muted kz-sum">${esc(e.summary)}</div>`,
@@ -6500,7 +6510,7 @@ function kzRenderHave(el) {
     const busy = st.running ? "disabled" : "";
     const rows = (st.files || []).map((f) => [
       `<span class="mono">${esc(f.file)}</span>`, esc(f.date || "–"), fmtBytes(f.size),
-      `<button type="button" class="btn danger small" data-kz="del" data-file="${esc(f.file)}" ${busy}>Delete…</button>`,
+      `${kzMapLink(f.file)}<button type="button" class="btn danger small" data-kz="del" data-file="${esc(f.file)}" ${busy}>Delete…</button>`,
     ]);
     for (const f of st.partial || []) {
       rows.push([`<span class="mono">${esc(f.file)}</span> <span class="muted">· partly downloaded; downloading it again resumes</span>`, "–", fmtBytes(f.size),
@@ -6922,7 +6932,11 @@ async function buildMapPage() {
   // #/map/@lat,lon,zoom (a shared link) wins over where this browser last was.
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem("pimon.map.view") || "null"); } catch { /* ignore */ }
-  const want = mp.maps.find((m) => saved && mapKey(m) === saved.key) || mp.maps[0];
+  // From "Open with Co-Ordinates": that map, at its own extent.
+  const asked = current.open && mp.maps.find((m) => mapKey(m) === current.open);
+  if (current.open && !asked) $(".mp-results").innerHTML = `<span class="warn-text">That map isn't in ${esc(current.open.split("|")[0])}'s Kiwix library (any more); showing another.</span>`;
+  if (asked && saved?.key !== current.open) saved = null;
+  const want = asked || mp.maps.find((m) => saved && mapKey(m) === saved.key) || mp.maps[0];
   await mapOpen(want, current.at || (saved && saved.key === mapKey(want) ? saved : null));
   mapLoadMarkers();
   if (!mp.onKey) {

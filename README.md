@@ -1026,7 +1026,8 @@ item keeps the ZIM files.
 
 ### Map
 
-The **Map** page (top bar) draws any Kiwix map ZIM on a Pi in the fleet. To
+The **Map** page (top bar, or **Open with Co-Ordinates** beside a map in the
+Kiwix item's ZIM files) draws any Kiwix map ZIM on a Pi in the fleet. To
 get one, install the Kiwix server item on a Pi, then in its ZIM files tick a
 country or region: the maps are the entries that say "Full map, including
 roads and landmarks" (e.g. United Kingdom, 1.9 GB). Each holds OpenStreetMap
@@ -1053,7 +1054,7 @@ it work through the HTTPS front door.
 - **Grid lines:** latitude/longitude lines, closer together as you zoom in.
 - **Markers** are kept on the hub, so everyone sees them; adding or deleting
   one needs the operator role. The page's address (`#/map/@lat,lon,zoom`)
-  links to the current view.
+  links to the current view; `#/map/on/{node}/{book}` opens a given map.
 
 OS grid references use the Ordnance Survey's published WGS84-to-OSGB36
 transformation, accurate to about 5 m: right for finding a place, not for
