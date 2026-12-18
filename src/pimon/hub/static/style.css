@@ -652,3 +652,19 @@ tr.rtr-blocked td { background: color-mix(in srgb, var(--g-deauth, #ef4444) 10%,
 .mp-sw-mt { background: #2e9e5b; }
 .mp-sw-mc { background: #e8590c; }
 .mp-sw-gw { background: #1565c0; }
+
+/* Failed units page */
+a.stat-tile { color: inherit; text-decoration: none; }
+a.stat-tile:hover { border-color: var(--text-secondary); }
+.uf-node h3.fleet-group { margin-top: 0; }
+.uf-note, .uf-hint, .uf-loghead { margin: 6px 0; }
+.uf-table td { vertical-align: top; }
+.uf-actions { white-space: nowrap; text-align: right; }
+.uf-table tr.uf-open > td { border-bottom: none; }
+.uf-sub > td { padding-top: 0; }
+.uf-sub .confirm-bar { margin: 0 0 8px; }
+.uf-log { max-height: 420px; }
+.uf-why { white-space: normal; font-size: 12px; margin-top: 4px; max-width: 260px; margin-left: auto; }
+.uf-results > div { margin-bottom: 10px; }
+.uf-dismiss { float: right; }
+.uf-unknown, .uf-healthy { margin: 14px 0; }

@@ -27,6 +27,8 @@ READ_ONLY_OPS = frozenset(
         "read_file",
         "deploy_status",
         "os_status",
+        # systemctl status + journal for one unit.
+        "unit_inspect",
         "stress_status",
         "image_status",
         "image_disks",

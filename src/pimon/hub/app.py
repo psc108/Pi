@@ -89,6 +89,7 @@ def _summary(
         "throttled": power.get("throttled"),
         "updates": (system.get("updates") or {}).get("count"),
         "failed_units": len(system.get("failed_units") or []),
+        "failed_unit_names": list(system.get("failed_units") or []),
         "reboot_required": system.get("reboot_required"),
         "control": control,
         "group": group,
@@ -186,6 +187,36 @@ def create_app(
                 for name, s in list(poller.nodes.items())
             ],
         }
+
+    @app.get("/api/failed-units")
+    def failed_units() -> dict[str, Any]:
+        """Every failed systemd unit across the fleet, as each node last
+        reported it (the agents check once a minute, and right after an
+        action)."""
+        members = registry.memberships()
+        rows = []
+        for name, state in list(poller.nodes.items()):
+            system = (state.metrics or {}).get("system") or {}
+            names = system.get("failed_units")
+            details = {
+                d.get("unit"): d for d in system.get("failed_unit_details") or []
+            }
+            rows.append(
+                {
+                    "node": name,
+                    "group": members.get(name),
+                    "online": state.online,
+                    "last_seen": state.last_seen,
+                    "control": cfg.control_enabled(state.config),
+                    # None: the node could not list its units (or never answered).
+                    "units": (
+                        None
+                        if names is None
+                        else [details.get(u) or {"unit": u} for u in names]
+                    ),
+                }
+            )
+        return {"server_time": time.time(), "nodes": rows}
 
     @app.get("/api/nodes/{name}")
     def node_detail(name: str) -> dict[str, Any]:

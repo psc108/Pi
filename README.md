@@ -31,6 +31,7 @@ ordered groups, with sign-in through an Authelia front door.
 | Service control | unbound start/stop/reload, cache flush, live stats, config and DNS records editing with backups and rollback | [Service control](#service-control-unbound) |
 | pimon updates | Check for and deploy a pimon commit on a node from the dashboard | [Deploying updates](#deploying-updates-from-the-dashboard) |
 | OS updates | Refresh, upgrade, restart outdated services, reboot | [OS updates](#os-updates-from-the-dashboard) |
+| Failed units | Every failed systemd unit across the fleet, why and when it failed, its log; restart or clear it | [Failed units](#failed-units) |
 | Stress test | CPU, memory, storage and network each held within 1% of the node's rated maximum, then a burn-in stability soak | [Stress test](#stress-test-from-the-dashboard) |
 | Assessments | Every stress run kept on the hub by node and board serial; new Pis assessed automatically when they join | [Assessment records](#assessment-records) |
 | Cluster | Ordered groups; new Pis added with a one-time join code (`install.sh --join`) | [Groups and adding Pis](#groups-and-adding-pis) |
@@ -299,6 +300,42 @@ running, and vice versa for reboots.
 OS updates are on by default once `--enable-control` is set up. To turn them
 off, or to stop the dashboard rebooting a node, set this in `helper.yaml`:
 `os_updates: {enabled: false}` or `os_updates: {allow_reboot: false}`.
+
+### Failed units
+
+Each agent checks `systemctl --failed` once a minute (no privileges needed)
+and reports, for every failed unit, its description, **why** it failed
+(systemd's `Result`: exited with an error, crashed, timed out, gave up after
+too many restarts, a dependency failed, out of memory…), when, and how often
+systemd restarted it. The fleet page counts them in a **Failed systemd units**
+tile and on each Pi's card (hover for names); the **Units** button, or
+**Logs and restart** on a node page, opens the **Failed units** page, grouped
+by Pi.
+
+On Pis with service control (`--enable-control`), admins also get:
+
+- **Log:** `systemctl status` and the unit's journal since boot (last 60
+  lines), plus a plain-English note on what the failure reason means and
+  whether the unit can be restarted from here.
+- **Restart:** clears the unit's failed state and start limit
+  (`systemctl reset-failed`; a unit that hit `start-limit-hit` refuses a plain
+  restart), runs `systemctl restart`, then checks it is still up a few seconds
+  later. If it fails again, the error and its log are shown on the page.
+- **Clear:** `systemctl reset-failed` only. Use it for a one-off failure you
+  have already dealt with; nothing is started.
+
+The helper acts only on a unit systemd reports as failed *at that moment*, so
+this is not a general "restart anything as root" switch. Some failed units are
+never restarted from here, only cleared: per-connection instances of
+socket-activated services (e.g. a `pimon-helper@…` request that timed out),
+`.scope`/`.slice`/`.device` units, units that refuse manual start, D-Bus,
+login consoles and user session managers, and pimon's own jobs (start those
+again from their card). The page says which and why. Every restart and clear
+is in the audit log. The list is re-read right after an action, so a fixed
+unit drops off at the hub's next poll.
+
+To turn the actions off on a node: `units: {enabled: false}` in its
+`helper.yaml`. Viewing the list stays available.
 
 ### Front door: HTTPS and sign-in
 
@@ -1512,6 +1549,8 @@ dashboard hides them.
 | hub | `GET /api/nodes/{name}/deploy`, `POST …/deploy/check`, `POST …/deploy/start` | Basic + `X-Pimon-Request: 1` on `POST` |
 | agent | `GET /api/v1/os`, `POST /api/v1/os/actions/{refresh,upgrade,restart,reboot}` (`restart` takes `{"units": [...]}`) | admin token |
 | hub | `GET /api/nodes/{name}/os`, `POST …/os/actions/{refresh,upgrade,restart,reboot}` | Basic + `X-Pimon-Request: 1` on `POST` |
+| agent | `GET /api/v1/units/{unit}` (status + journal), `POST /api/v1/units/{unit}/{restart,reset}` (failed units only) | admin token |
+| hub | `GET /api/failed-units` (every node's failed units); `GET /api/nodes/{name}/units/{unit}`, `POST …/units/{unit}/{restart,reset}` | viewer for the list; **admin** for a unit's log or to act; `X-Pimon-Request: 1` to act |
 | agent | `GET /api/v1/stress`, `POST /api/v1/stress/start` (`{"areas", "hold_s", "burnin_s", "peer"}`), `POST /api/v1/stress/stop` | admin token |
 | hub | `GET /api/nodes/{name}/stress`, `POST …/stress/start`, `POST …/stress/stop` | Basic + `X-Pimon-Request: 1` on `POST` |
 | hub | `GET /api/cluster`; `POST/PUT /api/cluster/groups`, `DELETE …/groups/{group}`; `PUT /api/cluster/nodes/{name}/group`, `DELETE /api/cluster/nodes/{name}`; `POST /api/cluster/join-codes`, `DELETE …/join-codes/{id}` | Basic + `X-Pimon-Request: 1` on changes |
@@ -1612,6 +1651,9 @@ dashboard hides them.
 | `os_updates.mode` | `full-upgrade` | `full-upgrade` (Raspberry Pi OS advice) or `upgrade` (never adds/removes packages) |
 | `os_updates.allow_reboot` | `true` | Let the dashboard reboot the node |
 | `os_updates.state_dir` | `/var/lib/pimon-helper/os` | Job state, upgrade preview and log |
+| `units.enabled` | `true` | Let the dashboard read the log of, restart and clear failed systemd units |
+| `units.timeout_s` | `90` | How long `systemctl restart` of a failed unit may take |
+| `units.settle_s` | `3` | How long a restarted unit must stay up to count as fixed |
 | `stress.enabled` | `true` | Show the Stress test card |
 | `stress.temp_limit_c` | `85.0` | Stop the run at this SoC temperature |
 | `stress.hold_s` / `stress.burnin_s` | `300` / `1800` | Default hold per area and burn-in length (dashboard can change) |

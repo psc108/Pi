@@ -20,6 +20,7 @@ from pimon.catalogue import ITEM_ID_PATTERN
 from pimon.catalogue.zim import FILE_PATTERN as ZIM_FILE_PATTERN
 from pimon.catalogue.zim import PATH_PATTERN as ZIM_PATH_PATTERN
 from pimon.helper.protocol import ERROR_STATUS, HelperError
+from pimon.helper.units import UNIT_PATTERN
 
 log = logging.getLogger("pimon.agent.control")
 _bearer = HTTPBearer(auto_error=False)
@@ -41,6 +42,8 @@ class ActionRequest(BaseModel):
 
 
 OsAction = Annotated[str, Path(pattern=r"^(refresh|upgrade|restart|reboot)$")]
+UnitName = Annotated[str, Path(pattern=UNIT_PATTERN)]
+UnitAction = Annotated[str, Path(pattern=r"^(restart|reset)$")]
 
 
 class OsActionRequest(BaseModel):
@@ -815,6 +818,23 @@ def create_app(
         return FileResponse(
             path, media_type="application/vnd.tcpdump.pcap", filename=name
         )
+
+    @app.get("/api/v1/units/{unit}", dependencies=admin)
+    def unit_inspect(unit: UnitName) -> Any:
+        return call({"op": "unit_inspect", "unit": unit})
+
+    @app.post("/api/v1/units/{unit}/{action}", dependencies=admin)
+    def unit_action(unit: UnitName, action: UnitAction) -> Any:
+        log.info("unit %s: %s requested", unit, action)
+        try:
+            return call({"op": f"unit_{action}", "unit": unit})
+        finally:
+            # The failed list is otherwise up to a minute old: refresh it now
+            # so the dashboard's next poll shows the outcome, good or bad.
+            try:
+                sampler.slow_once()
+            except Exception:  # noqa: BLE001 - the action's answer matters more
+                log.exception("refreshing failed units after %s failed", action)
 
     @app.get("/api/v1/os", dependencies=admin)
     def os_status() -> Any:

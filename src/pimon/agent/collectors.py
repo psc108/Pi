@@ -21,6 +21,7 @@ import psutil
 
 from pimon.agent.hardware import collect_static_info, read_text
 from pimon.agent.vcgencmd import VcGenCmd
+from pimon.helper.units import SHOW_PROPS, parse_show, restart_refusal
 
 log = logging.getLogger(__name__)
 
@@ -130,6 +131,37 @@ def parse_proc_wireless(text: str | None) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+# Enough for the dashboard; a node with more has bigger problems than the list.
+MAX_FAILED_DETAILS = 50
+
+
+def failed_unit_details(names: list[str] | None) -> list[dict[str, Any]] | None:
+    """Why and when each failed unit failed: one `systemctl show` for them all.
+    Reading unit state needs no privilege; acting on it goes via the helper."""
+    if not names:
+        return [] if names is not None else None
+    out = _run(
+        [
+            "systemctl",
+            "show",
+            "--timestamp=unix",
+            "--property=" + ",".join(SHOW_PROPS),
+            "--",
+            *names[:MAX_FAILED_DETAILS],
+        ]
+    )
+    if out is None:
+        return None
+    keep = ("unit", "description", "active_state", "sub_state", "result", "type",
+            "n_restarts", "failed_at")  # fmt: skip
+    # The helper refuses these anyway; saying so up front lets the dashboard
+    # offer only "Clear" for them.
+    return [
+        {**{k: u[k] for k in keep}, "restart_refusal": restart_refusal(u["unit"], u)}
+        for u in parse_show(out)
+    ]
 
 
 class Sampler:
@@ -244,12 +276,14 @@ class Sampler:
         failed = _run(
             ["systemctl", "list-units", "--state=failed", "--no-legend", "--plain"]
         )
+        names = (
+            [line.split()[0] for line in failed.splitlines() if line.strip()]
+            if failed is not None
+            else None
+        )
         slow = {
-            "failed_units": (
-                [line.split()[0] for line in failed.splitlines() if line.strip()]
-                if failed is not None
-                else None
-            ),
+            "failed_units": names,
+            "failed_unit_details": failed_unit_details(names),
             "reboot_required": Path("/var/run/reboot-required").exists(),
             "users": [
                 {

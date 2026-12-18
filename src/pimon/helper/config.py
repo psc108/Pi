@@ -378,6 +378,19 @@ class RouterConfig(BaseModel):
         return v
 
 
+class UnitsConfig(BaseModel):
+    """Failed systemd units ("Failed units" page): inspect, restart, clear.
+    Only units systemd reports as failed at the time are ever acted on."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    # How long `systemctl restart` may take, and how long the unit must then
+    # stay up before the restart counts as a success.
+    timeout_s: float = Field(default=90.0, ge=5.0, le=240.0)
+    settle_s: float = Field(default=3.0, ge=0.0, le=30.0)
+
+
 class HelperConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -398,6 +411,7 @@ class HelperConfig(BaseModel):
     router: RouterConfig = Field(default_factory=RouterConfig)
     catalogue: CatalogueConfig = Field(default_factory=CatalogueConfig)
     kiwix: KiwixConfig = Field(default_factory=KiwixConfig)
+    units: UnitsConfig = Field(default_factory=UnitsConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

@@ -13,6 +13,7 @@ import contextlib
 import logging
 import time
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
@@ -29,6 +30,7 @@ from pimon.catalogue import (
 from pimon.catalogue.zim import FILE_PATTERN as ZIM_FILE_PATTERN
 from pimon.catalogue.zim import PATH_PATTERN as ZIM_PATH_PATTERN
 from pimon.common import ConfigError, read_secret
+from pimon.helper.units import UNIT_PATTERN
 from pimon.hub.config import HubConfig
 from pimon.hub.kiwix import KiwixLibrary
 from pimon.hub.poller import NodeState, Poller
@@ -45,6 +47,8 @@ ServiceName = Annotated[str, Path(pattern=NAME_PATTERN)]
 FileId = Annotated[str, Path(pattern=NAME_PATTERN)]
 Action = Annotated[str, Path(pattern=r"^[a-z_]{1,32}$")]
 OsAction = Annotated[str, Path(pattern=r"^(refresh|upgrade|restart|reboot)$")]
+UnitName = Annotated[str, Path(pattern=UNIT_PATTERN)]
+UnitAction = Annotated[str, Path(pattern=r"^(restart|reset)$")]
 
 
 class StressBody(BaseModel):
@@ -1277,6 +1281,31 @@ def create_router(
             "POST",
             f"/os/actions/{action}",
             payload,
+        )
+
+    # Failed systemd units. The unit name can hold "@" and "\\" (escaped
+    # paths), so it is re-quoted for the agent's URL.
+
+    @router.get("/nodes/{name}/units/{unit}")
+    async def unit_inspect(name: str, unit: UnitName) -> Any:
+        return await control.call(
+            control.node(name), "GET", f"/units/{quote(unit, safe='@:')}"
+        )
+
+    @router.post("/nodes/{name}/units/{unit}/{action}", dependencies=mutating)
+    async def unit_action(
+        request: Request, name: str, unit: UnitName, action: UnitAction
+    ) -> Any:
+        state = control.node(name)
+        return await audited(
+            request,
+            name,
+            "units",
+            f"{'restart' if action == 'restart' else 'clear'} {unit}"[:200],
+            state,
+            "POST",
+            f"/units/{quote(unit, safe='@:')}/{action}",
+            None,
         )
 
     @router.get("/audit")

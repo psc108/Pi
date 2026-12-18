@@ -160,6 +160,7 @@ function route() {
   const pm = hash.match(/^#\/node\/([^/]+)\/capture$/);
   const rm = hash.match(/^#\/node\/([^/]+)\/router$/);
   const cm = hash === "#/cluster";
+  const ufm = hash.match(/^#\/units(?:\/([^/]+))?$/);
   const mpm = hash.match(/^#\/map(?:\/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(\d+(?:\.\d+)?))?$/);
   const mpo = hash.match(/^#\/map\/on\/([^/]+)\/(maps_[A-Za-z0-9._-]+)$/);
   const im = hash.match(/^#\/catalogue\/([a-z0-9-]+)$/);
@@ -178,6 +179,7 @@ function route() {
           : hash === "#/catalogue" ? { kind: "catalogue" }
           : im ? { kind: "catalogue-item", name: im[1] }
           : cm ? { kind: "cluster" }
+          : ufm ? { kind: "units", name: ufm[1] ? decodeURIComponent(ufm[1]) : null }
           : mpm ? { kind: "map", at: mpm[1] ? { lat: Number(mpm[1]), lon: Number(mpm[2]), zoom: Number(mpm[3]) } : null }
           : mpo ? { kind: "map", at: null, open: `${decodeURIComponent(mpo[1])}|${mpo[2]}` }
       : m ? { kind: "node", name: decodeURIComponent(m[1]) } : { kind: "fleet" };
@@ -208,6 +210,7 @@ async function tick() {
     else if (current.kind === "router") await renderRouterPage(current.name);
     else if (current.kind === "images") await renderImagesPage();
     else if (current.kind === "cluster") await renderClusterPage();
+    else if (current.kind === "units") await renderUnitsPage(current.name);
     else if (current.kind === "catalogue") await renderCataloguePage();
     else if (current.kind === "catalogue-item") await renderCatalogueItem(current.name);
     else if (current.kind === "map") await renderMapPage();
@@ -237,7 +240,10 @@ function nodeBadges(n) {
   const th = n.throttled;
   if (th?.active) out.push(badge("critical", "Throttling now"));
   else if (th?.occurred) out.push(badge("warning", "Throttled since boot"));
-  if (n.failed_units > 0) out.push(badge("serious", `${n.failed_units} failed unit${n.failed_units > 1 ? "s" : ""}`));
+  if (n.failed_units > 0) {
+    const names = (n.failed_unit_names || []).join(", ");
+    out.push(`<span title="${esc(names)}">${badge("serious", `${n.failed_units} failed unit${n.failed_units > 1 ? "s" : ""}`)}</span>`);
+  }
   if (n.reboot_required) out.push(badge("warning", "Reboot required"));
   if (n.updates > 0) out.push(`<span class="badge">${n.updates} update${n.updates > 1 ? "s" : ""}</span>`);
   return out.join("");
@@ -251,11 +257,13 @@ async function renderFleet() {
   const online = nodes.filter((n) => n.online).length;
   const alerts = nodes.filter((n) => n.throttled?.active || tempStatus(n.soc_c) === "critical" || n.failed_units > 0).length;
   const updates = nodes.reduce((a, n) => a + (n.updates || 0), 0);
+  const failedUnits = nodes.reduce((a, n) => a + (n.failed_units || 0), 0);
 
   const tiles = `<div class="fleet-stats">
     <div class="stat-tile"><div class="value">${online}/${nodes.length}</div><div class="label">Nodes online</div></div>
     <div class="stat-tile"><div class="value">${alerts}</div><div class="label">Nodes needing attention</div></div>
     <div class="stat-tile"><div class="value">${updates}</div><div class="label">Pending package updates</div></div>
+    <a class="stat-tile${failedUnits ? " tile-warn" : ""}" href="#/units"><div class="value">${failedUnits}</div><div class="label">Failed systemd units</div></a>
   </div>`;
 
   if (!nodes.length) {
@@ -291,6 +299,223 @@ async function renderFleet() {
       ${members.length ? `<div class="grid">${members.map(card).join("")}</div>` : `<div class="muted">No Pis in this group yet. <a href="#/cluster">Assign some</a>.</div>`}`;
   });
   view.innerHTML = tiles + sections.join("");
+}
+
+// ---------------------------------------------------------------- failed units
+//
+// Every failed systemd unit across the fleet, from each agent's once-a-minute
+// check. Rendered from `uf` state and only written to the page when the HTML
+// changes, so the poll never closes an open log or a pending confirmation.
+
+const uf = {
+  filter: null, data: null, html: "", wired: false,
+  open: new Map(), // key -> { loading, data, err }
+  busy: new Set(), // keys with an action in flight
+  done: new Map(), // key -> time an action succeeded (row waits for the next check)
+  confirm: null, // { key, action }
+  results: [], // newest first: { kind, msg, extra }
+};
+const ufKey = (node, unit) => `${node}|${unit}`;
+
+// systemd's Result= for a failed unit, in words, with what to do about it.
+const UNIT_RESULT = {
+  "exit-code": ["Exited with an error", "The program stopped with a non-zero exit status. The log shows why."],
+  signal: ["Killed by a signal", "Something killed the process (or it crashed with a signal)."],
+  "core-dump": ["Crashed", "The process crashed and dumped core. Restarting may work, but it will likely happen again."],
+  timeout: ["Timed out", "It did not start or stop within its time limit: often a slow disk, network or dependency."],
+  "start-limit-hit": ["Gave up restarting", "It failed too many times in a row and systemd stopped retrying. Restart clears that limit first."],
+  resources: ["Could not be set up", "systemd could not prepare it: a missing file, directory, user or mount. Fix that first, then restart."],
+  watchdog: ["Watchdog timeout", "It stopped answering its watchdog, so systemd killed it."],
+  "oom-kill": ["Out of memory", "The kernel killed it for using too much memory."],
+  dependency: ["A dependency failed", "A unit it needs failed first. Fix that one, then restart this."],
+  protocol: ["Start protocol error", "It did not tell systemd it was ready in the way its unit file says it would."],
+  "exec-condition": ["Pre-check failed", "Its ExecCondition= check refused to let it start."],
+};
+const unitResult = (r) => UNIT_RESULT[r] || [r ? r : "Failed", ""];
+
+async function renderUnitsPage(filter) {
+  setCrumbs(`<a href="#/">Fleet</a> / ${filter ? `<a href="#/units">Failed units</a> / ${esc(filter)}` : "Failed units"}`);
+  if (uf.filter !== filter || !$("#uf-root")) {
+    Object.assign(uf, { filter, data: null, html: "", wired: false, confirm: null, results: [] });
+    uf.open.clear(); uf.busy.clear(); uf.done.clear();
+    view.innerHTML = `<div id="uf-root"></div>`;
+  }
+  uf.data = await api("/api/failed-units");
+  pollInterval = 5000;
+  drawUnitsPage();
+}
+
+function drawUnitsPage() {
+  const root = $("#uf-root");
+  if (!root || !uf.data) return;
+  const now = Date.now();
+  for (const [k, t] of uf.done) if (now - t > 90000) uf.done.delete(k);
+  const nodes = uf.data.nodes.filter((n) => !uf.filter || n.node === uf.filter);
+  const failing = nodes.filter((n) => n.units?.length);
+  const total = failing.reduce((a, n) => a + n.units.length, 0);
+  const unknown = nodes.filter((n) => n.units == null);
+  const healthy = nodes.filter((n) => n.units && !n.units.length);
+
+  let html = `<div class="detail-head"><h1>Failed units</h1>
+    ${total ? badge("serious", `${plural(total, "unit")} on ${plural(failing.length, "Pi")}`) : badge("good", "None failed")}
+    <span class="spacer"></span><span class="muted">Each Pi checks once a minute, and again straight after an action here.</span></div>`;
+  if (uf.results.length) {
+    html += `<div class="uf-results">${uf.results.map((r, i) => ufResult(r, i)).join("")}</div>`;
+  }
+  if (!nodes.length) html += `<div class="panel empty">${uf.filter ? `No Pi called ${esc(uf.filter)}.` : "No nodes yet."}</div>`;
+
+  for (const n of failing) {
+    const canAct = n.control && isAdmin();
+    const head = `<h3 class="fleet-group"><a href="#/node/${enc(n.node)}">${esc(n.node)}</a>
+      ${n.online ? "" : badge("offline", `Offline · last seen ${fmtAgo(n.last_seen)}`)}
+      <span class="muted">· ${plural(n.units.length, "failed unit")}</span></h3>`;
+    const note = !n.control ? `<div class="muted uf-note">Service control is not enabled on this Pi, so units can only be viewed here (<span class="mono">install.sh --role agent --enable-control</span> and <span class="mono">admin_token_file</span> in hub.yaml).</div>`
+      : !isAdmin() ? `<div class="muted uf-note">Restarting units needs the admin role.</div>` : "";
+    const rows = n.units.map((u) => ufRow(n, u, canAct)).join("");
+    html += `<section class="panel wide uf-node">${head}${note}<div class="table-scroll"><table class="uf-table">
+      <thead><tr><th>Unit</th><th>Why</th><th>Failed at</th><th class="num">Restarts</th><th></th></tr></thead>
+      <tbody>${rows}</tbody></table></div></section>`;
+  }
+  if (unknown.length) {
+    html += `<div class="warn-box uf-unknown">${badge("warning", "Unknown")} Could not read units from ${unknown.map((n) =>
+      `<a href="#/node/${enc(n.node)}">${esc(n.node)}</a>${n.online ? "" : " (offline)"}`).join(", ")}.</div>`;
+  }
+  if (healthy.length) {
+    html += `<div class="muted uf-healthy">${badge("good", "No failed units")} ${healthy.map((n) => `<a href="#/node/${enc(n.node)}">${esc(n.node)}</a>`).join(", ")}</div>`;
+  }
+
+  if (html === uf.html) return;
+  // Keep the scroll position of any log the user is reading.
+  const scrolls = [...root.querySelectorAll("pre[data-scroll]")].map((p) => [p.dataset.scroll, p.scrollTop]);
+  uf.html = html;
+  root.innerHTML = html;
+  for (const [k, top] of scrolls) {
+    const p = root.querySelector(`pre[data-scroll="${CSS.escape(k)}"]`);
+    if (p) p.scrollTop = top;
+  }
+  if (!uf.wired) { uf.wired = true; root.addEventListener("click", onUnitsClick); }
+}
+
+function ufRow(n, u, canAct) {
+  const key = ufKey(n.node, u.unit);
+  const [why, hint] = unitResult(u.result);
+  const busy = uf.busy.has(key);
+  const open = uf.open.get(key);
+  const done = uf.done.has(key);
+  const a = (act, label, cls = "") =>
+    `<button type="button" class="btn small ${cls}" data-uf="${act}" data-node="${esc(n.node)}" data-unit="${esc(u.unit)}"${busy || done ? " disabled" : ""}>${label}</button>`;
+  const actions = done ? `<span class="muted">Done; waiting for the next check…</span>`
+    : busy ? `<span class="muted">Working…</span>`
+      : [n.control && isAdmin() ? a("logs", open ? "Hide log" : "Log") : "",
+        canAct && !u.restart_refusal ? a("restart", "Restart…", "primary") : "",
+        canAct ? a("reset", "Clear…") : ""].join(" ");
+  let html = `<tr class="${open ? "uf-open" : ""}">
+    <td><b class="mono">${esc(u.unit)}</b>${u.description && u.description !== u.unit ? `<div class="muted">${esc(u.description)}</div>` : ""}</td>
+    <td>${badge("serious", why)}${u.sub_state && u.sub_state !== "failed" ? ` <span class="muted mono">${esc(u.sub_state)}</span>` : ""}</td>
+    <td>${u.failed_at ? esc(fmtTime(u.failed_at)) : dash}</td>
+    <td class="num">${isNum(u.n_restarts) ? u.n_restarts : dash}</td>
+    <td class="uf-actions">${actions}${canAct && u.restart_refusal && !busy && !done ? `<div class="muted uf-why">Not restarted here: ${esc(u.restart_refusal)}</div>` : ""}</td></tr>`;
+  if (uf.confirm?.key === key) html += `<tr class="uf-sub"><td colspan="5">${ufConfirm(n.node, u)}</td></tr>`;
+  if (open) {
+    let body;
+    if (open.loading) body = `<div class="muted">Loading status and log…</div>`;
+    else if (open.err) body = `<div class="error-box">${esc(open.err)}</div>`;
+    else {
+      const d = open.data;
+      body = (hint ? `<div class="muted uf-hint">${esc(hint)}</div>` : "") +
+        (d.restart_refusal ? `<div class="warn-box uf-hint">${badge("warning", "No restart")} Not restarted from here: ${esc(d.restart_refusal)}.</div>` : "") +
+        (d.status.fragment_path ? `<div class="muted">Unit file <span class="mono">${esc(d.status.fragment_path)}</span></div>` : "") +
+        (d.status_text ? `<pre class="mono out" data-scroll="${esc(key)}|s">${esc(d.status_text)}</pre>` : "") +
+        `<div class="muted uf-loghead">Log since boot (last 60 lines)</div>
+        <pre class="mono out uf-log" data-scroll="${esc(key)}|j">${esc(d.journal || "No journal entries for this unit since boot.")}</pre>`;
+    }
+    html += `<tr class="uf-sub"><td colspan="5">${body}</td></tr>`;
+  }
+  return html;
+}
+
+function ufConfirm(node, u) {
+  const restart = uf.confirm.action === "restart";
+  const title = restart ? `Restart ${u.unit} on ${node}?` : `Clear the failure of ${u.unit} on ${node}?`;
+  const body = restart
+    ? `Clears its failed state and start limit, runs <span class="mono">systemctl restart</span>, then checks it is still up a few seconds later. If it fails again, the log is shown here.`
+    : `Runs <span class="mono">systemctl reset-failed</span>: it stops being listed as failed, but nothing is started. Use it for a one-off failure you have already dealt with.`;
+  return `<div class="confirm-bar" role="alertdialog">
+    <div class="confirm-text"><b>${esc(title)}</b><div class="muted">${body}</div></div>
+    <div class="confirm-btns"><button type="button" class="btn primary go" data-uf="go">${restart ? "Restart" : "Clear"}</button>
+    <button type="button" class="btn cancel" data-uf="cancel">Cancel</button></div></div>`;
+}
+
+function ufResult(r, i) {
+  const cls = { good: "ok-box", critical: "error-box", warning: "warn-box" }[r.kind];
+  const label = { good: "Done", critical: "Failed", warning: "Note" }[r.kind];
+  const blocks = [];
+  if (r.extra?.output) blocks.push(["Output", r.extra.output]);
+  if (r.extra?.journal) blocks.push(["Log", r.extra.journal]);
+  return `<div class="${cls}">${badge(r.kind, label)} <span class="msg">${esc(r.msg)}</span>
+    <button type="button" class="btn small uf-dismiss" data-uf="dismiss" data-i="${i}" aria-label="Dismiss">✕</button>
+    ${blocks.map(([l, t]) => `<details open><summary>${esc(l)}</summary><pre class="mono out">${esc(t)}</pre></details>`).join("")}</div>`;
+}
+
+function onUnitsClick(ev) {
+  const btn = ev.target.closest("[data-uf]");
+  if (!btn) return;
+  const act = btn.dataset.uf;
+  if (act === "dismiss") { uf.results.splice(Number(btn.dataset.i), 1); drawUnitsPage(); return; }
+  if (act === "cancel") { uf.confirm = null; drawUnitsPage(); return; }
+  if (act === "go") {
+    const { key, action } = uf.confirm;
+    uf.confirm = null;
+    const [node, unit] = [key.slice(0, key.indexOf("|")), key.slice(key.indexOf("|") + 1)];
+    unitAction(node, unit, action);
+    return;
+  }
+  const { node, unit } = btn.dataset;
+  const key = ufKey(node, unit);
+  if (act === "logs") {
+    if (uf.open.has(key)) uf.open.delete(key); else loadUnitLog(node, unit);
+    drawUnitsPage();
+  } else if (act === "restart" || act === "reset") {
+    uf.confirm = { key, action: act };
+    drawUnitsPage();
+    $("#uf-root .confirm-bar .go")?.focus();
+  }
+}
+
+async function loadUnitLog(node, unit) {
+  const key = ufKey(node, unit);
+  const entry = { loading: true };
+  uf.open.set(key, entry);
+  try {
+    entry.data = await apiGet(`/api/nodes/${enc(node)}/units/${enc(unit)}`);
+  } catch (err) {
+    entry.err = err.message;
+  }
+  entry.loading = false;
+  if (uf.open.get(key) === entry) drawUnitsPage();
+}
+
+async function unitAction(node, unit, action) {
+  const key = ufKey(node, unit);
+  uf.busy.add(key);
+  drawUnitsPage();
+  const verb = action === "restart" ? "Restarted" : "Cleared";
+  try {
+    const res = await apiSend("POST", `/api/nodes/${enc(node)}/units/${enc(unit)}/${action}`);
+    const st = res.status;
+    const state = st ? `${st.active_state}${st.sub_state && st.sub_state !== st.active_state ? ` (${st.sub_state})` : ""}` : "unloaded";
+    uf.results.unshift({ kind: "good", msg: `${verb} ${unit} on ${node}: now ${state}.` });
+    uf.done.set(key, Date.now());
+    uf.open.delete(key);
+  } catch (err) {
+    const d = err.detail && typeof err.detail === "object" ? err.detail : {};
+    uf.results.unshift({ kind: "critical", msg: `${action === "restart" ? "Restart" : "Clear"} of ${unit} on ${node}: ${err.message}`, extra: d });
+  }
+  uf.results.splice(10);
+  uf.busy.delete(key);
+  // Fetch the list again now: the agent re-checked its units after the action.
+  clearTimeout(pollTimer);
+  tick();
 }
 
 // ---------------------------------------------------------------- charts
@@ -531,10 +756,10 @@ async function renderNode(name) {
     $("#node-panels").innerHTML = panel("No data yet", `<div class="muted">The hub has not received a sample from this node.</div>`, true);
     return;
   }
-  $("#node-panels").innerHTML = nodePanels(info || {}, m);
+  $("#node-panels").innerHTML = nodePanels(info || {}, m, name);
 }
 
-function nodePanels(info, m) {
+function nodePanels(info, m, nodeName) {
   const parts = [];
   const rev = info.revision || {};
   const cpu = m.cpu || {};
@@ -625,7 +850,9 @@ function nodePanels(info, m) {
 
   const failed = sys.failed_units;
   parts.push(panel("System health", kv([
-    ["Failed systemd units", failed == null ? dash : failed.length ? failed.map((u) => badge("serious", u)).join(" ") : badge("good", "None")],
+    ["Failed systemd units", failed == null ? dash : failed.length
+      ? failed.map((u) => badge("serious", u)).join(" ") + ` <a href="#/units/${enc(nodeName)}">Logs and restart</a>`
+      : badge("good", "None")],
     ["Reboot required", sys.reboot_required ? badge("warning", "Yes") : badge("good", "No")],
     ["Logged-in users", (sys.users || []).map((u) => `${esc(u.name)}${u.host ? ` (${esc(u.host)})` : ""}`).join(", ") || "None"],
     ["Processes", `${m.processes?.total ?? dash} (${Object.entries(m.processes?.by_status || {}).map(([k, v]) => `${esc(k)} ${v}`).join(", ")})`],

@@ -43,6 +43,14 @@ services:
 #   mode: full-upgrade      # or "upgrade" (never adds or removes packages)
 #   allow_reboot: true
 
+# Failed systemd units ("Failed units" page): read a failed unit's log,
+# restart it or clear its failed state. Only units that are failed at the
+# time are ever acted on. On by default.
+# units:
+#   enabled: true
+#   timeout_s: 90           # how long systemctl restart may take
+#   settle_s: 3             # how long it must then stay up
+
 # Stress test ("Stress test" card). On by default.
 # stress:
 #   temp_limit_c: 85.0      # stop the run here (the Pi's rated maximum)

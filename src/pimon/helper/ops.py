@@ -27,6 +27,7 @@ from pimon.helper.osupdate import OsUpdater
 from pimon.helper.protocol import HelperError
 from pimon.helper.router import RouterController
 from pimon.helper.stress import StressTester
+from pimon.helper.units import UnitsController
 from pimon.helper.wifi import Wifi
 from pimon.helper.wtools import WToolsController
 
@@ -149,6 +150,7 @@ class Helper:
         router: RouterController | None = None,
         catalogue: CatalogueController | None = None,
         kiwix: KiwixController | None = None,
+        units: UnitsController | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -206,6 +208,9 @@ class Helper:
                 cfg.kiwix, runner, self.catalogue.kiwix_library_dir, config_path
             )
         self.kiwix = kiwix
+        if units is None and cfg.units.enabled:
+            units = UnitsController(cfg.units, runner, sleep)
+        self.units = units
 
     # ------------------------------------------------------------ dispatch
 
@@ -226,6 +231,9 @@ class Helper:
                 "os_status": self._op_os_status,
                 "os_start": self._op_os_start,
                 "os_reboot": self._op_os_reboot,
+                "unit_inspect": self._op_unit_inspect,
+                "unit_restart": self._op_unit_restart,
+                "unit_reset": self._op_unit_reset,
                 "stress_status": self._op_stress_status,
                 "stress_start": self._op_stress_start,
                 "stress_stop": self._op_stress_stop,
@@ -633,6 +641,28 @@ class Helper:
         updater = self._os()
         with self._lock():
             return updater.reboot()
+
+    # ------------------------------------------------------------ failed units
+
+    def _units(self) -> UnitsController:
+        if self.units is None:
+            raise HelperError(
+                "forbidden", "failed-unit control is disabled in helper.yaml"
+            )
+        return self.units
+
+    def _op_unit_inspect(self, request: dict[str, Any]) -> dict[str, Any]:
+        return self._units().inspect(request.get("unit"))
+
+    def _op_unit_restart(self, request: dict[str, Any]) -> dict[str, Any]:
+        units = self._units()
+        with self._lock():
+            return units.restart(request.get("unit"))
+
+    def _op_unit_reset(self, request: dict[str, Any]) -> dict[str, Any]:
+        units = self._units()
+        with self._lock():
+            return units.reset(request.get("unit"))
 
     # ------------------------------------------------------------ stress test
 
