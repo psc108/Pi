@@ -582,7 +582,8 @@ tr.rtr-blocked td { background: color-mix(in srgb, var(--g-deauth, #ef4444) 10%,
 .mp-goto { display: flex; gap: 6px; flex: 1 1 360px; }
 .mp-goto input { flex: 1; min-width: 0; }
 .mp-bar label.wf-inline { display: flex; align-items: center; gap: 6px; }
-.mp-results:empty { display: none; }
+.mp-results:empty, .mp-pcbar:empty { display: none; }
+.mp-pcbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 13px; }
 .mp-places { display: flex; flex-wrap: wrap; gap: 6px; }
 .mp-wrap {
   position: relative; height: calc(100vh - 190px); min-height: 420px;

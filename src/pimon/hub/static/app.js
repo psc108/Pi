@@ -6685,10 +6685,13 @@ const Geo = (() => {
   }
 
   // GPS (WGS84) to OS easting/northing, or null outside Great Britain's grid.
+  function toGridAny(lat, lon) {
+    const [la, lo] = fromCartesian(helmert(toCartesian(lat, lon, WGS84), TO_OSGB, 1), AIRY);
+    return project(la, lo);
+  }
   function toGrid(lat, lon) {
     if (lat < 49 || lat > 61.5 || lon < -9 || lon > 2.5) return null;
-    const [la, lo] = fromCartesian(helmert(toCartesian(lat, lon, WGS84), TO_OSGB, 1), AIRY);
-    const [E, N] = project(la, lo);
+    const [E, N] = toGridAny(lat, lon);
     return E >= 0 && E < 700000 && N >= 0 && N < 1300000 ? [E, N] : null;
   }
   function fromGrid(E, N) {
@@ -6786,7 +6789,7 @@ const Geo = (() => {
     return (Math.atan2(y, x) / RAD + 360) % 360;
   }
 
-  return { toGrid, fromGrid, gridRef, parseGridRef, toDms, toDecimal, parse, distance, bearing, project, unproject };
+  return { toGrid, toGridAny, fromGrid, gridRef, parseGridRef, toDms, toDecimal, parse, distance, bearing, project, unproject };
 })();
 
 // ---------------------------------------------------------------- map page
@@ -6869,7 +6872,9 @@ function ensureMapLayout() {
         <button type="submit" class="btn">Go</button>
       </form>
       <label class="wf-inline"><input type="checkbox" class="mp-grid"> Grid lines</label>
+      <label class="wf-inline" title="Great Britain's postcodes, from Ordnance Survey's Code-Point Open"><input type="checkbox" class="mp-pc"> Postcodes</label>
     </div>
+    <div class="mp-pcbar" role="status" aria-live="polite"></div>
     <div class="mp-results" role="status" aria-live="polite"></div>
     <div class="mp-wrap">
       <div class="mp-canvas"></div>
@@ -6891,6 +6896,12 @@ function ensureMapLayout() {
     if (m) mapOpen(m, null);
   });
   $(".mp-goto").addEventListener("submit", (ev) => { ev.preventDefault(); mapGoto($(".mp-q").value); });
+  $(".mp-pc").addEventListener("change", (ev) => {
+    mp.pcOn = ev.target.checked;
+    localStorage.setItem("pimon.map.postcodes", mp.pcOn ? "1" : "");
+    mapPostcodeBar();
+    mapLoadPostcodes();
+  });
   $(".mp-grid").addEventListener("change", (ev) => {
     mp.grid = ev.target.checked;
     localStorage.setItem("pimon.map.grid", mp.grid ? "1" : "");
@@ -6917,6 +6928,9 @@ async function buildMapPage() {
   $(".mp-pick").innerHTML = mp.maps.map((m) => `<option value="${esc(mapKey(m))}">${esc(m.title)} · ${esc(m.node)}${m.date ? ` · ${esc(m.date.slice(0, 7))}` : ""}</option>`).join("");
   mp.grid = localStorage.getItem("pimon.map.grid") === "1";
   $(".mp-grid").checked = mp.grid;
+  mp.pcOn = localStorage.getItem("pimon.map.postcodes") === "1";
+  $(".mp-pc").checked = mp.pcOn;
+  mapPostcodeStatus();
   status.textContent = "Loading the map…";
   try {
     mp.lib = mp.lib || await import("./vendor/maplibre/maplibre-gl.mjs");
@@ -7014,6 +7028,7 @@ async function mapOpen(m, at) {
     mapShowStatus(null);
     mapDrawGrid();
     mapSaveView();
+    mapLoadPostcodes();
   });
   map.on("movestart", mapHideMenu);
   map.on("click", mapOnClick);
@@ -7057,11 +7072,14 @@ function mapAddOverlays() {
   add("mp-grid", MP_EMPTY);
   add("mp-measure", MP_EMPTY);
   add("mp-markers", MP_EMPTY);
+  if (!map.getSource("mp-postcodes")) map.addSource("mp-postcodes", { type: "geojson", data: MP_EMPTY, attribution: MP_PC_ATTR });
   add("mp-pin", MP_EMPTY);
   map.addLayer({ id: "mp-grid-lines", type: "line", source: "mp-grid", paint: { "line-color": "#d02670", "line-width": 1, "line-opacity": 0.6, "line-dasharray": [4, 3] } });
   map.addLayer({ id: "mp-grid-labels", type: "symbol", source: "mp-grid", layout: { "symbol-placement": "line", "text-field": ["get", "label"], "text-font": ["Noto Sans Regular"], "text-size": 11, "symbol-spacing": 400 }, paint: { "text-color": dark ? "#ff7eb6" : "#d02670", "text-halo-color": halo, "text-halo-width": 1.5 } });
   map.addLayer({ id: "mp-measure-line", type: "line", source: "mp-measure", filter: ["==", ["geometry-type"], "LineString"], paint: { "line-color": "#f47230", "line-width": 3 } });
   map.addLayer({ id: "mp-measure-points", type: "circle", source: "mp-measure", filter: ["==", ["geometry-type"], "Point"], paint: { "circle-radius": 4, "circle-color": "#ffffff", "circle-stroke-color": "#f47230", "circle-stroke-width": 2 } });
+  map.addLayer({ id: "mp-pc-dots", type: "circle", source: "mp-postcodes", filter: ["==", ["get", "level"], "unit"], paint: { "circle-radius": 3, "circle-color": dark ? "#e8a33d" : "#a2560f", "circle-stroke-color": halo, "circle-stroke-width": 1 } });
+  map.addLayer({ id: "mp-pc-labels", type: "symbol", source: "mp-postcodes", layout: { "text-field": ["get", "label"], "text-font": font, "text-size": ["match", ["get", "level"], "area", 16, "district", 13, "sector", 12, 11], "text-offset": ["match", ["get", "level"], "unit", ["literal", [0, 0.8]], ["literal", [0, 0]]], "text-anchor": ["match", ["get", "level"], "unit", "top", "center"], "text-padding": 1 }, paint: { "text-color": dark ? "#f2c27b" : "#8a4300", "text-halo-color": halo, "text-halo-width": 1.6 } });
   map.addLayer({ id: "mp-markers", type: "circle", source: "mp-markers", paint: { "circle-radius": 7, "circle-color": "#257de0", "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 } });
   map.addLayer({ id: "mp-marker-labels", type: "symbol", source: "mp-markers", layout: { "text-field": ["get", "label"], "text-font": font, "text-size": 12, "text-offset": [0, 1.2], "text-anchor": "top", "text-optional": true }, paint: { "text-color": dark ? "#9cc3f5" : "#1d4f91", "text-halo-color": halo, "text-halo-width": 1.5 } });
   map.addLayer({ id: "mp-pin", type: "circle", source: "mp-pin", paint: { "circle-radius": 8, "circle-color": "#dc3c3d", "circle-stroke-color": "#ffffff", "circle-stroke-width": 3 } });
@@ -7069,6 +7087,7 @@ function mapAddOverlays() {
   mapDrawPin();
   mapDrawMeasure();
   mapDrawGrid();
+  mapDrawPostcodes();
   $(".mp-status").textContent = "";
   mapShowStatus(null);
 }
@@ -7207,7 +7226,7 @@ function mapShowDetails(lat, lon, point, title = null) {
     ? `<ul class="mp-feats">${feats.map((f) => `<li><span class="mp-kind">${esc(MP_LAYERS[f.layer])}${f.what ? ` · ${esc(f.what)}` : ""}</span>
         ${f.name ? `<b>${esc(f.name)}</b>` : ""}${f.extra.length ? ` <span class="muted">${esc(f.extra.join(" · "))}</span>` : ""}</li>`).join("")}</ul>`
     : `<p class="muted">Nothing named right here${mp.map.getZoom() < 13 ? "; zoom in for streets and buildings" : ""}.</p>`;
-  const p = mapPanel(`<h4>${esc(title || "This point")}</h4>${coordTable(lat, lon)}
+  const p = mapPanel(`<h4>${esc(title || "This point")}</h4>${coordTable(lat, lon)}<div class="mp-pcnear"></div>
     <h4>What's here</h4>${list}
     <div class="mp-actions">
       ${canMark() ? `<button type="button" class="btn" data-act="mark">Add marker…</button>` : ""}
@@ -7216,6 +7235,13 @@ function mapShowDetails(lat, lon, point, title = null) {
     <div class="mp-form"></div>`);
   p.querySelector("[data-act=measure]").addEventListener("click", () => mapStartMeasure(lat, lon));
   p.querySelector("[data-act=mark]")?.addEventListener("click", () => mapMarkerForm(lat, lon));
+  mapNearestPostcode(lat, lon).then((near) => {
+    const slot = p.querySelector(".mp-pcnear");
+    if (!near || !slot || mp.pin?.lat !== lat || mp.pin?.lon !== lon) return;
+    slot.innerHTML = `<dl class="mp-coords"><dt>Postcode</dt><dd><span><b class="mono">${esc(near.label)}</b>
+      <span class="muted">${near.metres < 15 ? "here" : `nearest, ${esc(fmtDistance(near.metres))} away`}</span></span>
+      <button type="button" class="btn mini" data-mp-copy="${esc(near.label)}" title="Copy">Copy</button></dd></dl>`;
+  });
 }
 
 function mapMarkerForm(lat, lon) {
@@ -7281,6 +7307,7 @@ function mapShowMenu(e) {
     ["here", "What's here?"],
     ["copy", `Copy ${Geo.toDecimal(lat, lng)}`],
     ...(grid ? [["copygrid", `Copy ${Geo.gridRef(...grid)}`]] : []),
+    ...(grid && mp.pcStatus?.loaded ? [["copypc", "Copy nearest postcode…"]] : []),
     ["measure", mp.measure?.active ? "Add measuring point" : "Measure distance from here"],
     ...(canMark() ? [["mark", "Add a marker here…"]] : []),
     ["centre", "Centre the map here"],
@@ -7293,6 +7320,18 @@ function mapShowMenu(e) {
   menu.style.left = `${Math.max(0, x)}px`;
   menu.style.top = `${Math.max(0, y)}px`;
   menu.querySelector("button").focus();
+  // Look the postcode up now, so the copy happens within the click.
+  menu.dataset.pc = "";
+  const pcItem = menu.querySelector("[data-k=copypc]");
+  if (pcItem) {
+    pcItem.disabled = true;
+    mapNearestPostcode(lat, lng).then((near) => {
+      if (!near) { pcItem.textContent = "No postcode nearby"; return; }
+      menu.dataset.pc = near.label;
+      pcItem.textContent = `Copy ${near.label}${near.metres < 15 ? "" : ` (nearest, ${fmtDistance(near.metres)})`}`;
+      pcItem.disabled = false;
+    });
+  }
   menu.onclick = (ev) => {
     const k = ev.target.closest("button")?.dataset.k;
     if (!k) return;
@@ -7300,6 +7339,7 @@ function mapShowMenu(e) {
     if (k === "here") mapShowDetails(lat, lng, e.point);
     else if (k === "copy") copyText(Geo.toDecimal(lat, lng));
     else if (k === "copygrid") copyText(Geo.gridRef(...grid));
+    else if (k === "copypc") copyText(menu.dataset.pc || "");
     else if (k === "measure") (mp.measure?.active ? mapAddMeasurePoint(e.lngLat) : mapStartMeasure(lat, lng));
     else if (k === "mark") mapMarkerForm(lat, lng);
     else if (k === "centre") mp.map.easeTo({ center: [lng, lat] });
@@ -7398,6 +7438,17 @@ async function mapGoto(text) {
   if (!q || !mp.map) return;
   const at = Geo.parse(q);
   if (at) { mapFlyTo(at.lat, at.lon, at.zoom); return; }
+  if (mp.pcStatus?.loaded && /^[A-Za-z]{1,2}(\d[\dA-Za-z]?(\s*\d([A-Za-z]{2})?)?)?$/.test(q)) {
+    try {
+      const f = (await apiGet(`/api/maps/postcodes/find?q=${enc(q)}`)).found;
+      if (f) {
+        const [lat, lon] = Geo.fromGrid(f.e, f.n);
+        const zoom = { unit: 17, sector: 15, district: 13, area: 10 }[f.level];
+        mapFlyTo(lat, lon, zoom, f.level === "unit" ? f.label : `${f.label} (postcode ${f.level}, ${f.units.toLocaleString("en-GB")} postcodes)`);
+        return;
+      }
+    } catch { /* fall through to the place search */ }
+  }
   out.innerHTML = `<span class="muted">Searching ${esc(mp.chosen.title)} for “${esc(q)}”…</span>`;
   let places;
   try {
@@ -7430,4 +7481,119 @@ function mapFlyTo(lat, lon, zoom, title = null) {
     });
   });
   mp.map.flyTo({ center: [lon, lat], zoom, essential: true });
+}
+
+// ---- postcodes (Code-Point Open, kept on the hub)
+
+// Which postcodes to show at a zoom: units close in, then sectors, districts
+// and areas as the view widens.
+const MP_PC_ATTR = "Postcodes: contains OS data © Crown copyright and database right; contains Royal Mail data © Royal Mail copyright and database right";
+const mapPcLevel = (z) => (z >= 15 ? "unit" : z >= 12.5 ? "sector" : z >= 9 ? "district" : "area");
+
+async function mapPostcodeStatus() {
+  try {
+    mp.pcStatus = await apiGet("/api/maps/postcodes");
+  } catch {
+    mp.pcStatus = null;
+  }
+  mapPostcodeBar();
+  if (mp.pcStatus?.updating) {
+    clearTimeout(mp.pcPoll);
+    mp.pcPoll = setTimeout(() => { if (current?.kind === "map") mapPostcodeStatus(); }, 3000);
+  } else {
+    mapLoadPostcodes();
+  }
+}
+
+function mapPostcodeBar() {
+  const bar = $(".mp-pcbar");
+  if (!bar) return;
+  const st = mp.pcStatus;
+  const admin = isAdmin();
+  let html = "";
+  if (st?.updating) {
+    html = `<span class="muted">Postcodes: ${esc(st.step || "working")}…</span>`;
+  } else if (mp.pcOn && st && !st.loaded) {
+    html = admin
+      ? `<span>Postcodes aren't on the hub yet. Fetch Great Britain's postcodes (about 1.7 million points, a 14 MB download) from Ordnance Survey's free Code-Point Open?</span>
+         <button type="button" class="btn small primary" data-pc="fetch">Fetch postcodes</button>`
+      : `<span class="muted">Postcodes aren't on the hub yet: an admin can fetch them here.</span>`;
+  } else if (mp.pcOn && st?.loaded) {
+    const rm = st.royal_mail_date ? `${st.royal_mail_date.slice(0, 4)}-${st.royal_mail_date.slice(4, 6)}-${st.royal_mail_date.slice(6)}` : "";
+    html = `<span class="muted">Postcodes: Code-Point Open ${esc(st.version)}${rm ? ` (Royal Mail ${esc(rm)})` : ""} · ${st.units.toLocaleString("en-GB")} in Great Britain · points, not boundaries${mp.pcMore ? " · zoom in to see them all" : ""}</span>
+      ${admin ? `<button type="button" class="btn small" data-pc="fetch" title="Ordnance Survey updates Code-Point Open every quarter">Fetch again</button>` : ""}`;
+  }
+  if (st?.error && !st.updating) html += ` <span class="warn-text">Last fetch failed: ${esc(st.error)}</span>`;
+  bar.innerHTML = html;
+  const btn = bar.querySelector("[data-pc=fetch]");
+  btn?.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      await apiSend("POST", "/api/maps/postcodes/update");
+    } catch (err) {
+      bar.insertAdjacentHTML("beforeend", ` <span class="warn-text">${esc(err.message)}</span>`);
+    }
+    mapPostcodeStatus();
+  });
+}
+
+function mapGridBox() {
+  const b = mp.map.getBounds();
+  // Clamp to around Great Britain, then take the grid box round the corners.
+  const lat = (v) => Math.min(61, Math.max(49.8, v)), lon = (v) => Math.min(2, Math.max(-8.7, v));
+  if (b.getNorth() < 49.8 || b.getSouth() > 61 || b.getEast() < -8.7 || b.getWest() > 2) return null;
+  const pts = [[b.getSouth(), b.getWest()], [b.getSouth(), b.getEast()], [b.getNorth(), b.getWest()], [b.getNorth(), b.getEast()],
+    [b.getSouth(), (b.getWest() + b.getEast()) / 2], [b.getNorth(), (b.getWest() + b.getEast()) / 2]]
+    .map(([la, lo]) => Geo.toGridAny(lat(la), lon(lo)));
+  const es = pts.map((p) => p[0]), ns = pts.map((p) => p[1]);
+  return [Math.min(...es), Math.min(...ns), Math.max(...es), Math.max(...ns)].map(Math.round);
+}
+
+async function mapLoadPostcodes() {
+  const src = mp.map?.getSource("mp-postcodes");
+  if (!src) return;
+  if (!mp.pcOn || !mp.pcStatus?.loaded) {
+    mp.pcPoints = [];
+    mapDrawPostcodes();
+    return;
+  }
+  const box = mapGridBox();
+  if (!box) { mp.pcPoints = []; mapDrawPostcodes(); return; }
+  const level = mapPcLevel(mp.map.getZoom());
+  const token = (mp.pcToken = (mp.pcToken || 0) + 1);
+  try {
+    const [e1, n1, e2, n2] = box;
+    const d = await apiGet(`/api/maps/postcodes/within?level=${level}&e1=${e1}&n1=${n1}&e2=${e2}&n2=${n2}`);
+    if (token !== mp.pcToken) return;
+    mp.pcPoints = d.points.map(([label, e, n]) => {
+      const [la, lo] = Geo.fromGrid(e, n);
+      return { type: "Feature", properties: { label, level }, geometry: { type: "Point", coordinates: [lo, la] } };
+    });
+    const more = Boolean(d.more);
+    if (more !== Boolean(mp.pcMore)) { mp.pcMore = more; mapPostcodeBar(); }
+  } catch {
+    return;
+  }
+  mapDrawPostcodes();
+}
+
+function mapDrawPostcodes() {
+  const map = mp.map;
+  if (!map?.getSource("mp-postcodes")) return;
+  map.getSource("mp-postcodes").setData({ type: "FeatureCollection", features: mp.pcOn ? mp.pcPoints || [] : [] });
+  // Hidden layers leave the source unused, which also drops OS's credit.
+  for (const id of ["mp-pc-dots", "mp-pc-labels"]) map.setLayoutProperty(id, "visibility", mp.pcOn ? "visible" : "none");
+}
+
+// The nearest postcode unit to a point, or null (none loaded, or none near).
+async function mapNearestPostcode(lat, lon) {
+  if (!mp.pcStatus?.loaded) return null;
+  const g = Geo.toGrid(lat, lon);
+  if (!g) return null;
+  try {
+    const near = (await apiGet(`/api/maps/postcodes/nearest?e=${Math.round(g[0])}&n=${Math.round(g[1])}`)).nearest;
+    return near ? { ...near, metres: Math.hypot(near.e - g[0], near.n - g[1]) } : null;
+  } catch {
+    return null;
+  }
 }

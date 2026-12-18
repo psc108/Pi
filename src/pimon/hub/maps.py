@@ -25,11 +25,12 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
 
 from pimon.hub.control import AgentControl, require_csrf_header
 from pimon.hub.poller import Poller
+from pimon.hub.postcodes import LEVELS, Postcodes
 from pimon.hub.store import Store
 
 log = logging.getLogger("pimon.hub.maps")
@@ -331,9 +332,50 @@ class Markers:
         return str(rows[0][0])
 
 
-def create_maps_router(store: Store, maps: Maps, markers: Markers) -> APIRouter:
+def create_maps_router(
+    store: Store, maps: Maps, markers: Markers, postcodes: Postcodes
+) -> APIRouter:
     router = APIRouter(prefix="/api/maps")
     mutating = [Depends(require_csrf_header)]
+
+    # ---- postcodes (Code-Point Open, on the hub)
+
+    @router.get("/postcodes")
+    async def postcode_status() -> Any:
+        return await asyncio.to_thread(postcodes.status)
+
+    @router.get("/postcodes/within")
+    async def postcodes_within(
+        level: str,
+        e1: float = Query(ge=-1e6, le=2e6),
+        n1: float = Query(ge=-1e6, le=2e6),
+        e2: float = Query(ge=-1e6, le=2e6),
+        n2: float = Query(ge=-1e6, le=2e6),
+    ) -> Any:
+        if level not in LEVELS:
+            raise HTTPException(
+                status_code=422, detail=f"level is one of {list(LEVELS)}"
+            )
+        return await asyncio.to_thread(postcodes.within, LEVELS[level], e1, n1, e2, n2)
+
+    @router.get("/postcodes/nearest")
+    async def postcode_nearest(
+        e: float = Query(ge=0, le=700000), n: float = Query(ge=0, le=1300000)
+    ) -> Any:
+        return {"nearest": await asyncio.to_thread(postcodes.nearest, e, n)}
+
+    @router.get("/postcodes/find")
+    async def postcode_find(q: str = Query(min_length=1, max_length=12)) -> Any:
+        return {"found": await asyncio.to_thread(postcodes.find, q)}
+
+    @router.post("/postcodes/update", dependencies=mutating)
+    async def postcode_update(request: Request) -> Any:
+        postcodes.start_update()
+        store.audit_write(
+            request.scope.get("pimon.user"), "-", "map",
+            "fetch postcodes (Code-Point Open)", True, "started",
+        )  # fmt: skip
+        return {"started": True}
 
     @router.get("")
     async def list_maps(refresh: bool = False) -> Any:
