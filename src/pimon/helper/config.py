@@ -333,6 +333,26 @@ class CatalogueConfig(BaseModel):
         return v
 
 
+class KiwixConfig(BaseModel):
+    """ZIM file downloads for the Kiwix catalogue item ("ZIM files" on its page).
+
+    Files go to the item's own library folder; this only turns the downloads on
+    or off and says where the job keeps its state.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    state_dir: Path = Path("/var/lib/pimon-helper/kiwix")
+
+    @field_validator("state_dir")
+    @classmethod
+    def _abs(cls, v: Path) -> Path:
+        if not v.is_absolute():
+            raise ValueError("path must be absolute")
+        return v
+
+
 class RouterConfig(BaseModel):
     """BT/EE Smart Hub administration over USP ("Router" card).
 
@@ -377,6 +397,7 @@ class HelperConfig(BaseModel):
     capture: CaptureConfig = Field(default_factory=CaptureConfig)
     router: RouterConfig = Field(default_factory=RouterConfig)
     catalogue: CatalogueConfig = Field(default_factory=CatalogueConfig)
+    kiwix: KiwixConfig = Field(default_factory=KiwixConfig)
 
     @model_validator(mode="after")
     def _names(self) -> HelperConfig:

@@ -88,6 +88,11 @@ services:
 #   enabled: true
 #   state_dir: /var/lib/pimon-helper/catalogue
 
+# ZIM file downloads for the Kiwix catalogue item (to its library folder).
+# kiwix:
+#   enabled: true
+#   state_dir: /var/lib/pimon-helper/kiwix
+
 # Packet capture card: tcpdump/tshark to a pcap, sharing the adapter with
 # Kismet. Captures run until stopped; max_seconds is a safety cap.
 # capture:

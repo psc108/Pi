@@ -1,0 +1,20 @@
+name: Kiwix server
+version: "3.7"
+category: Content
+summary: Wikipedia and thousands of other sites, offline, served to your network
+description: |-
+  Installs kiwix-serve, which serves ZIM files (offline copies of Wikipedia, Stack Exchange, Project Gutenberg, TED talks and thousands more) as web pages on port 8090.
+
+  It starts with an empty library. Once it is installed, the "ZIM files" section below lists every file in the Kiwix library: pick one and the Pi downloads it straight from Kiwix, checks it and adds it, with no restart. Files run from a few megabytes to over 100 GB, so put large ones on a USB disk: mount it, then give its folder as "Library folder".
+keeps: the ZIM files in the library folder.
+packages: [kiwix-tools]
+units: [kiwix-serve.service]
+ports:
+  - {port: 8090, label: web pages}
+timeout_min: 15
+options:
+  - key: library_dir
+    label: Library folder
+    default: /srv/kiwix
+    pattern: "/[A-Za-z0-9._/-]{1,200}"
+    help: where the ZIM files go, e.g. a USB disk mounted under /mnt or /media for big ones; not under /home. Files already in it are served too

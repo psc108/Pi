@@ -561,3 +561,9 @@ tr.rtr-blocked td { background: color-mix(in srgb, var(--g-deauth, #ef4444) 10%,
 .ctg-form p, .ctg-form .hint { margin: 0; }
 .ctg-form input[type=number] { width: 100%; }
 .ctg-secret { display: flex; gap: 6px; }
+#kz h4 { margin: 16px 0 6px; }
+.kz-filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin: 8px 0; }
+.kz-filters label { display: flex; flex-direction: column; gap: 4px; }
+.kz-filters input[type=search] { min-width: 18em; }
+.kz-sum { font-size: 12px; max-width: 70ch; }
+.kz-job .btn { margin-top: 6px; }

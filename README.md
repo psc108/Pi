@@ -990,6 +990,36 @@ Clients must ask for them (`x-queue-type: quorum`; OpenStack:
 existing quorum queues get a copy on it. Traffic, cluster and client alike, is
 not encrypted: keep it on a trusted LAN.
 
+#### Kiwix server
+
+`kiwix-serve` from Raspberry Pi OS, serving ZIM files (offline copies of
+Wikipedia, Stack Exchange, Project Gutenberg, TED, DevDocs and thousands more)
+as web pages on port 8090. It starts with an empty library, holding whatever is
+already in **Library folder** (default `/srv/kiwix`). Large files belong on a
+USB disk: mount it under `/mnt` or `/media` and give that folder. Folders under
+`/home` are refused, because pimon's helper can't see them.
+
+The item's page has a **ZIM files** section:
+
+- **The Kiwix library:** every ZIM file Kiwix offers (about 3,700, 5.5 TB
+  together), fetched by the hub from `library.kiwix.org` and kept for six
+  hours, with search, language, kind and size order. It is fetched rather than
+  shipped because Kiwix publishes new editions monthly and removes old ones.
+- **Download** on a Pi that has the item: the Pi reads the file's size and
+  SHA-256 from Kiwix's metalink, downloads it from the mirrors listed there
+  (HTTPS only), checks it, and adds it to the library. `kiwix-serve` picks it
+  up without a restart. One download at a time, in the background
+  (`pimon-kiwix.service`, low CPU and disk priority).
+- **Stop** keeps what has arrived; downloading the same file again resumes.
+- A newer edition of a book replaces the older file once it has been checked
+  (**Update** in the list). **Delete** removes a file, or a partly downloaded
+  one.
+
+Nothing is downloaded unless you ask: installing the item fetches no ZIM files.
+The hub passes on only files in Kiwix's current list, and a Pi builds every URL
+itself on `download.kiwix.org`, so neither can be sent elsewhere. Removing the
+item keeps the ZIM files.
+
 ### Wireless tools
 
 A companion card to Kismet, **Wireless tools** (admins), installs, updates and
@@ -1401,6 +1431,8 @@ dashboard hides them.
 | agent | `GET /api/v1/catalogue`, `POST /api/v1/catalogue/{item}/install\|remove` (`{"revision","options","allow_from"}`) | admin token |
 | hub | `GET /api/catalogue` (the items) | viewer |
 | hub | `GET /api/nodes/{name}/catalogue`, `POST …/catalogue/{item}/install` (`{"options","allow_from"}`), `POST …/catalogue/{item}/remove` | admin; `X-Pimon-Request: 1` to change |
+| agent | `GET /api/v1/kiwix`, `POST /api/v1/kiwix/download` (`{"paths"}`), `POST /api/v1/kiwix/cancel`, `POST /api/v1/kiwix/delete` (`{"file","partial"?}`) | admin token |
+| hub | `GET /api/kiwix/library` (`?refresh=true`); `GET /api/nodes/{name}/kiwix`, `POST …/kiwix/download` (`{"paths"}`, each in the library), `POST …/kiwix/cancel`, `POST …/kiwix/delete` (`{"file","partial"?}`) | viewer to read; admin + `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/capture`, `POST /api/v1/capture/start` (`{"tool","radio","channel"?,"hop"?,"band"?,"dwell_ms"?}`), `POST /api/v1/capture/stop`, `POST /api/v1/capture/delete`, `POST /api/v1/capture/analyze` (`{"name"}`), `POST /api/v1/capture/inspect` (`{"name","packet"?,"offset"?,"limit"?,"filter"?}`), `POST /api/v1/capture/graph` (`{"name"}`), `POST /api/v1/capture/devices` (`{"name"}`), `POST /api/v1/capture/auth` (`{"name"}`), `GET /api/v1/capture/owned`, `POST /api/v1/capture/owned` (`{"kind","value","label"?}`), `POST /api/v1/capture/owned/remove` (`{"kind","value"}`), `GET /api/v1/capture/keys`, `POST /api/v1/capture/keys` (`{"ssid","passphrase"}`), `POST /api/v1/capture/keys/remove` (`{"ssid"}`), `GET /api/v1/capture/files/{name}` | admin token |
 | hub | `GET /api/nodes/{name}/capture`, `POST …/capture/start`, `POST …/capture/stop`, `POST …/capture/delete`, `POST …/capture/analyze`, `POST …/capture/inspect`, `POST …/capture/graph`, `POST …/capture/devices`, `POST …/capture/auth`, `GET …/capture/owned`, `POST …/capture/owned`, `POST …/capture/owned/remove`, `GET …/capture/keys`, `POST …/capture/keys`, `POST …/capture/keys/remove`, `GET …/capture/files/{name}` | viewer to read status; **admin** to download a capture/hash file, inspect packets, map, read device identities, manage decryption keys or change; `X-Pimon-Request: 1` to change |
 | agent | `GET /api/v1/router`, `GET /api/v1/router/config`, `POST /api/v1/router/config` (`{"host","serial",…,"password"?}`), `POST /api/v1/router/config/clear`, `GET /api/v1/router/clients`, `GET /api/v1/router/wifi`, `GET /api/v1/router/portmappings`, `POST /api/v1/router/reboot`, `POST /api/v1/router/ssid` (`{"index","enabled"}`), `POST /api/v1/router/radio` (`{"index","enabled"}`), `POST /api/v1/router/ssid-name` (`{"index","name"}`), `POST /api/v1/router/passphrase` (`{"index","passphrase"}`), `POST /api/v1/router/portmapping` (`{"external_port","internal_ip","internal_port","protocol"?,"description"?}`), `POST /api/v1/router/portmapping/delete` (`{"index"}`), `GET /api/v1/router/firewall`, `POST /api/v1/router/firewall/security` (`{"synflood"?,"portclamping"?}`), `POST /api/v1/router/firewall/rule` (`{"chain","params"}`), `POST /api/v1/router/firewall/rule/set` (`{"chain","index","params"}`), `POST /api/v1/router/firewall/rule/delete` (`{"chain","index"}`), `GET /api/v1/router/backups`, `POST /api/v1/router/backups`, `POST /api/v1/router/backups/restore-firewall` (`{"file","apply"?}`), `GET /api/v1/router/blocks`, `POST /api/v1/router/block` (`{"mac"}`), `POST /api/v1/router/unblock` (`{"mac"}`), `POST /api/v1/router/reconcile`, `POST /api/v1/router/pause` (`{"mac","minutes"}`), `POST /api/v1/router/schedule` (`{"mac","days","start","end","label"?}`), `POST /api/v1/router/schedule/delete` (`{"id"}`), `POST /api/v1/router/schedule/enable` (`{"id","enabled"}`), `POST /api/v1/router/speedtest` (`{"down_bytes"?,"up_bytes"?}`) | admin token |
@@ -1502,6 +1534,8 @@ dashboard hides them.
 | `wtools.state_dir` | `/var/lib/pimon-helper/wtools` | Job state and log for the tools installer |
 | `catalogue.enabled` | `true` | Allow installing software from the Catalogue page on this node |
 | `catalogue.state_dir` | `/var/lib/pimon-helper/catalogue` | What is installed, and the latest job's state and log |
+| `kiwix.enabled` | `true` | Allow ZIM file downloads for the Kiwix catalogue item |
+| `kiwix.state_dir` | `/var/lib/pimon-helper/kiwix` | The latest download's state and log |
 | `capture.enabled` | `true` | Show the Packet capture card and allow captures |
 | `capture.out_dir` | `/var/lib/pimon-captures` | Where pcaps are written (agent-readable, for download) |
 | `capture.max_seconds` | `3600` | Safety cap: a running capture stops itself after this |

@@ -22,6 +22,7 @@ from pimon.helper.config import DEFAULT_CONFIG_PATH, HelperConfig, ServiceConfig
 from pimon.helper.deploy import Deployer
 from pimon.helper.imaging import ImageWriter
 from pimon.helper.kismet import KismetController
+from pimon.helper.kiwix import KiwixController
 from pimon.helper.osupdate import OsUpdater
 from pimon.helper.protocol import HelperError
 from pimon.helper.router import RouterController
@@ -147,6 +148,7 @@ class Helper:
         capture: CaptureController | None = None,
         router: RouterController | None = None,
         catalogue: CatalogueController | None = None,
+        kiwix: KiwixController | None = None,
     ) -> None:
         self.cfg = cfg
         self._run_cmd = runner
@@ -199,6 +201,11 @@ class Helper:
         self.catalogue = catalogue or CatalogueController(
             cfg.catalogue, runner, config_path
         )
+        if kiwix is None and cfg.kiwix.enabled:
+            kiwix = KiwixController(
+                cfg.kiwix, runner, self.catalogue.kiwix_library_dir, config_path
+            )
+        self.kiwix = kiwix
 
     # ------------------------------------------------------------ dispatch
 
@@ -243,6 +250,10 @@ class Helper:
                 "catalogue_status": self._op_catalogue_status,
                 "catalogue_install": self._op_catalogue_install,
                 "catalogue_remove": self._op_catalogue_remove,
+                "kiwix_status": self._op_kiwix_status,
+                "kiwix_download": self._op_kiwix_download,
+                "kiwix_cancel": self._op_kiwix_cancel,
+                "kiwix_delete": self._op_kiwix_delete,
                 "capture_status": self._op_capture_status,
                 "capture_start": self._op_capture_start,
                 "capture_stop": self._op_capture_stop,
@@ -748,6 +759,31 @@ class Helper:
     def _op_catalogue_remove(self, request: dict[str, Any]) -> dict[str, Any]:
         with self._lock():
             return self.catalogue.remove(request.get("item"), request.get("revision"))
+
+    # ------------------------------------------------------------ kiwix
+
+    def _kiwix(self) -> KiwixController:
+        if self.kiwix is None:
+            raise HelperError("forbidden", "ZIM downloads are disabled in helper.yaml")
+        return self.kiwix
+
+    def _op_kiwix_status(self, _: dict[str, Any]) -> dict[str, Any]:
+        return self._kiwix().status()
+
+    def _op_kiwix_download(self, request: dict[str, Any]) -> dict[str, Any]:
+        kiwix = self._kiwix()
+        with self._lock():
+            return kiwix.download(request.get("paths"))
+
+    def _op_kiwix_cancel(self, _: dict[str, Any]) -> dict[str, Any]:
+        kiwix = self._kiwix()
+        with self._lock():
+            return kiwix.cancel()
+
+    def _op_kiwix_delete(self, request: dict[str, Any]) -> dict[str, Any]:
+        kiwix = self._kiwix()
+        with self._lock():
+            return kiwix.delete(request.get("file"), request.get("partial", False))
 
     # ------------------------------------------------------------ wireless tools
 

@@ -50,7 +50,13 @@ from pimon.helper.deploy import LOG_TAIL_BYTES, _read_json, _write_json
 from pimon.helper.deploy import UNIT as DEPLOY_UNIT
 from pimon.helper.imaging import UNIT as IMAGE_UNIT
 from pimon.helper.kismet import INSTALL_UNIT as KISMET_INSTALL_UNIT
-from pimon.helper.osupdate import APT_ENV, APT_OPTS, REBOOT_UNIT, STRESS_UNIT
+from pimon.helper.osupdate import (
+    APT_ENV,
+    APT_OPTS,
+    KIWIX_UNIT,
+    REBOOT_UNIT,
+    STRESS_UNIT,
+)
 from pimon.helper.osupdate import CATALOGUE_UNIT as UNIT
 from pimon.helper.osupdate import UNIT as OS_UNIT
 from pimon.helper.protocol import HelperError
@@ -148,6 +154,16 @@ class CatalogueController:
     def _installed(self) -> dict[str, dict[str, Any]]:
         return _read_json(self.installed_file) or {}
 
+    def kiwix_library_dir(self) -> Path | None:
+        """Where the installed Kiwix item keeps its ZIM files, or None."""
+        entry = self._installed().get("kiwix")
+        if not entry or entry.get("state") != "installed":
+            return None
+        folder = (entry.get("options") or {}).get("library_dir")
+        return (
+            Path(folder) if isinstance(folder, str) and folder.startswith("/") else None
+        )
+
     def _save_entry(self, item_id: str, entry: dict[str, Any] | None) -> None:
         data = self._installed()
         if entry is None:
@@ -212,9 +228,14 @@ class CatalogueController:
             )
         return item
 
-    def _check_idle(self) -> None:
+    def _check_idle(self, item: Item) -> None:
         if not self.cfg.enabled:
             raise HelperError("forbidden", "the catalogue is disabled in helper.yaml")
+        # Changing Kiwix mid-download could move its library folder away.
+        if item.id == "kiwix" and self._active(KIWIX_UNIT):
+            raise HelperError(
+                "conflict", "a ZIM download is running; wait for it or stop it first"
+            )
         for unit, what in (
             (UNIT, "another catalogue job"),
             (OS_UNIT, "an OS update job"),
@@ -261,7 +282,7 @@ class CatalogueController:
             source = check_source(str(allow_from)) if allow_from else None
         except OptionError as exc:
             raise HelperError("invalid", str(exc)) from exc
-        self._check_idle()
+        self._check_idle(item)
         if item.id not in self._installed():
             self._check_not_foreign(item)
         return self._launch("install", item, values, source)
@@ -271,7 +292,7 @@ class CatalogueController:
         entry = self._installed().get(item.id)
         if entry is None:
             raise HelperError("not_found", f"{item.name} is not installed here")
-        self._check_idle()
+        self._check_idle(item)
         return self._launch("remove", item, entry.get("options") or {}, None)
 
     def _launch(

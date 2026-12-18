@@ -26,8 +26,11 @@ from pimon.catalogue import (
     check_source,
     load_items,
 )
+from pimon.catalogue.zim import FILE_PATTERN as ZIM_FILE_PATTERN
+from pimon.catalogue.zim import PATH_PATTERN as ZIM_PATH_PATTERN
 from pimon.common import ConfigError, read_secret
 from pimon.hub.config import HubConfig
+from pimon.hub.kiwix import KiwixLibrary
 from pimon.hub.poller import NodeState, Poller
 from pimon.hub.store import Store
 from pimon.hub.unbound import UnboundParseError, UnboundRecords, parse, render
@@ -110,6 +113,17 @@ class CatalogueInstallBody(BaseModel):
     # Checked against the item's own definition, which names the bad field.
     options: dict[str, str | int | bool] = Field(default_factory=dict)
     allow_from: str | None = Field(default=None, max_length=64)
+
+
+class KiwixDownloadBody(BaseModel):
+    paths: list[Annotated[str, Field(pattern=ZIM_PATH_PATTERN)]] = Field(
+        min_length=1, max_length=20
+    )
+
+
+class KiwixDeleteBody(BaseModel):
+    file: str = Field(pattern=ZIM_FILE_PATTERN)
+    partial: bool = False
 
 
 class CaptureStartBody(BaseModel):
@@ -404,6 +418,7 @@ def create_router(
     control: AgentControl | None = None,
     assessments: Any = None,
     catalogue: dict[str, Item] | None = None,
+    kiwix: KiwixLibrary | None = None,
 ) -> APIRouter:
     """`assessments` (pimon.hub.assess.Assessments) records every finished
     stress run the dashboard sees and follows runs started from it."""
@@ -411,6 +426,7 @@ def create_router(
     router = APIRouter(prefix="/api")
     # Read once: the files only change with a deploy, which restarts the hub.
     items = load_items() if catalogue is None else catalogue
+    kiwix_library = kiwix or KiwixLibrary()
     mutating = [Depends(require_csrf_header)]
 
     async def audited(
@@ -760,6 +776,47 @@ def create_router(
         return await audited(
             request, name, "catalogue", f"remove {item}", state,
             "POST", f"/catalogue/{item}/remove", {"revision": found.revision},
+        )  # fmt: skip
+
+    # ------------------------------------------------------------ kiwix
+
+    @router.get("/kiwix/library")
+    async def kiwix_library_list(refresh: bool = False) -> Any:
+        fetched, entries = await kiwix_library.entries(refresh)
+        return {"fetched": fetched, "entries": entries}
+
+    @router.get("/nodes/{name}/kiwix")
+    async def kiwix_status(name: str) -> Any:
+        return await control.call(control.node(name), "GET", "/kiwix")
+
+    @router.post("/nodes/{name}/kiwix/download", dependencies=mutating)
+    async def kiwix_download(
+        request: Request, name: str, body: KiwixDownloadBody
+    ) -> Any:
+        state = control.node(name)
+        # Only files Kiwix lists now: the node fetches from Kiwix alone anyway.
+        found = await kiwix_library.find(body.paths)
+        label = "download " + ", ".join(e["path"].rsplit("/", 1)[1] for e in found)
+        return await audited(
+            request, name, "kiwix", label[:200], state, "POST", "/kiwix/download",
+            {"paths": body.paths},
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/kiwix/cancel", dependencies=mutating)
+    async def kiwix_cancel(request: Request, name: str) -> Any:
+        state = control.node(name)
+        return await audited(
+            request, name, "kiwix", "stop download", state, "POST", "/kiwix/cancel",
+            None,
+        )  # fmt: skip
+
+    @router.post("/nodes/{name}/kiwix/delete", dependencies=mutating)
+    async def kiwix_delete(request: Request, name: str, body: KiwixDeleteBody) -> Any:
+        state = control.node(name)
+        what = f"delete {'partial ' if body.partial else ''}{body.file}"
+        return await audited(
+            request, name, "kiwix", what, state, "POST", "/kiwix/delete",
+            body.model_dump(),
         )  # fmt: skip
 
     @router.get("/nodes/{name}/wtools")

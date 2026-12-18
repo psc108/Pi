@@ -42,6 +42,7 @@ REBOOT_UNIT = "pimon-reboot"
 # These modules import this one, so their unit names live here.
 STRESS_UNIT = "pimon-stress.service"
 CATALOGUE_UNIT = "pimon-catalogue.service"
+KIWIX_UNIT = "pimon-kiwix.service"
 ACTIONS = ("refresh", "upgrade", "restart")
 PROC = Path("/proc")
 # Replaced files under these count; deleted shm/memfd/tmp mappings don't.

@@ -17,6 +17,8 @@ from pimon import __version__
 from pimon.agent import speedtest
 from pimon.agent.collectors import Sampler
 from pimon.catalogue import ITEM_ID_PATTERN
+from pimon.catalogue.zim import FILE_PATTERN as ZIM_FILE_PATTERN
+from pimon.catalogue.zim import PATH_PATTERN as ZIM_PATH_PATTERN
 from pimon.helper.protocol import ERROR_STATUS, HelperError
 
 log = logging.getLogger("pimon.agent.control")
@@ -106,6 +108,18 @@ class WToolsRequest(BaseModel):
 
 
 ItemId = Annotated[str, Path(pattern=ITEM_ID_PATTERN)]
+
+
+class KiwixDownloadRequest(BaseModel):
+    # Paths at Kiwix; the helper checks each one again.
+    paths: list[Annotated[str, Field(pattern=ZIM_PATH_PATTERN)]] = Field(
+        min_length=1, max_length=20
+    )
+
+
+class KiwixDeleteRequest(BaseModel):
+    file: str = Field(pattern=ZIM_FILE_PATTERN)
+    partial: bool = False
 
 
 class CatalogueRequest(BaseModel):
@@ -518,6 +532,25 @@ def create_app(
     ) -> Any:
         log.info("catalogue: %s %s requested", action, item)
         return call({"op": f"catalogue_{action}", "item": item, **body.model_dump()})
+
+    @app.get("/api/v1/kiwix", dependencies=admin)
+    def kiwix_status() -> Any:
+        return call({"op": "kiwix_status"})
+
+    @app.post("/api/v1/kiwix/download", dependencies=admin)
+    def kiwix_download(body: KiwixDownloadRequest) -> Any:
+        log.info("kiwix: download %s requested", ", ".join(body.paths))
+        return call({"op": "kiwix_download", "paths": body.paths})
+
+    @app.post("/api/v1/kiwix/cancel", dependencies=admin)
+    def kiwix_cancel() -> Any:
+        log.info("kiwix: download stop requested")
+        return call({"op": "kiwix_cancel"})
+
+    @app.post("/api/v1/kiwix/delete", dependencies=admin)
+    def kiwix_delete(body: KiwixDeleteRequest) -> Any:
+        log.info("kiwix: delete %s requested", body.file)
+        return call({"op": "kiwix_delete", **body.model_dump()})
 
     @app.get("/api/v1/wtools", dependencies=admin)
     def wtools_status() -> Any:
