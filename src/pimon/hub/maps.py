@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 from pimon.hub.control import AgentControl, require_csrf_header
 from pimon.hub.poller import Poller
 from pimon.hub.postcodes import LEVELS, Postcodes
+from pimon.hub.roadside import KINDS, Roadside
 from pimon.hub.store import Store
 
 log = logging.getLogger("pimon.hub.maps")
@@ -332,11 +333,58 @@ class Markers:
         return str(rows[0][0])
 
 
+class AreaBody(BaseModel):
+    s: float = Field(ge=-90, le=90)
+    w: float = Field(ge=-180, le=180)
+    n: float = Field(ge=-90, le=90)
+    e: float = Field(ge=-180, le=180)
+
+
 def create_maps_router(
-    store: Store, maps: Maps, markers: Markers, postcodes: Postcodes
+    store: Store,
+    maps: Maps,
+    markers: Markers,
+    postcodes: Postcodes,
+    roadside: Roadside,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/maps")
     mutating = [Depends(require_csrf_header)]
+
+    # ---- road features (OpenStreetMap, on the hub)
+
+    @router.get("/roadside")
+    async def roadside_status() -> Any:
+        return await asyncio.to_thread(roadside.status)
+
+    @router.get("/roadside/within")
+    async def roadside_within(
+        kinds: str,
+        s: float = Query(ge=-90, le=90),
+        w: float = Query(ge=-180, le=180),
+        n: float = Query(ge=-90, le=90),
+        e: float = Query(ge=-180, le=180),
+    ) -> Any:
+        wanted = [k for k in kinds.split(",") if k]
+        if any(k not in KINDS for k in wanted):
+            raise HTTPException(status_code=422, detail=f"kinds are {list(KINDS)}")
+        return await asyncio.to_thread(roadside.within, wanted, s, w, n, e)
+
+    @router.get("/roadside/nearby")
+    async def roadside_nearby(
+        lat: float = Query(ge=-90, le=90), lon: float = Query(ge=-180, le=180)
+    ) -> Any:
+        return {"nearby": await asyncio.to_thread(roadside.nearby, lat, lon)}
+
+    @router.post("/roadside/update", dependencies=mutating)
+    async def roadside_update(request: Request, body: AreaBody) -> Any:
+        bbox = (body.s, body.w, body.n, body.e)
+        roadside.start_update(bbox)
+        store.audit_write(
+            request.scope.get("pimon.user"), "-", "map",
+            "fetch road features (OpenStreetMap)", True,
+            "area " + ", ".join(f"{v:.3f}" for v in bbox),
+        )  # fmt: skip
+        return {"started": True}
 
     # ---- postcodes (Code-Point Open, on the hub)
 

@@ -6873,6 +6873,7 @@ function ensureMapLayout() {
       </form>
       <label class="wf-inline"><input type="checkbox" class="mp-grid"> Grid lines</label>
       <label class="wf-inline" title="Great Britain's postcodes, from Ordnance Survey's Code-Point Open"><input type="checkbox" class="mp-pc"> Postcodes</label>
+      <details class="mp-layers"><summary>Traffic lights &amp; cameras</summary><div class="mp-rs"></div></details>
     </div>
     <div class="mp-pcbar" role="status" aria-live="polite"></div>
     <div class="mp-results" role="status" aria-live="polite"></div>
@@ -6931,6 +6932,8 @@ async function buildMapPage() {
   mp.pcOn = localStorage.getItem("pimon.map.postcodes") === "1";
   $(".mp-pc").checked = mp.pcOn;
   mapPostcodeStatus();
+  try { mp.rsOn = new Set(JSON.parse(localStorage.getItem("pimon.map.roadside") || "[]").filter((k) => MP_RS[k])); } catch { mp.rsOn = new Set(); }
+  mapRoadsideStatus();
   status.textContent = "Loading the map…";
   try {
     mp.lib = mp.lib || await import("./vendor/maplibre/maplibre-gl.mjs");
@@ -6999,6 +7002,8 @@ async function mapOpen(m, at) {
   // Tile URLs inside the TileJSON ("./tiles/{z}/{x}/{y}.pbf") are relative too.
   const transformRequest = (url) => ({ url: url.startsWith("./") ? base + url.slice(2) : url });
   const bounds = Array.isArray(cfg.boundingBox) ? cfg.boundingBox : null;
+  mp.bounds = bounds;
+  mapRoadsideBar();
   if (mp.map) {
     mp.map.setTransformRequest(transformRequest);
     mp.map.setStyle(style);
@@ -7029,6 +7034,7 @@ async function mapOpen(m, at) {
     mapDrawGrid();
     mapSaveView();
     mapLoadPostcodes();
+    mapLoadRoadside();
   });
   map.on("movestart", mapHideMenu);
   map.on("click", mapOnClick);
@@ -7041,7 +7047,7 @@ async function mapOpen(m, at) {
     const msg = e?.error?.message || "";
     if (/Failed to fetch|NetworkError|502/.test(msg)) status.textContent = `${m.node} isn't answering: ${msg}`;
   });
-  for (const layer of ["mp-markers", "mp-marker-labels"]) {
+  for (const layer of ["mp-markers", "mp-marker-labels", ...MP_RS_LAYERS]) {
     map.on("mouseenter", layer, () => { map.getCanvas().style.cursor = "pointer"; });
     map.on("mouseleave", layer, () => { map.getCanvas().style.cursor = ""; });
   }
@@ -7072,6 +7078,7 @@ function mapAddOverlays() {
   add("mp-grid", MP_EMPTY);
   add("mp-measure", MP_EMPTY);
   add("mp-markers", MP_EMPTY);
+  if (!map.getSource("mp-roadside")) map.addSource("mp-roadside", { type: "geojson", data: MP_EMPTY, attribution: MP_RS_ATTR });
   if (!map.getSource("mp-postcodes")) map.addSource("mp-postcodes", { type: "geojson", data: MP_EMPTY, attribution: MP_PC_ATTR });
   add("mp-pin", MP_EMPTY);
   map.addLayer({ id: "mp-grid-lines", type: "line", source: "mp-grid", paint: { "line-color": "#d02670", "line-width": 1, "line-opacity": 0.6, "line-dasharray": [4, 3] } });
@@ -7080,6 +7087,7 @@ function mapAddOverlays() {
   map.addLayer({ id: "mp-measure-points", type: "circle", source: "mp-measure", filter: ["==", ["geometry-type"], "Point"], paint: { "circle-radius": 4, "circle-color": "#ffffff", "circle-stroke-color": "#f47230", "circle-stroke-width": 2 } });
   map.addLayer({ id: "mp-pc-dots", type: "circle", source: "mp-postcodes", filter: ["==", ["get", "level"], "unit"], paint: { "circle-radius": 3, "circle-color": dark ? "#e8a33d" : "#a2560f", "circle-stroke-color": halo, "circle-stroke-width": 1 } });
   map.addLayer({ id: "mp-pc-labels", type: "symbol", source: "mp-postcodes", layout: { "text-field": ["get", "label"], "text-font": font, "text-size": ["match", ["get", "level"], "area", 16, "district", 13, "sector", 12, 11], "text-offset": ["match", ["get", "level"], "unit", ["literal", [0, 0.8]], ["literal", [0, 0]]], "text-anchor": ["match", ["get", "level"], "unit", "top", "center"], "text-padding": 1 }, paint: { "text-color": dark ? "#f2c27b" : "#8a4300", "text-halo-color": halo, "text-halo-width": 1.6 } });
+  mapAddRoadsideLayers(map, dark, halo);
   map.addLayer({ id: "mp-markers", type: "circle", source: "mp-markers", paint: { "circle-radius": 7, "circle-color": "#257de0", "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 } });
   map.addLayer({ id: "mp-marker-labels", type: "symbol", source: "mp-markers", layout: { "text-field": ["get", "label"], "text-font": font, "text-size": 12, "text-offset": [0, 1.2], "text-anchor": "top", "text-optional": true }, paint: { "text-color": dark ? "#9cc3f5" : "#1d4f91", "text-halo-color": halo, "text-halo-width": 1.5 } });
   map.addLayer({ id: "mp-pin", type: "circle", source: "mp-pin", paint: { "circle-radius": 8, "circle-color": "#dc3c3d", "circle-stroke-color": "#ffffff", "circle-stroke-width": 3 } });
@@ -7088,6 +7096,7 @@ function mapAddOverlays() {
   mapDrawMeasure();
   mapDrawGrid();
   mapDrawPostcodes();
+  mapDrawRoadside();
   $(".mp-status").textContent = "";
   mapShowStatus(null);
 }
@@ -7167,6 +7176,9 @@ function mapOnClick(e) {
   if (mp.measure?.active) { mapAddMeasurePoint(e.lngLat); return; }
   const hit = mp.map.queryRenderedFeatures(e.point, { layers: ["mp-markers", "mp-marker-labels"] })[0];
   if (hit) { mapShowMarker(hit.properties.id); return; }
+  const box = [[e.point.x - 4, e.point.y - 4], [e.point.x + 4, e.point.y + 4]];
+  const rs = mp.map.queryRenderedFeatures(box, { layers: MP_RS_LAYERS.filter((l) => mp.map.getLayer(l)) })[0];
+  if (rs) { mapShowRoadside(mp.rsById.get(rs.properties.id)); return; }
   mapShowDetails(e.lngLat.lat, e.lngLat.lng, e.point);
 }
 
@@ -7226,7 +7238,7 @@ function mapShowDetails(lat, lon, point, title = null) {
     ? `<ul class="mp-feats">${feats.map((f) => `<li><span class="mp-kind">${esc(MP_LAYERS[f.layer])}${f.what ? ` · ${esc(f.what)}` : ""}</span>
         ${f.name ? `<b>${esc(f.name)}</b>` : ""}${f.extra.length ? ` <span class="muted">${esc(f.extra.join(" · "))}</span>` : ""}</li>`).join("")}</ul>`
     : `<p class="muted">Nothing named right here${mp.map.getZoom() < 13 ? "; zoom in for streets and buildings" : ""}.</p>`;
-  const p = mapPanel(`<h4>${esc(title || "This point")}</h4>${coordTable(lat, lon)}<div class="mp-pcnear"></div>
+  const p = mapPanel(`<h4>${esc(title || "This point")}</h4>${coordTable(lat, lon)}<div class="mp-pcnear"></div><div class="mp-rsnear"></div>
     <h4>What's here</h4>${list}
     <div class="mp-actions">
       ${canMark() ? `<button type="button" class="btn" data-act="mark">Add marker…</button>` : ""}
@@ -7235,6 +7247,7 @@ function mapShowDetails(lat, lon, point, title = null) {
     <div class="mp-form"></div>`);
   p.querySelector("[data-act=measure]").addEventListener("click", () => mapStartMeasure(lat, lon));
   p.querySelector("[data-act=mark]")?.addEventListener("click", () => mapMarkerForm(lat, lon));
+  mapRoadsideNearby(lat, lon, p);
   mapNearestPostcode(lat, lon).then((near) => {
     const slot = p.querySelector(".mp-pcnear");
     if (!near || !slot || mp.pin?.lat !== lat || mp.pin?.lon !== lon) return;
@@ -7596,4 +7609,188 @@ async function mapNearestPostcode(lat, lon) {
   } catch {
     return null;
   }
+}
+
+// ---- traffic lights and cameras (OpenStreetMap, kept on the hub)
+
+const MP_RS_ATTR = 'Road features © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors';
+// Kind -> name, the zoom it shows from (they're dense), and its swatch.
+const MP_RS = {
+  traffic_signals: { name: "Traffic lights", minZoom: 13, swatch: "mp-sw-signals" },
+  speed_camera: { name: "Speed cameras", one: "Speed camera", minZoom: 8, swatch: "mp-sw-speed" },
+  red_light_camera: { name: "Red-light cameras", one: "Red-light camera", minZoom: 8, swatch: "mp-sw-red" },
+  anpr: { name: "ANPR (number-plate) cameras", one: "ANPR (number-plate) camera", minZoom: 10, swatch: "mp-sw-anpr" },
+  cctv: { name: "CCTV cameras", one: "CCTV camera", minZoom: 13, swatch: "mp-sw-cctv" },
+};
+const MP_RS_LAYERS = ["mp-rs-signals", "mp-rs-cctv", "mp-rs-anpr", "mp-rs-anpr-t", "mp-rs-speed", "mp-rs-speed-t", "mp-rs-red", "mp-rs-red-t"];
+mp.rsOn = new Set();
+mp.rsById = new Map();
+
+function mapAddRoadsideLayers(map, dark, halo) {
+  const kind = (k) => ["==", ["get", "kind"], k];
+  const bold = ["Noto Sans Bold"];
+  map.addLayer({ id: "mp-rs-signals", type: "circle", source: "mp-roadside", filter: kind("traffic_signals"), paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 13, 2.5, 17, 5], "circle-color": "#1a1a1a", "circle-stroke-color": "#f5b400", "circle-stroke-width": 1.5 } });
+  map.addLayer({ id: "mp-rs-cctv", type: "circle", source: "mp-roadside", filter: kind("cctv"), paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 13, 3, 17, 5], "circle-color": "#1e88e5", "circle-stroke-color": halo, "circle-stroke-width": 1 } });
+  map.addLayer({ id: "mp-rs-anpr", type: "circle", source: "mp-roadside", filter: kind("anpr"), paint: { "circle-radius": 7, "circle-color": "#7b1fa2", "circle-stroke-color": halo, "circle-stroke-width": 1.5 } });
+  map.addLayer({ id: "mp-rs-anpr-t", type: "symbol", source: "mp-roadside", filter: kind("anpr"), layout: { "text-field": "A", "text-font": bold, "text-size": 10, "text-allow-overlap": true }, paint: { "text-color": "#ffffff" } });
+  map.addLayer({ id: "mp-rs-speed", type: "circle", source: "mp-roadside", filter: kind("speed_camera"), paint: { "circle-radius": 9, "circle-color": "#ffffff", "circle-stroke-color": "#d32f2f", "circle-stroke-width": 3 } });
+  map.addLayer({ id: "mp-rs-speed-t", type: "symbol", source: "mp-roadside", filter: kind("speed_camera"), layout: { "text-field": ["get", "limit"], "text-font": bold, "text-size": 9, "text-allow-overlap": true }, paint: { "text-color": "#111111" } });
+  map.addLayer({ id: "mp-rs-red", type: "circle", source: "mp-roadside", filter: kind("red_light_camera"), paint: { "circle-radius": 9, "circle-color": "#d32f2f", "circle-stroke-color": dark ? "#191919" : "#ffffff", "circle-stroke-width": 2 } });
+  map.addLayer({ id: "mp-rs-red-t", type: "symbol", source: "mp-roadside", filter: kind("red_light_camera"), layout: { "text-field": "RL", "text-font": bold, "text-size": 8, "text-allow-overlap": true }, paint: { "text-color": "#ffffff" } });
+}
+
+async function mapRoadsideStatus() {
+  try {
+    mp.rsStatus = await apiGet("/api/maps/roadside");
+  } catch {
+    mp.rsStatus = null;
+  }
+  mapRoadsideBar();
+  if (mp.rsStatus?.updating) {
+    clearTimeout(mp.rsPoll);
+    mp.rsPoll = setTimeout(() => { if (current?.kind === "map") mapRoadsideStatus(); }, 3000);
+  } else {
+    mapLoadRoadside();
+  }
+}
+
+// Whether the open map's area has been fetched (all of it inside one fetch).
+function mapRoadsideCovered() {
+  const b = mp.bounds;
+  if (!b || !mp.rsStatus) return false;
+  return mp.rsStatus.areas.some((a) => a.bbox[0] <= b[0][0] + 1e-6 && a.bbox[1] <= b[0][1] + 1e-6 && a.bbox[2] >= b[1][0] - 1e-6 && a.bbox[3] >= b[1][1] - 1e-6);
+}
+
+function mapRoadsideBar() {
+  const el = $(".mp-rs");
+  if (!el) return;
+  const st = mp.rsStatus;
+  const z = mp.map ? mp.map.getZoom() : 0;
+  const boxes = Object.entries(MP_RS).map(([k, d]) => `<label class="wf-inline"><input type="checkbox" data-rs="${k}" ${mp.rsOn.has(k) ? "checked" : ""}>
+      <span class="mp-sw ${d.swatch}"></span> ${esc(d.name)} <span class="muted">${st?.loaded ? st.totals[k].toLocaleString("en-GB") : ""}${mp.rsOn.has(k) && z < d.minZoom ? ` · zoom in (${d.minZoom}+)` : ""}</span></label>`).join("");
+  let foot = "";
+  const covered = mapRoadsideCovered();
+  if (st?.updating) {
+    foot = `<p class="muted">${esc(st.step || "working")}…</p>`;
+  } else if (st) {
+    const last = st.areas.length ? st.areas[st.areas.length - 1] : null;
+    foot = `<p class="muted">${st.loaded
+      ? `From OpenStreetMap${last?.osm_base ? `, as of ${esc(last.osm_base.slice(0, 10))}` : ""}; mapped by volunteers, so not complete (CCTV and ANPR least of all) and not an official list.${covered ? "" : " This map's area hasn't been fetched yet."}`
+      : "Not on the hub yet: they come from OpenStreetMap, fetched once for this map's area (a few minutes; about 25 MB for the UK)."}</p>`;
+    if (isAdmin() && mp.bounds) foot += `<button type="button" class="btn small ${covered ? "" : "primary"}" data-rs-fetch>${covered ? "Fetch again" : "Fetch for this map"}</button>`;
+    else if (!covered) foot += `<p class="muted">An admin can fetch them here.</p>`;
+  }
+  if (st?.error && !st.updating) foot += `<p class="warn-text">Last fetch failed: ${esc(st.error)}</p>`;
+  el.innerHTML = `<div class="mp-rs-kinds">${boxes}</div>${foot}`;
+  el.querySelectorAll("[data-rs]").forEach((b) => b.addEventListener("change", () => {
+    if (b.checked) mp.rsOn.add(b.dataset.rs); else mp.rsOn.delete(b.dataset.rs);
+    localStorage.setItem("pimon.map.roadside", JSON.stringify([...mp.rsOn]));
+    mapRoadsideBar();
+    mapLoadRoadside();
+  }));
+  const fetchBtn = el.querySelector("[data-rs-fetch]");
+  fetchBtn?.addEventListener("click", async () => {
+    fetchBtn.disabled = true;
+    const [[w, s], [e, n]] = mp.bounds;
+    try {
+      await apiSend("POST", "/api/maps/roadside/update", { s, w, n, e });
+    } catch (err) {
+      el.insertAdjacentHTML("beforeend", `<p class="warn-text">${esc(err.message)}</p>`);
+      return;
+    }
+    mapRoadsideStatus();
+  });
+}
+
+async function mapLoadRoadside() {
+  if (!mp.map?.getSource("mp-roadside")) return;
+  const z = mp.map.getZoom();
+  const kinds = [...mp.rsOn].filter((k) => z >= MP_RS[k].minZoom);
+  mapRoadsideBar();
+  if (!kinds.length || !mp.rsStatus?.loaded) { mp.rsFeatures = []; mapDrawRoadside(); return; }
+  const b = mp.map.getBounds();
+  const token = (mp.rsToken = (mp.rsToken || 0) + 1);
+  try {
+    const d = await apiGet(`/api/maps/roadside/within?kinds=${kinds.join(",")}&s=${b.getSouth().toFixed(5)}&w=${b.getWest().toFixed(5)}&n=${b.getNorth().toFixed(5)}&e=${b.getEast().toFixed(5)}`);
+    if (token !== mp.rsToken) return;
+    mp.rsById = new Map(d.features.map((f) => [f.id, f]));
+    mp.rsFeatures = d.features.map((f) => ({
+      type: "Feature",
+      properties: { id: f.id, kind: f.kind, limit: (f.tags.maxspeed || "").replace(/\s*mph$/i, "") },
+      geometry: { type: "Point", coordinates: [f.lon, f.lat] },
+    }));
+  } catch {
+    return;
+  }
+  mapDrawRoadside();
+}
+
+function mapDrawRoadside() {
+  mp.map?.getSource("mp-roadside")?.setData({ type: "FeatureCollection", features: mp.rsFeatures || [] });
+}
+
+const COMPASS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+function fmtDirection(v) {
+  const n = Number(v);
+  return v !== "" && Number.isFinite(n) ? `${v}° (${COMPASS[Math.round(((n % 360) + 360) % 360 / 22.5) % 16]})` : v;
+}
+
+function roadsideRows(f) {
+  const t = f.tags || {};
+  const rows = [];
+  const add = (k, v) => { if (v) rows.push([k, v]); };
+  add("Limit", t.maxspeed);
+  if (t.enforcement === "average_speed") add("Checks", "average speed (part of a section)");
+  add("Also", t.also);
+  add("Facing", fmtDirection(t["camera:direction"] || t.direction || ""));
+  add("Camera", t["camera:type"]);
+  add("Mounted on", t["camera:mount"]);
+  add("Watching", t["surveillance:zone"]);
+  add("Where", t.surveillance);
+  add("Operator", t.operator);
+  add("Reference", t.ref);
+  add("Name", t.name);
+  add("Crossing", t.crossing);
+  add("Button", t.button_operated === "yes" ? "push button" : t.button_operated === "no" ? "no button" : "");
+  add("Sound", t["traffic_signals:sound"]);
+  add("Description", t.description || t.note);
+  add("Last checked", t.check_date || t["survey:date"]);
+  return rows;
+}
+
+function mapShowRoadside(f) {
+  if (!f) return;
+  mp.pin = null;
+  mapDrawPin();
+  const d = MP_RS[f.kind];
+  const rows = roadsideRows(f);
+  const osm = f.id.startsWith("n") ? `https://www.openstreetmap.org/node/${f.id.slice(1)}` : "";
+  const p = mapPanel(`<h4>${esc(d.one || d.name)}</h4>
+    ${rows.length ? `<dl class="mp-coords">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>` : ""}
+    ${coordTable(f.lat, f.lon)}
+    <p class="muted">From OpenStreetMap${osm ? ` (<a href="${esc(osm)}" target="_blank" rel="noopener noreferrer">node ${esc(f.id.slice(1))}</a>)` : ""}; volunteers' mapping, not an official list.</p>
+    <div class="mp-actions">
+      <button type="button" class="btn" data-act="here">What's here?</button>
+      <button type="button" class="btn" data-act="measure">Measure from here</button>
+    </div>`);
+  p.querySelector("[data-act=here]").addEventListener("click", () => mapShowDetails(f.lat, f.lon));
+  p.querySelector("[data-act=measure]").addEventListener("click", () => mapStartMeasure(f.lat, f.lon));
+}
+
+async function mapRoadsideNearby(lat, lon, panel) {
+  if (!mp.rsStatus?.loaded) return;
+  let near;
+  try {
+    near = (await apiGet(`/api/maps/roadside/nearby?lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}`)).nearby;
+  } catch {
+    return;
+  }
+  const slot = panel.querySelector(".mp-rsnear");
+  if (!slot || !near.length || mp.pin?.lat !== lat || mp.pin?.lon !== lon) return;
+  slot.innerHTML = `<h4>Within 300 m</h4><ul class="mp-feats">${near.map((f, i) => `<li><a href="#" data-rs-i="${i}">${esc(MP_RS[f.kind].one || MP_RS[f.kind].name)}</a>
+    <span class="muted">${esc(fmtDistance(f.metres))}${f.tags.maxspeed ? ` · ${esc(f.tags.maxspeed)}` : ""}</span></li>`).join("")}</ul>`;
+  slot.querySelectorAll("[data-rs-i]").forEach((a) => a.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    mapShowRoadside(near[Number(a.dataset.rsI)]);
+  }));
 }

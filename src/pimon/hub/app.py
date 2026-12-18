@@ -25,6 +25,7 @@ from pimon.hub.maps import Maps, Markers, create_maps_router
 from pimon.hub.poller import NodeState, Poller
 from pimon.hub.postcodes import Postcodes
 from pimon.hub.profiles import Profiles, create_profiles_router
+from pimon.hub.roadside import Roadside
 from pimon.hub.store import Store
 
 log = logging.getLogger("pimon.hub")
@@ -113,6 +114,7 @@ def create_app(
     maps = Maps(poller, control, transport=transport)
     markers = Markers(store)
     postcodes = Postcodes(cfg.database.parent / "postcodes.db", transport=transport)
+    roadside = Roadside(cfg.database.parent / "roadside.db", transport=transport)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -123,6 +125,7 @@ def create_app(
         await images.stop()
         await maps.close()
         await postcodes.stop()
+        await roadside.stop()
         await assessments.stop()
         await poller.stop()
         store.close()
@@ -254,7 +257,7 @@ def create_app(
     app.include_router(create_cluster_router(cfg, poller, store, registry, assessments))
     app.include_router(create_assess_router(poller, assessments))
     app.include_router(create_profiles_router(store, profiles))
-    app.include_router(create_maps_router(store, maps, markers, postcodes))
+    app.include_router(create_maps_router(store, maps, markers, postcodes, roadside))
     app.include_router(
         create_images_router(cfg, store, images, control, poller, registry, profiles)
     )
