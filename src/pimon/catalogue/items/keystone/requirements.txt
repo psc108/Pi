@@ -8,14 +8,13 @@
 #     --only-binary :all:
 # and again for 3.13, where legacy-cgi is added.
 #
-# Raised above upper-constraints for advisories: dnspython>=2.9.2, mako>=1.4.2,
-# msgpack>=1.2.3, oauthlib>=4.0.1, pyjwt>=2.15.0, urllib3>=2.8.0,
-# werkzeug>=3.1.9 (Keystone's OAuth1 and token unit tests pass with them).
-# Held back: cryptography and pyopenssl, because Keystone 30.0.0 pins pysaml2
-# 7.5.4, which needs pyopenssl<24.3.0 and so cryptography<44. Their open
-# advisories are in TLS, X.509 path building, SECT curves and DTLS, none of
-# which this item uses: Keystone serves plain HTTP, reaches MySQL without TLS
-# and makes its tokens with Fernet (AES and HMAC). Raise them with Keystone.
+# Raised above upper-constraints for advisories: cryptography>=49.0.0,
+# dnspython>=2.9.2, mako>=1.4.2, msgpack>=1.2.3, oauthlib>=4.0.1,
+# pyjwt>=2.15.0, pyopenssl>=26.0.0, pysaml2>=7.5.5, urllib3>=2.8.0,
+# werkzeug>=3.1.9 (Keystone's token, receipt, credential, OAuth1 and
+# federation unit tests give the same results with them as without).
+# pysaml2 7.5.5 is what frees cryptography and pyopenssl: 7.5.4 capped
+# pyopenssl below 24.3 and so cryptography below 44.
 alembic==1.19.1
 amqp==5.3.1
 aniso8601==10.0.1
@@ -27,7 +26,7 @@ certifi==2026.11.20
 cffi==2.1.1
 charset-normalizer==3.5.0
 click==8.4.2
-cryptography==43.0.3
+cryptography==51.0.1
 debtcollector==3.1.0
 decorator==5.3.1
 defusedxml==0.7.1
@@ -85,9 +84,9 @@ pycadf==4.1.0
 pycparser==3.0
 pyjwt==2.15.0
 pymysql==1.2.0
-pyopenssl==24.2.1
+pyopenssl==26.5.1
 pyparsing==3.3.2
-pysaml2==7.5.4
+pysaml2==7.5.5
 python-dateutil==2.9.0.post0
 python-keystoneclient==6.0.0
 pytz==2026.3.post1
