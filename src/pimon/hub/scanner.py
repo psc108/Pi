@@ -58,6 +58,8 @@ def _get_local_subnets() -> list[str]:
     Returns a list of CIDR notation subnets (e.g. ['192.168.1.0/24']).
     """
     subnets = []
+
+    # Try netifaces first (if installed)
     try:
         import netifaces
 
@@ -71,17 +73,49 @@ def _get_local_subnets() -> list[str]:
                 if ip and netmask and not ip.startswith("127."):
                     network = ipaddress.IPv4Network(f"{ip}/{netmask}", strict=False)
                     subnets.append(str(network))
+        if subnets:
+            return subnets
     except ImportError:
-        # Fallback: try to guess from hostname
-        try:
-            hostname = socket.gethostname()
-            ip = socket.gethostbyname(hostname)
-            if not ip.startswith("127."):
-                # Assume /24 for simplicity
-                parts = ip.split(".")
-                subnets.append(f"{parts[0]}.{parts[1]}.{parts[2]}.0/24")
-        except socket.gaierror:
-            pass
+        pass
+
+    # Linux fallback: parse 'ip addr' output
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["ip", "-o", "-4", "addr", "show"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            for line in result.stdout.strip().split("\n"):
+                # Format: "2: eth0    inet 192.168.1.100/24 brd 192.168.1.255 ..."
+                parts = line.split()
+                if len(parts) >= 4 and parts[2] == "inet":
+                    cidr = parts[3]  # e.g. "192.168.1.100/24"
+                    if "/" in cidr:
+                        try:
+                            addr = ipaddress.IPv4Interface(cidr)
+                            if not addr.ip.is_loopback:
+                                subnets.append(str(addr.network))
+                        except ValueError:
+                            continue
+        if subnets:
+            return subnets
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        pass
+
+    # Final fallback: try socket method
+    try:
+        hostname = socket.gethostname()
+        ip = socket.gethostbyname(hostname)
+        if not ip.startswith("127."):
+            parts = ip.split(".")
+            subnets.append(f"{parts[0]}.{parts[1]}.{parts[2]}.0/24")
+    except socket.gaierror:
+        pass
+
     return subnets
 
 
