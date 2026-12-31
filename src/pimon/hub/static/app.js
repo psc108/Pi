@@ -395,7 +395,7 @@ async function renderFleet() {
 
   if (!nodes.length) {
     view.innerHTML = tiles + `<div class="panel empty">No nodes yet. Add Pis from <a href="#/cluster">Cluster</a> with a join code, or list them under <span class="mono">nodes:</span> in hub.yaml and restart the hub.</div>`;
-    wireScanPanel(); drawScanPanel();
+    wireScanPanel();  // Content already inline in tiles
     return;
   }
 
@@ -415,7 +415,7 @@ async function renderFleet() {
   const groups = data.groups || [];
   if (!groups.length) {
     view.innerHTML = tiles + `<div class="grid">${nodes.map(card).join("")}</div>`;
-    wireScanPanel(); drawScanPanel();
+    wireScanPanel();  // Content already inline in tiles
     return;
   }
   // Grouped, in update order; Pis without a group last.
@@ -428,7 +428,10 @@ async function renderFleet() {
       ${members.length ? `<div class="grid">${members.map(card).join("")}</div>` : `<div class="muted">No Pis in this group yet. <a href="#/cluster">Assign some</a>.</div>`}`;
   });
   view.innerHTML = tiles + sections.join("");
-  wireScanPanel(); drawScanPanel();
+  wireScanPanel();  // Content already inline in tiles
+  // Debug: check DOM state after render
+  const panelAfter = $("#scan-panel");
+  if (ns.results) console.log("[scan] after innerHTML: panel exists:", !!panelAfter, "panel.innerHTML length:", panelAfter?.innerHTML?.length, "panel display:", panelAfter ? getComputedStyle(panelAfter).display : "N/A");
 }
 
 // ---------------------------------------------------------------- failed units
