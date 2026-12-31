@@ -3,7 +3,7 @@
 Code-Point Open (OS OpenData) gives a point for each of Great Britain's
 postcode units: about 1.7 million, as OS grid eastings and northings. It has
 no boundaries (OS sells those) and no Northern Ireland. An admin fetches it on
-the Map page; the hub keeps it in its own SQLite file next to hub.db, so the
+the Map page; the map Pi keeps it in its own SQLite file, so the
 page works offline afterwards, and OS refreshes it every quarter.
 
 Positions stay as eastings and northings: the page converts the view to the
@@ -31,7 +31,7 @@ from typing import Any
 import httpx
 from fastapi import HTTPException
 
-log = logging.getLogger("pimon.hub.postcodes")
+log = logging.getLogger("pimon.mapsvc.postcodes")
 
 PRODUCT_URL = "https://api.os.uk/downloads/v1/products/CodePointOpen"
 DOWNLOADS_URL = f"{PRODUCT_URL}/downloads"
@@ -196,7 +196,7 @@ class Postcodes:
         if not self.path.exists():
             raise HTTPException(
                 status_code=404,
-                detail="postcodes aren't loaded on the hub: an admin can fetch "
+                detail="postcodes aren't loaded on the map Pi: an admin can fetch "
                 "them on the Map page",
             )
         return sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)

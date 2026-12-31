@@ -1,8 +1,8 @@
 """Road features for the Map page: traffic lights and cameras, from OpenStreetMap.
 
 Kiwix's map tiles leave these out, so an admin fetches them for a map's area
-from the public Overpass API, once; the hub keeps them in roadside.db next to
-hub.db, so the page works offline afterwards. Fetching another area adds to
+from the public Overpass API, once; the map Pi keeps them in roadside.db, so the
+page works offline afterwards. Fetching another area adds to
 what's kept, and fetching an area again replaces what was inside it.
 
 OpenStreetMap is mapped by volunteers: traffic lights are well covered, fixed
@@ -25,7 +25,7 @@ from typing import Any
 import httpx
 from fastapi import HTTPException
 
-log = logging.getLogger("pimon.hub.roadside")
+log = logging.getLogger("pimon.mapsvc.roadside")
 
 # Public Overpass servers, tried in turn: any one of them is often busy or
 # down for a while, and some answer an error page with HTTP 200.
@@ -198,7 +198,7 @@ class Roadside:
         if not self.path.exists():
             raise HTTPException(
                 status_code=404,
-                detail="road features aren't on the hub: an admin can fetch them "
+                detail="road features aren't on the map Pi: an admin can fetch them "
                 "on the Map page",
             )
         return sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)

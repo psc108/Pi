@@ -1,7 +1,7 @@
 """LoRa networks for the Map page: Meshtastic, MeshCore and LoRaWAN gateways.
 
 Public maps of these networks are fetched by an admin for a map's area and
-kept on the hub (mesh.db, next to hub.db), so the page works offline:
+kept by the map service on the map Pi (mesh.db), so the page works offline:
 
 * Meshtastic nodes, from two maps fed by Meshtastic's public MQTT server:
   meshtastic.liamcottle.net (which also has who hears whom) and meshmap.net.
@@ -36,7 +36,7 @@ from typing import Any
 import httpx
 from fastapi import HTTPException
 
-log = logging.getLogger("pimon.hub.mesh")
+log = logging.getLogger("pimon.mapsvc.mesh")
 
 NETS = ("meshtastic", "meshcore", "lorawan")
 LIAM_URL = "https://meshtastic.liamcottle.net/api/v1/nodes"
@@ -289,7 +289,7 @@ class Mesh:
         if not self.path.exists():
             raise HTTPException(
                 status_code=404,
-                detail="LoRa networks aren't on the hub: an admin can fetch them "
+                detail="LoRa networks aren't on the map Pi: an admin can fetch them "
                 "on the Map page",
             )
         return sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
