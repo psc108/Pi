@@ -415,7 +415,8 @@ async function renderFleet() {
   const groups = data.groups || [];
   if (!groups.length) {
     view.innerHTML = tiles + `<div class="grid">${nodes.map(card).join("")}</div>`;
-    wireScanPanel();  // Content already inline in tiles
+    wireScanPanel();
+    if (ns.results) { const p = $("#scan-panel"); console.log("[scan] DOM after render: exists:", !!p, "innerHTML.length:", p?.innerHTML?.length, "computedDisplay:", p ? getComputedStyle(p).display : "N/A"); }
     return;
   }
   // Grouped, in update order; Pis without a group last.
