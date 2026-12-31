@@ -21,12 +21,11 @@ from pimon.hub.cluster import Registry, create_cluster_router
 from pimon.hub.config import HubConfig
 from pimon.hub.control import AgentControl, create_router
 from pimon.hub.images import ImageStore, create_images_router
-from pimon.hub.maps import Maps, Markers, create_maps_router
-from pimon.hub.mesh import Mesh
+from pimon.hub.maphost import MapHost, create_maphost_router
+from pimon.hub.maps import Maps, create_maps_router
 from pimon.hub.poller import NodeState, Poller
-from pimon.hub.postcodes import Postcodes
 from pimon.hub.profiles import Profiles, create_profiles_router
-from pimon.hub.roadside import Roadside
+from pimon.hub.scanner import nmap_available, scan_network
 from pimon.hub.store import Store
 
 log = logging.getLogger("pimon.hub")
@@ -114,10 +113,7 @@ def create_app(
     images = ImageStore(cfg, store)
     profiles = Profiles(store)
     maps = Maps(poller, control, transport=transport)
-    markers = Markers(store)
-    postcodes = Postcodes(cfg.database.parent / "postcodes.db", transport=transport)
-    roadside = Roadside(cfg.database.parent / "roadside.db", transport=transport)
-    mesh = Mesh(cfg.database.parent / "mesh.db", transport=transport)
+    map_host = MapHost(cfg, store, poller, control, maps, transport=transport)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -126,10 +122,8 @@ def create_app(
         images.start()
         yield
         await images.stop()
+        await map_host.stop()
         await maps.close()
-        await postcodes.stop()
-        await roadside.stop()
-        await mesh.stop()
         await assessments.stop()
         await poller.stop()
         store.close()
@@ -287,13 +281,67 @@ def create_app(
             "series": store.client_series(name, mac.upper(), since),
         }
 
+    # ---- Network scanning for Raspberry Pi discovery ----
+
+    @app.get("/api/scan-network/status")
+    def scan_network_status() -> dict[str, Any]:
+        """Check if network scanning is available (nmap installed)."""
+        known_ips = {
+            s.config.url.split("//")[1].split(":")[0]
+            for s in poller.nodes.values()
+            if s.config.url.startswith("http")
+        }
+        return {
+            "available": nmap_available(),
+            "known_ips": list(known_ips),
+        }
+
+    @app.post("/api/scan-network")
+    async def run_scan_network(
+        subnet: str | None = None,
+        pis_only: bool = False,
+    ) -> dict[str, Any]:
+        """Scan the local network for Raspberry Pi devices.
+
+        Requires nmap to be installed. Returns devices with MAC addresses
+        matching Raspberry Pi Foundation OUI prefixes.
+        """
+        if not nmap_available():
+            raise HTTPException(
+                status_code=503,
+                detail="nmap is not installed. Install with: sudo apt install nmap",
+            )
+        # Get IPs of already-known nodes to mark them
+        known_ips = {
+            s.config.url.split("//")[1].split(":")[0]: s.config.name
+            for s in poller.nodes.values()
+            if s.config.url.startswith("http")
+        }
+        try:
+            devices = await scan_network(
+                subnet=subnet, check_agent_port=True, pis_only=pis_only
+            )
+        except RuntimeError as e:
+            raise HTTPException(status_code=500, detail=str(e)) from e
+        # Annotate devices with known node names
+        results = []
+        for d in devices:
+            info = d.to_dict()
+            info["known_as"] = known_ips.get(d.ip)
+            results.append(info)
+        return {
+            "devices": results,
+            "pis_found": sum(1 for d in devices if d.is_pi),
+            "total_found": len(devices),
+        }
+
     app.include_router(create_router(cfg, poller, store, control, assessments))
     app.include_router(create_cluster_router(cfg, poller, store, registry, assessments))
     app.include_router(create_assess_router(poller, assessments))
     app.include_router(create_profiles_router(store, profiles))
-    app.include_router(
-        create_maps_router(store, maps, markers, postcodes, roadside, mesh)
-    )
+    # The map host's fixed paths first: the base-map routes start with {node}.
+    app.include_router(create_maphost_router(map_host))
+    app.include_router(create_maps_router(maps))
     app.include_router(
         create_images_router(cfg, store, images, control, poller, registry, profiles)
     )

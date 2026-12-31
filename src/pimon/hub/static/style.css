@@ -74,6 +74,35 @@ h3 { font-size: 13px; margin: 0 0 8px; color: var(--text-secondary); font-weight
 .stat-tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 10px 16px; min-width: 130px; }
 .stat-tile .value { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .stat-tile .label { color: var(--text-secondary); font-size: 12px; }
+.stat-tile.tile-action { cursor: pointer; border-style: dashed; transition: border-color .15s, background .15s; }
+.stat-tile.tile-action:hover { border-color: var(--link); background: var(--surface-2); }
+.stat-tile.tile-action .value { font-size: 18px; color: var(--link); }
+
+/* network scanner */
+.scan-panel { margin-bottom: 16px; }
+.scan-panel:empty { display: none; }
+.scan-status { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; display: flex; align-items: center; gap: 10px; }
+.scan-status.scan-error { border-color: var(--serious); color: var(--serious); }
+.scan-summary { font-weight: 600; margin-bottom: 12px; }
+.scan-section { margin-bottom: 12px; }
+.scan-section h4 { font-size: 13px; margin: 0 0 8px; color: var(--text-secondary); font-weight: 600; }
+.scan-section summary { cursor: pointer; padding: 4px 0; }
+.scan-devices { display: flex; flex-direction: column; gap: 8px; }
+.scan-device {
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+}
+.scan-device.scan-known { border-color: var(--good); background: color-mix(in srgb, var(--good) 5%, var(--surface-1)); }
+.scan-device.scan-agent { border-color: var(--warning); background: color-mix(in srgb, var(--warning) 5%, var(--surface-1)); }
+.scan-device-info { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; min-width: 0; }
+.scan-device-status { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.scan-ip { font-weight: 600; font-variant-numeric: tabular-nums; }
+.scan-host { color: var(--text-primary); }
+.scan-mac { font-family: var(--font-mono); font-size: 12px; }
+.scan-vendor { font-size: 12px; }
+.scan-others .scan-device { padding: 6px 12px; }
+.spinner { width: 18px; height: 18px; border: 2px solid var(--border); border-top-color: var(--link); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
 .card {
@@ -634,7 +663,7 @@ tr.rtr-blocked td { background: color-mix(in srgb, var(--g-deauth, #ef4444) 10%,
 .good-text { color: var(--good); }
 .mp-layers { position: relative; }
 .mp-layers summary { cursor: pointer; user-select: none; }
-.mp-layers[open] .mp-rs, .mp-layers[open] .mp-mesh {
+.mp-layers[open] .mp-rs, .mp-layers[open] .mp-mesh, .mp-layers[open] .mp-host {
   position: absolute; z-index: 6; top: calc(100% + 6px); right: 0; width: 380px; max-width: 90vw;
   background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18); font-size: 13px;
@@ -642,6 +671,11 @@ tr.rtr-blocked td { background: color-mix(in srgb, var(--g-deauth, #ef4444) 10%,
 .mp-rs-kinds { display: flex; flex-direction: column; gap: 6px; }
 .mp-rs-kinds label { display: flex; align-items: center; gap: 6px; }
 .mp-rs p, .mp-mesh p { margin: 8px 0 4px; }
+.mp-host p { margin: 6px 0; }
+.mp-host select { max-width: 140px; }
+.mp-host progress { width: 100%; }
+.mp-host pre { max-height: 180px; overflow: auto; font-size: 11px; white-space: pre-wrap; }
+.mp-host-confirm, .mp-host-move { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 6px; }
 .mp-mesh > .wf-inline { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .mp-sw { display: inline-block; width: 12px; height: 12px; border-radius: 50%; box-sizing: border-box; flex: none; }
 .mp-sw-signals { background: #1a1a1a; border: 2px solid #f5b400; }

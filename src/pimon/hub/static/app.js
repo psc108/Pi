@@ -249,6 +249,110 @@ function nodeBadges(n) {
   return out.join("");
 }
 
+// ---------------------------------------------------------------- network scanner
+// Discover Raspberry Pis on the local network using nmap.
+
+const ns = { scanning: false, results: null, error: null, available: null };
+
+async function checkScannerAvailable() {
+  try {
+    const data = await api("/api/scan-network/status");
+    ns.available = data.available;
+  } catch { ns.available = false; }
+}
+
+async function runNetworkScan(pis_only = false) {
+  if (ns.scanning) return;
+  ns.scanning = true;
+  ns.error = null;
+  drawScanPanel();
+  try {
+    const resp = await fetch("/api/scan-network" + (pis_only ? "?pis_only=true" : ""), {
+      method: "POST",
+      headers: { Accept: "application/json", "X-Csrf": "1" },
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.detail || `${resp.status} ${resp.statusText}`);
+    }
+    ns.results = await resp.json();
+  } catch (e) {
+    ns.error = e.message || "Scan failed";
+  } finally {
+    ns.scanning = false;
+    drawScanPanel();
+  }
+}
+
+function drawScanPanel() {
+  const panel = $("#scan-panel");
+  if (!panel) return;
+
+  if (ns.scanning) {
+    panel.innerHTML = `<div class="scan-status"><span class="spinner"></span> Scanning network for Raspberry Pis...</div>`;
+    return;
+  }
+  if (ns.error) {
+    panel.innerHTML = `<div class="scan-status scan-error">Scan failed: ${esc(ns.error)}</div>`;
+    return;
+  }
+  if (!ns.results) {
+    panel.innerHTML = "";
+    return;
+  }
+
+  const { devices, pis_found, total_found } = ns.results;
+  const pis = devices.filter((d) => d.is_pi);
+  const others = devices.filter((d) => !d.is_pi);
+
+  let html = `<div class="scan-summary">${pis_found} Pi${pis_found !== 1 ? "s" : ""} found on the network (${total_found} devices total)</div>`;
+
+  if (pis.length) {
+    html += `<div class="scan-section"><h4>Raspberry Pis</h4><div class="scan-devices">`;
+    for (const d of pis) {
+      const status = d.known_as ? "known" : d.agent_port_open ? "agent" : "new";
+      const statusLabel = d.known_as ? `Already added as ${esc(d.known_as)}`
+        : d.agent_port_open ? "Agent responding" : "No agent";
+      const addBtn = d.known_as ? ""
+        : `<a href="#/cluster" class="btn small primary">Add to fleet</a>`;
+      html += `<div class="scan-device scan-${status}">
+        <div class="scan-device-info">
+          <span class="scan-ip">${esc(d.ip)}</span>
+          ${d.hostname ? `<span class="scan-host">${esc(d.hostname)}</span>` : ""}
+          ${d.mac ? `<span class="scan-mac muted">${esc(d.mac)}</span>` : ""}
+        </div>
+        <div class="scan-device-status">
+          <span class="badge s-${status === "known" ? "good" : status === "agent" ? "warning" : "offline"}">${statusLabel}</span>
+          ${addBtn}
+        </div>
+      </div>`;
+    }
+    html += `</div></div>`;
+  }
+
+  if (others.length && !$("#scan-pis-only")?.checked) {
+    html += `<details class="scan-section"><summary class="muted">${others.length} other device${others.length !== 1 ? "s" : ""}</summary><div class="scan-devices scan-others">`;
+    for (const d of others) {
+      html += `<div class="scan-device">
+        <span class="scan-ip">${esc(d.ip)}</span>
+        ${d.hostname ? `<span class="scan-host muted">${esc(d.hostname)}</span>` : ""}
+        ${d.vendor ? `<span class="scan-vendor muted">${esc(d.vendor)}</span>` : ""}
+      </div>`;
+    }
+    html += `</div></details>`;
+  }
+
+  panel.innerHTML = html;
+}
+
+function wireScanPanel() {
+  const btn = $("#scan-btn");
+  if (btn && !btn.dataset.wired) {
+    btn.dataset.wired = "1";
+    btn.addEventListener("click", () => runNetworkScan($("#scan-pis-only")?.checked));
+  }
+}
+
 async function renderFleet() {
   setCrumbs("");
   const data = await api("/api/nodes");
@@ -259,15 +363,26 @@ async function renderFleet() {
   const updates = nodes.reduce((a, n) => a + (n.updates || 0), 0);
   const failedUnits = nodes.reduce((a, n) => a + (n.failed_units || 0), 0);
 
+  // Check if network scanning is available (nmap installed)
+  if (ns.available === null) await checkScannerAvailable();
+
+  const scanTile = ns.available && isAdmin() ? `
+    <button type="button" class="stat-tile tile-action" id="scan-btn" title="Scan local network for Raspberry Pis">
+      <div class="value">Scan</div><div class="label">Find Pis on network</div>
+    </button>` : "";
+
   const tiles = `<div class="fleet-stats">
     <div class="stat-tile"><div class="value">${online}/${nodes.length}</div><div class="label">Nodes online</div></div>
     <div class="stat-tile"><div class="value">${alerts}</div><div class="label">Nodes needing attention</div></div>
     <div class="stat-tile"><div class="value">${updates}</div><div class="label">Pending package updates</div></div>
     <a class="stat-tile${failedUnits ? " tile-warn" : ""}" href="#/units"><div class="value">${failedUnits}</div><div class="label">Failed systemd units</div></a>
-  </div>`;
+    ${scanTile}
+  </div>
+  <div id="scan-panel" class="scan-panel admin-only"></div>`;
 
   if (!nodes.length) {
     view.innerHTML = tiles + `<div class="panel empty">No nodes yet. Add Pis from <a href="#/cluster">Cluster</a> with a join code, or list them under <span class="mono">nodes:</span> in hub.yaml and restart the hub.</div>`;
+    wireScanPanel(); drawScanPanel();
     return;
   }
 
@@ -287,6 +402,7 @@ async function renderFleet() {
   const groups = data.groups || [];
   if (!groups.length) {
     view.innerHTML = tiles + `<div class="grid">${nodes.map(card).join("")}</div>`;
+    wireScanPanel(); drawScanPanel();
     return;
   }
   // Grouped, in update order; Pis without a group last.
@@ -299,6 +415,7 @@ async function renderFleet() {
       ${members.length ? `<div class="grid">${members.map(card).join("")}</div>` : `<div class="muted">No Pis in this group yet. <a href="#/cluster">Assign some</a>.</div>`}`;
   });
   view.innerHTML = tiles + sections.join("");
+  wireScanPanel(); drawScanPanel();
 }
 
 // ---------------------------------------------------------------- failed units
@@ -7102,6 +7219,7 @@ function ensureMapLayout() {
       <label class="wf-inline" title="Great Britain's postcodes, from Ordnance Survey's Code-Point Open"><input type="checkbox" class="mp-pc"> Postcodes</label>
       <details class="mp-layers"><summary>Traffic lights &amp; cameras</summary><div class="mp-rs"></div></details>
       <details class="mp-layers"><summary>LoRa networks</summary><div class="mp-mesh"></div></details>
+      <details class="mp-layers mp-hostd"><summary class="mp-host-sum">Map Pi</summary><div class="mp-host"></div></details>
     </div>
     <div class="mp-pcbar" role="status" aria-live="polite"></div>
     <div class="mp-results" role="status" aria-live="polite"></div>
@@ -7140,6 +7258,7 @@ function ensureMapLayout() {
 
 async function buildMapPage() {
   ensureMapLayout();
+  mapHostStatus();
   const status = $(".mp-status");
   let d;
   try {
@@ -7745,6 +7864,125 @@ function mapFlyTo(lat, lon, zoom, title = null) {
 const MP_PC_ATTR = "Postcodes: contains OS data © Crown copyright and database right; contains Royal Mail data © Royal Mail copyright and database right";
 const mapPcLevel = (z) => (z >= 15 ? "unit" : z >= 12.5 ? "sector" : z >= 9 ? "district" : "area");
 
+// ---- the map Pi: where markers and layers live, and moving them
+
+async function mapHostStatus() {
+  try {
+    mp.host = await apiGet("/api/maps/host");
+  } catch (err) {
+    mp.host = { error: err.message };
+  }
+  const was = mp.hostMoving;
+  mp.hostMoving = ["preparing", "copying", "finishing"].includes(mp.host?.move?.status);
+  mapHostBar();
+  clearTimeout(mp.hostPoll);
+  if (mp.hostMoving) {
+    mp.hostPoll = setTimeout(() => { if (current?.kind === "map") mapHostStatus(); }, 2000);
+  } else if (was) {
+    // Finished: the layers may now come from another Pi.
+    mapLoadMarkers();
+    mapPostcodeStatus();
+    mapRoadsideStatus();
+    mapMeshStatus();
+  }
+}
+
+function mapHostBar() {
+  const el = $(".mp-host");
+  const sum = $(".mp-host-sum");
+  if (!el) return;
+  const h = mp.host || {};
+  const admin = isAdmin();
+  const mv = h.move || {};
+  sum.innerHTML = h.node ? `Map Pi: ${esc(h.node)}` : `Map Pi: <span class="warn-text">none</span>`;
+  if (h.error) {
+    el.innerHTML = `<p class="warn-text">${esc(h.error)}</p>`;
+    return;
+  }
+  const parts = [];
+  if (!h.node) {
+    parts.push(`<p>No Pi has the <a href="#/catalogue/map">Map</a> item yet, so there's nowhere to keep markers, postcodes, road features or LoRa nodes. Install it on the Pi that should hold the map (with the Kiwix server, for the map itself).</p>`);
+  } else {
+    const info = h.info;
+    const sizes = info?.sizes ? Object.values(info.sizes).reduce((a, b) => a + b, 0) : 0;
+    parts.push(`<p>Markers and layers live on <b>${esc(h.node)}</b>${info ? `: ${info.markers.toLocaleString("en-GB")} marker${info.markers === 1 ? "" : "s"}, ${fmtBytes(sizes)} of layers` : ""}.</p>`);
+    if (h.problem) parts.push(`<p class="warn-text">${esc(h.problem)}</p>`);
+    const others = (h.hosts || []).filter((n) => n !== h.node);
+    if (admin && others.length && !mp.hostMoving) {
+      parts.push(`<p class="muted">Also with the Map item: ${others.map(esc).join(", ")}. Use one of them as it stands, without copying anything:
+        <select class="mp-host-use">${others.map((n) => `<option>${esc(n)}</option>`).join("")}</select>
+        <button type="button" class="btn small" data-host="use">Use it</button></p>`);
+    }
+  }
+  const lg = h.legacy || {};
+  if (lg.available) {
+    const what = [lg.markers ? `${lg.markers} marker${lg.markers === 1 ? "" : "s"}` : "",
+      ...Object.entries(lg.sizes || {}).map(([n, s]) => `${n.replace(".db", "")} ${fmtBytes(s)}`)].filter(Boolean).join(", ");
+    parts.push(`<p>The hub still holds the map data from before the Map item (${esc(what)}).${h.node
+      ? (admin ? ` Bring it to ${esc(h.node)}? It replaces what's there.` : " An admin can bring it to the map Pi here.")
+      : " It can go to the first map Pi once one is installed."}</p>`);
+    if (h.node && admin && !mp.hostMoving) parts.push(`<button type="button" class="btn small primary" data-host="move" data-target="${esc(h.node)}">Bring it to ${esc(h.node)}</button>`);
+  }
+  if (h.node && admin && !mp.hostMoving) {
+    const targets = (h.hosts || []).filter((n) => n !== h.node);
+    parts.push(targets.length
+      ? `<p><b>Move the map</b> to another Pi: its markers, layers and map ZIM files are copied over the LAN and checked, then the page switches to it.
+          <select class="mp-host-to">${targets.map((n) => `<option>${esc(n)}</option>`).join("")}</select>
+          <button type="button" class="btn small" data-host="move">Move…</button></p>`
+      : `<p class="muted">To move the map to another Pi, install the <a href="#/catalogue/map">Map</a> item there first (and the <a href="#/catalogue/kiwix">Kiwix server</a>, if this map Pi has map ZIM files).</p>`);
+  }
+  if (mp.hostConfirm) {
+    const { target } = mp.hostConfirm;
+    const source = h.node && h.node !== target ? h.node : "the hub";
+    parts.push(`<div class="mp-host-confirm"><p>Copy the map from <b>${esc(source)}</b> to <b>${esc(target)}</b>? It replaces any map data already on ${esc(target)}. ${esc(source)} takes no new markers or fetches until it's done, and keeps its copy until you remove its Map item.</p>
+      <button type="button" class="btn small primary" data-host="go">Move</button> <button type="button" class="btn small" data-host="no">Cancel</button></div>`);
+  }
+  if (mv.status && mv.status !== "idle") {
+    const pct = mv.bytes_total ? Math.min(100, Math.round((mv.bytes_done || 0) * 100 / mv.bytes_total)) : null;
+    const head = mp.hostMoving
+      ? `Moving the map from ${esc(mv.source)} to ${esc(mv.target)}: ${esc(mv.step || "working")}…${pct !== null && mv.status === "copying" ? ` ${pct}% of ${fmtBytes(mv.bytes_total)}` : ""}`
+      : mv.status === "success" ? `<span class="good-text">Moved the map from ${esc(mv.source)} to ${esc(mv.target)}.</span>${mv.source !== "hub" ? ` Remove the Map item from ${esc(mv.source)} once you're happy.` : ""}`
+        : `<span class="warn-text">Moving the map to ${esc(mv.target)} ${mv.status === "stopped" ? "was stopped" : "failed"}: ${esc(mv.error || "")}</span> The map stays on ${esc(mv.source)}; moving again resumes the copy.`;
+    parts.push(`<div class="mp-host-move"><p>${head}</p>${pct !== null && mp.hostMoving ? `<progress max="100" value="${pct}"></progress>` : ""}
+      ${mp.hostMoving && admin ? `<button type="button" class="btn small" data-host="stop">Stop</button>` : ""}
+      ${(mv.log || []).length ? `<details><summary class="muted">Log</summary><pre class="mono">${esc(mv.log.join("\n"))}</pre></details>` : ""}</div>`);
+  }
+  el.innerHTML = parts.join("");
+  const act = async (fn) => {
+    try {
+      await fn();
+    } catch (err) {
+      el.insertAdjacentHTML("beforeend", `<p class="warn-text">${esc(err.message)}</p>`);
+      return;
+    }
+    mapHostStatus();
+  };
+  el.querySelectorAll("[data-host]").forEach((b) => b.addEventListener("click", () => {
+    const what = b.dataset.host;
+    if (what === "move") {
+      mp.hostConfirm = { target: b.dataset.target || el.querySelector(".mp-host-to")?.value };
+      mapHostBar();
+    } else if (what === "no") {
+      mp.hostConfirm = null;
+      mapHostBar();
+    } else if (what === "go") {
+      const target = mp.hostConfirm.target;
+      mp.hostConfirm = null;
+      b.disabled = true;
+      act(() => apiSend("POST", "/api/maps/host/move", { target }));
+    } else if (what === "stop") {
+      b.disabled = true;
+      act(() => apiSend("POST", "/api/maps/host/move/cancel"));
+    } else if (what === "use") {
+      b.disabled = true;
+      act(async () => {
+        await apiSend("POST", "/api/maps/host/use", { node: el.querySelector(".mp-host-use").value });
+        mp.hostMoving = true; // reload the layers from it once the status is back
+      });
+    }
+  }));
+}
+
 async function mapPostcodeStatus() {
   try {
     mp.pcStatus = await apiGet("/api/maps/postcodes");
@@ -7770,9 +8008,9 @@ function mapPostcodeBar() {
     html = `<span class="muted">Postcodes: ${esc(st.step || "working")}…</span>`;
   } else if (mp.pcOn && st && !st.loaded) {
     html = admin
-      ? `<span>Postcodes aren't on the hub yet. Fetch Great Britain's postcodes (about 1.7 million points, a 14 MB download) from Ordnance Survey's free Code-Point Open?</span>
+      ? `<span>Postcodes aren't on the map Pi yet. Fetch Great Britain's postcodes (about 1.7 million points, a 14 MB download) from Ordnance Survey's free Code-Point Open?</span>
          <button type="button" class="btn small primary" data-pc="fetch">Fetch postcodes</button>`
-      : `<span class="muted">Postcodes aren't on the hub yet: an admin can fetch them here.</span>`;
+      : `<span class="muted">Postcodes aren't on the map Pi yet: an admin can fetch them here.</span>`;
   } else if (mp.pcOn && st?.loaded) {
     const rm = st.royal_mail_date ? `${st.royal_mail_date.slice(0, 4)}-${st.royal_mail_date.slice(4, 6)}-${st.royal_mail_date.slice(6)}` : "";
     html = `<span class="muted">Postcodes: Code-Point Open ${esc(st.version)}${rm ? ` (Royal Mail ${esc(rm)})` : ""} · ${st.units.toLocaleString("en-GB")} in Great Britain · points, not boundaries${mp.pcMore ? " · zoom in to see them all" : ""}</span>
@@ -7918,7 +8156,7 @@ function mapRoadsideBar() {
     const last = st.areas.length ? st.areas[st.areas.length - 1] : null;
     foot = `<p class="muted">${st.loaded
       ? `From OpenStreetMap${last?.osm_base ? `, as of ${esc(last.osm_base.slice(0, 10))}` : ""}; mapped by volunteers, so not complete (CCTV and ANPR least of all) and not an official list.${covered ? "" : " This map's area hasn't been fetched yet."}`
-      : "Not on the hub yet: they come from OpenStreetMap, fetched once for this map's area (a few minutes; about 25 MB for the UK)."}</p>`;
+      : "Not on the map Pi yet: they come from OpenStreetMap, fetched once for this map's area (a few minutes; about 25 MB for the UK)."}</p>`;
     if (isAdmin() && mp.bounds) foot += `<button type="button" class="btn small ${covered ? "" : "primary"}" data-rs-fetch>${covered ? "Fetch again" : "Fetch for this map"}</button>`;
     else if (!covered) foot += `<p class="muted">An admin can fetch them here.</p>`;
   }
@@ -8115,7 +8353,7 @@ function mapMeshBar() {
     const last = st.fetches.length ? Math.max(...st.fetches.map((f) => f.fetched)) : null;
     foot += `<p class="muted">${st.loaded
       ? `From public maps, fetched ${esc(fmtAgo(last))}. Only nodes whose owners publish them, often with their position rounded; fainter ones haven't been heard for a week. Grey gateways are offline.${covered ? "" : " This map's area hasn't been fetched yet."}`
-      : "Not on the hub yet: they come from public Meshtastic, MeshCore and LoRaWAN maps, fetched once for this map's area (about 25 MB; a minute or so)."}</p>`;
+      : "Not on the map Pi yet: they come from public Meshtastic, MeshCore and LoRaWAN maps, fetched once for this map's area (about 25 MB; a minute or so)."}</p>`;
     if (isAdmin() && mp.bounds) foot += `<button type="button" class="btn small ${covered ? "" : "primary"}" data-mesh-fetch>${covered ? "Fetch again" : "Fetch for this map"}</button>`;
     else if (!covered) foot += `<p class="muted">An admin can fetch them here.</p>`;
   }
