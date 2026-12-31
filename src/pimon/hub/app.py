@@ -25,7 +25,7 @@ from pimon.hub.maphost import MapHost, create_maphost_router
 from pimon.hub.maps import Maps, create_maps_router
 from pimon.hub.poller import NodeState, Poller
 from pimon.hub.profiles import Profiles, create_profiles_router
-from pimon.hub.scanner import nmap_available, scan_network
+from pimon.hub.scanner import get_subnet_diagnostic, nmap_available, scan_network
 from pimon.hub.store import Store
 
 log = logging.getLogger("pimon.hub")
@@ -291,9 +291,13 @@ def create_app(
             for s in poller.nodes.values()
             if s.config.url.startswith("http")
         }
+        diag = get_subnet_diagnostic()
         return {
             "available": nmap_available(),
             "known_ips": list(known_ips),
+            "subnets": diag["detected_subnets"],
+            "detection_method": diag["detection_method"],
+            "diagnostic": diag,
         }
 
     @app.post("/api/scan-network")

@@ -52,10 +52,11 @@ class DiscoveredDevice:
         }
 
 
-def _get_local_subnets() -> list[str]:
+def _get_local_subnets() -> tuple[list[str], str]:
     """Get the local network subnets to scan.
 
-    Returns a list of CIDR notation subnets (e.g. ['192.168.1.0/24']).
+    Returns a tuple of (subnets, method) where subnets is a list of CIDR
+    notation subnets and method describes how they were detected.
     """
     subnets = []
 
@@ -74,9 +75,10 @@ def _get_local_subnets() -> list[str]:
                     network = ipaddress.IPv4Network(f"{ip}/{netmask}", strict=False)
                     subnets.append(str(network))
         if subnets:
-            return subnets
+            log.info("Detected subnets via netifaces: %s", subnets)
+            return subnets, "netifaces"
     except ImportError:
-        pass
+        log.debug("netifaces not installed, trying ip command")
 
     # Linux fallback: parse 'ip addr' output
     import subprocess
@@ -88,6 +90,7 @@ def _get_local_subnets() -> list[str]:
             text=True,
             timeout=5,
         )
+        log.debug("ip addr output: %s", result.stdout)
         if result.returncode == 0:
             for line in result.stdout.strip().split("\n"):
                 # Format: "2: eth0    inet 192.168.1.100/24 brd 192.168.1.255 ..."
@@ -102,21 +105,58 @@ def _get_local_subnets() -> list[str]:
                         except ValueError:
                             continue
         if subnets:
-            return subnets
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        pass
+            log.info("Detected subnets via ip command: %s", subnets)
+            return subnets, "ip_command"
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+        log.warning("ip command failed: %s", e)
 
     # Final fallback: try socket method
     try:
         hostname = socket.gethostname()
         ip = socket.gethostbyname(hostname)
+        log.debug("Socket hostname=%s ip=%s", hostname, ip)
         if not ip.startswith("127."):
             parts = ip.split(".")
             subnets.append(f"{parts[0]}.{parts[1]}.{parts[2]}.0/24")
-    except socket.gaierror:
+            log.info("Detected subnets via socket: %s", subnets)
+            return subnets, "socket"
+    except socket.gaierror as e:
+        log.warning("Socket method failed: %s", e)
+
+    return subnets, "none"
+
+
+def get_subnet_diagnostic() -> dict[str, Any]:
+    """Return diagnostic info about subnet detection."""
+    import subprocess
+
+    diag: dict[str, Any] = {"netifaces_available": False, "ip_command_output": None}
+
+    try:
+        import netifaces
+
+        diag["netifaces_available"] = True
+        diag["netifaces_interfaces"] = netifaces.interfaces()
+    except ImportError:
         pass
 
-    return subnets
+    try:
+        result = subprocess.run(
+            ["ip", "-o", "-4", "addr", "show"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        diag["ip_command_output"] = result.stdout
+        diag["ip_command_returncode"] = result.returncode
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+        diag["ip_command_error"] = str(e)
+
+    subnets, method = _get_local_subnets()
+    diag["detected_subnets"] = subnets
+    diag["detection_method"] = method
+
+    return diag
 
 
 def _is_pi_mac(mac: str | None) -> bool:
@@ -209,7 +249,11 @@ async def scan_network(
             "nmap is not installed. Install it with: sudo apt install nmap"
         )
 
-    subnets = [subnet] if subnet else _get_local_subnets()
+    if subnet:
+        subnets = [subnet]
+    else:
+        subnets, method = _get_local_subnets()
+        log.info("Subnet detection method: %s", method)
     if not subnets:
         raise RuntimeError("Could not determine local subnet to scan")
 
