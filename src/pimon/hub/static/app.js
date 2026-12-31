@@ -290,7 +290,7 @@ function getScanPanelHtml() {
     return `<div class="scan-status"><span class="spinner"></span> Scanning network for Raspberry Pis...</div>`;
   }
   if (ns.error) {
-    return `<div class="scan-status scan-error">Scan failed: ${esc(ns.error)}</div>`;
+    return `<div class="scan-status scan-error">Scan failed: ${esc(ns.error)} <button type="button" class="btn small" id="scan-clear">Clear</button></div>`;
   }
   if (!ns.results) {
     return "";
@@ -300,7 +300,7 @@ function getScanPanelHtml() {
   const pis = devices.filter((d) => d.is_pi);
   const others = devices.filter((d) => !d.is_pi);
 
-  let html = `<div class="scan-summary">${pis_found} Pi${pis_found !== 1 ? "s" : ""} found on the network (${total_found} devices total)</div>`;
+  let html = `<div class="scan-summary">${pis_found} Pi${pis_found !== 1 ? "s" : ""} found on the network (${total_found} devices total) <button type="button" class="btn small" id="scan-clear">Clear</button></div>`;
 
   if (pis.length) {
     html += `<div class="scan-section"><h4>Raspberry Pis</h4><div class="scan-devices">`;
@@ -351,6 +351,15 @@ function wireScanPanel() {
     btn.dataset.wired = "1";
     btn.addEventListener("click", () => runNetworkScan($("#scan-pis-only")?.checked));
   }
+  const clear = $("#scan-clear");
+  if (clear && !clear.dataset.wired) {
+    clear.dataset.wired = "1";
+    clear.addEventListener("click", () => {
+      ns.results = null;
+      ns.error = null;
+      drawScanPanel();
+    });
+  }
 }
 
 async function renderFleet() {
@@ -372,7 +381,9 @@ async function renderFleet() {
     </button>` : "";
 
   // Build scan panel content inline to avoid :empty CSS flash on poll refresh.
+  // No admin-only class: the scan button already has the isAdmin() check.
   const scanPanelContent = getScanPanelHtml();
+  if (ns.results) console.log("[scan] renderFleet: ns.results exists, panelContent length:", scanPanelContent.length);
   const tiles = `<div class="fleet-stats">
     <div class="stat-tile"><div class="value">${online}/${nodes.length}</div><div class="label">Nodes online</div></div>
     <div class="stat-tile"><div class="value">${alerts}</div><div class="label">Nodes needing attention</div></div>
@@ -380,7 +391,7 @@ async function renderFleet() {
     <a class="stat-tile${failedUnits ? " tile-warn" : ""}" href="#/units"><div class="value">${failedUnits}</div><div class="label">Failed systemd units</div></a>
     ${scanTile}
   </div>
-  <div id="scan-panel" class="scan-panel admin-only">${scanPanelContent}</div>`;
+  <div id="scan-panel" class="scan-panel">${scanPanelContent}</div>`;
 
   if (!nodes.length) {
     view.innerHTML = tiles + `<div class="panel empty">No nodes yet. Add Pis from <a href="#/cluster">Cluster</a> with a join code, or list them under <span class="mono">nodes:</span> in hub.yaml and restart the hub.</div>`;
