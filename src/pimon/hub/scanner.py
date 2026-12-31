@@ -83,9 +83,11 @@ def _get_local_subnets() -> tuple[list[str], str]:
     # Linux fallback: parse 'ip addr' output
     import subprocess
 
+    # Find ip command - might not be in PATH for systemd services
+    ip_cmd = shutil.which("ip") or "/usr/sbin/ip"
     try:
         result = subprocess.run(
-            ["ip", "-o", "-4", "addr", "show"],
+            [ip_cmd, "-o", "-4", "addr", "show"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -140,15 +142,18 @@ def get_subnet_diagnostic() -> dict[str, Any]:
     except ImportError:
         pass
 
+    ip_cmd = shutil.which("ip") or "/usr/sbin/ip"
+    diag["ip_command_path"] = ip_cmd
     try:
         result = subprocess.run(
-            ["ip", "-o", "-4", "addr", "show"],
+            [ip_cmd, "-o", "-4", "addr", "show"],
             capture_output=True,
             text=True,
             timeout=5,
         )
         diag["ip_command_output"] = result.stdout
         diag["ip_command_returncode"] = result.returncode
+        diag["ip_command_stderr"] = result.stderr
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
         diag["ip_command_error"] = str(e)
 
