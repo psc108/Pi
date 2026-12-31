@@ -9,7 +9,8 @@ block plain-HTTP tiles on an HTTPS page) and only for signed-in users.
 The relay is narrow: only nodes whose Kiwix item is installed, only books
 that kiwix-serve lists as maps, and only paths inside that book.
 
-Markers people drop on the map are kept on the hub, for everyone to see.
+The Map page's own layers (markers, postcodes, road features, LoRa nodes)
+live on whichever Pi has the Map item: see `pimon.hub.maphost`.
 """
 
 from __future__ import annotations
@@ -18,22 +19,16 @@ import asyncio
 import html
 import logging
 import re
-import sqlite3
 import time
 import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
-from pydantic import BaseModel, Field, field_validator
+from fastapi import APIRouter, HTTPException, Response
 
-from pimon.hub.control import AgentControl, require_csrf_header
-from pimon.hub.mesh import NETS, Mesh
+from pimon.hub.control import AgentControl
 from pimon.hub.poller import Poller
-from pimon.hub.postcodes import LEVELS, Postcodes
-from pimon.hub.roadside import KINDS, Roadside
-from pimon.hub.store import Store
 
 log = logging.getLogger("pimon.hub.maps")
 
@@ -138,6 +133,9 @@ class Maps:
             transport=transport, timeout=_TIMEOUT, follow_redirects=False
         )
         self._cached: tuple[float, list[dict[str, Any]]] | None = None
+        # The catalogue items installed on each online node, from the same scan;
+        # None for one that couldn't be asked. Replaced whole after each scan.
+        self.installed: dict[str, set[str] | None] = {}
         self._lock = asyncio.Lock()
 
     async def close(self) -> None:
@@ -152,7 +150,9 @@ class Maps:
             host = f"[{host}]"
         return f"http://{host}:{KIWIX_PORT}"
 
-    async def _node_maps(self, name: str) -> list[dict[str, Any]]:
+    async def _node_maps(
+        self, name: str, installed: dict[str, set[str] | None]
+    ) -> list[dict[str, Any]]:
         state = self.poller.nodes.get(name)
         if (
             state is None
@@ -160,12 +160,19 @@ class Maps:
             or not self.control.cfg.control_enabled(state.config)
         ):
             return []
+        installed[name] = None
         try:
             status = await self.control.call(state, "GET", "/catalogue")
         except HTTPException:
             return []
-        kiwix = ((status or {}).get("installed") or {}).get("kiwix") or {}
-        if kiwix.get("state") != "installed":
+        items = (status or {}).get("installed") or {}
+        have = {
+            k
+            for k, v in items.items()
+            if isinstance(v, dict) and v.get("state") == "installed"
+        }
+        installed[name] = have
+        if "kiwix" not in have:
             return []
         try:
             resp = await self._client.get(
@@ -190,10 +197,12 @@ class Maps:
                 and age < (REFRESH_MIN_S if refresh else LIST_TTL_S)
             ):
                 return self._cached[1]
+            installed: dict[str, set[str] | None] = {}
             found = await asyncio.gather(
-                *(self._node_maps(n) for n in sorted(self.poller.nodes))
+                *(self._node_maps(n, installed) for n in sorted(self.poller.nodes))
             )
             maps = [m for per_node in found for m in per_node]
+            self.installed = installed
             self._cached = (time.monotonic(), maps)
             return maps
 
@@ -268,246 +277,14 @@ class Maps:
         return out[:20]
 
 
-MARKERS_SCHEMA = """
-CREATE TABLE IF NOT EXISTS map_markers (
-    id          INTEGER PRIMARY KEY,
-    lat         REAL NOT NULL,
-    lon         REAL NOT NULL,
-    label       TEXT NOT NULL,
-    note        TEXT NOT NULL DEFAULT '',
-    created     REAL NOT NULL,
-    created_by  TEXT
-);
-"""
-MAX_MARKERS = 2000
-
-
-class MarkerBody(BaseModel):
-    lat: float = Field(ge=-90, le=90)
-    lon: float = Field(ge=-180, le=180)
-    label: str = Field(min_length=1, max_length=80)
-    note: str = Field(default="", max_length=1000)
-
-    @field_validator("label", "note")
-    @classmethod
-    def _plain(cls, v: str) -> str:
-        v = v.strip()
-        if any(ord(c) < 32 and c not in "\n\t" for c in v):
-            raise ValueError("no control characters")
-        return v
-
-
-class Markers:
-    def __init__(self, store: Store) -> None:
-        self.store = store
-        store.executescript(MARKERS_SCHEMA)
-
-    def list(self) -> list[dict[str, Any]]:
-        rows = self.store.query(
-            "SELECT id, lat, lon, label, note, created, created_by FROM map_markers "
-            "ORDER BY id"
-        )
-        keys = ("id", "lat", "lon", "label", "note", "created", "created_by")
-        return [dict(zip(keys, r, strict=True)) for r in rows]
-
-    def add(self, body: MarkerBody, user: str | None) -> int:
-        (count,) = self.store.query("SELECT COUNT(*) FROM map_markers")[0]
-        if count >= MAX_MARKERS:
-            raise HTTPException(
-                status_code=409, detail=f"there are already {MAX_MARKERS} markers"
-            )
-        new_id = self.store.execute(
-            "INSERT INTO map_markers (lat, lon, label, note, created, created_by) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (body.lat, body.lon, body.label, body.note, time.time(), user),
-        )
-        assert new_id is not None
-        return new_id
-
-    def delete(self, marker_id: int) -> str:
-        rows = self.store.query(
-            "SELECT label FROM map_markers WHERE id = ?", (marker_id,)
-        )
-        if not rows:
-            raise HTTPException(status_code=404, detail="no such marker")
-        self.store.execute("DELETE FROM map_markers WHERE id = ?", (marker_id,))
-        return str(rows[0][0])
-
-
-class AreaBody(BaseModel):
-    s: float = Field(ge=-90, le=90)
-    w: float = Field(ge=-180, le=180)
-    n: float = Field(ge=-90, le=90)
-    e: float = Field(ge=-180, le=180)
-
-
-def create_maps_router(
-    store: Store,
-    maps: Maps,
-    markers: Markers,
-    postcodes: Postcodes,
-    roadside: Roadside,
-    mesh: Mesh,
-) -> APIRouter:
+def create_maps_router(maps: Maps) -> APIRouter:
+    """Base maps from kiwix-serve. Registered after the map host's routes, whose
+    fixed first segments (markers, mesh, ...) must win over `{node}`."""
     router = APIRouter(prefix="/api/maps")
-    mutating = [Depends(require_csrf_header)]
-
-    # ---- road features (OpenStreetMap, on the hub)
-
-    @router.get("/roadside")
-    async def roadside_status() -> Any:
-        return await asyncio.to_thread(roadside.status)
-
-    @router.get("/roadside/within")
-    async def roadside_within(
-        kinds: str,
-        s: float = Query(ge=-90, le=90),
-        w: float = Query(ge=-180, le=180),
-        n: float = Query(ge=-90, le=90),
-        e: float = Query(ge=-180, le=180),
-    ) -> Any:
-        wanted = [k for k in kinds.split(",") if k]
-        if any(k not in KINDS for k in wanted):
-            raise HTTPException(status_code=422, detail=f"kinds are {list(KINDS)}")
-        return await asyncio.to_thread(roadside.within, wanted, s, w, n, e)
-
-    @router.get("/roadside/nearby")
-    async def roadside_nearby(
-        lat: float = Query(ge=-90, le=90), lon: float = Query(ge=-180, le=180)
-    ) -> Any:
-        return {"nearby": await asyncio.to_thread(roadside.nearby, lat, lon)}
-
-    @router.post("/roadside/update", dependencies=mutating)
-    async def roadside_update(request: Request, body: AreaBody) -> Any:
-        bbox = (body.s, body.w, body.n, body.e)
-        roadside.start_update(bbox)
-        store.audit_write(
-            request.scope.get("pimon.user"), "-", "map",
-            "fetch road features (OpenStreetMap)", True,
-            "area " + ", ".join(f"{v:.3f}" for v in bbox),
-        )  # fmt: skip
-        return {"started": True}
-
-    # ---- LoRa networks (public maps, on the hub)
-
-    @router.get("/mesh")
-    async def mesh_status() -> Any:
-        return await asyncio.to_thread(mesh.status)
-
-    @router.get("/mesh/within")
-    async def mesh_within(
-        nets: str,
-        s: float = Query(ge=-90, le=90),
-        w: float = Query(ge=-180, le=180),
-        n: float = Query(ge=-90, le=90),
-        e: float = Query(ge=-180, le=180),
-        days: float | None = Query(default=None, gt=0, le=3650),
-    ) -> Any:
-        wanted = [k for k in nets.split(",") if k]
-        if any(k not in NETS for k in wanted):
-            raise HTTPException(status_code=422, detail=f"nets are {list(NETS)}")
-        since = time.time() - days * 86400 if days else None
-        return await asyncio.to_thread(mesh.within, wanted, s, w, n, e, since)
-
-    @router.get("/mesh/node/{node_id}")
-    async def mesh_node(node_id: str = Path(max_length=200)) -> Any:
-        got = await asyncio.to_thread(mesh.node, node_id)
-        if got is None:
-            raise HTTPException(status_code=404, detail="no such node")
-        return got
-
-    @router.get("/mesh/nearby")
-    async def mesh_nearby(
-        nets: str,
-        lat: float = Query(ge=-90, le=90),
-        lon: float = Query(ge=-180, le=180),
-        days: float | None = Query(default=None, gt=0, le=3650),
-    ) -> Any:
-        wanted = [k for k in nets.split(",") if k]
-        if any(k not in NETS for k in wanted):
-            raise HTTPException(status_code=422, detail=f"nets are {list(NETS)}")
-        since = time.time() - days * 86400 if days else None
-        return {"nearby": await asyncio.to_thread(mesh.nearby, lat, lon, wanted, since)}
-
-    @router.post("/mesh/update", dependencies=mutating)
-    async def mesh_update(request: Request, body: AreaBody) -> Any:
-        bbox = (body.s, body.w, body.n, body.e)
-        mesh.start_update(bbox)
-        store.audit_write(
-            request.scope.get("pimon.user"), "-", "map",
-            "fetch LoRa networks (public maps)", True,
-            "area " + ", ".join(f"{v:.3f}" for v in bbox),
-        )  # fmt: skip
-        return {"started": True}
-
-    # ---- postcodes (Code-Point Open, on the hub)
-
-    @router.get("/postcodes")
-    async def postcode_status() -> Any:
-        return await asyncio.to_thread(postcodes.status)
-
-    @router.get("/postcodes/within")
-    async def postcodes_within(
-        level: str,
-        e1: float = Query(ge=-1e6, le=2e6),
-        n1: float = Query(ge=-1e6, le=2e6),
-        e2: float = Query(ge=-1e6, le=2e6),
-        n2: float = Query(ge=-1e6, le=2e6),
-    ) -> Any:
-        if level not in LEVELS:
-            raise HTTPException(
-                status_code=422, detail=f"level is one of {list(LEVELS)}"
-            )
-        return await asyncio.to_thread(postcodes.within, LEVELS[level], e1, n1, e2, n2)
-
-    @router.get("/postcodes/nearest")
-    async def postcode_nearest(
-        e: float = Query(ge=0, le=700000), n: float = Query(ge=0, le=1300000)
-    ) -> Any:
-        return {"nearest": await asyncio.to_thread(postcodes.nearest, e, n)}
-
-    @router.get("/postcodes/find")
-    async def postcode_find(q: str = Query(min_length=1, max_length=12)) -> Any:
-        return {"found": await asyncio.to_thread(postcodes.find, q)}
-
-    @router.post("/postcodes/update", dependencies=mutating)
-    async def postcode_update(request: Request) -> Any:
-        postcodes.start_update()
-        store.audit_write(
-            request.scope.get("pimon.user"), "-", "map",
-            "fetch postcodes (Code-Point Open)", True, "started",
-        )  # fmt: skip
-        return {"started": True}
 
     @router.get("")
     async def list_maps(refresh: bool = False) -> Any:
         return {"maps": await maps.list(refresh), "port": KIWIX_PORT}
-
-    @router.get("/markers")
-    async def list_markers() -> Any:
-        return {"markers": await asyncio.to_thread(markers.list)}
-
-    @router.post("/markers", dependencies=mutating)
-    async def add_marker(request: Request, body: MarkerBody) -> Any:
-        user = request.scope.get("pimon.user")
-        try:
-            new_id = await asyncio.to_thread(markers.add, body, user)
-        except sqlite3.Error as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-        store.audit_write(
-            user, "-", "map", f"add marker {body.label!r}"[:200], True,
-            f"{body.lat:.5f}, {body.lon:.5f}",
-        )  # fmt: skip
-        return {"id": new_id}
-
-    @router.delete("/markers/{marker_id}", dependencies=mutating)
-    async def delete_marker(request: Request, marker_id: int) -> Any:
-        user = request.scope.get("pimon.user")
-        label = await asyncio.to_thread(markers.delete, marker_id)
-        store.audit_write(
-            user, "-", "map", f"delete marker {label!r}"[:200], True, "ok"
-        )
-        return {"deleted": marker_id}
 
     @router.get("/{node}/{book}/search")
     async def search(node: str, book: str, q: str) -> Any:

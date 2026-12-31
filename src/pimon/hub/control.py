@@ -325,6 +325,7 @@ class AgentControl:
         method: str,
         path: str,
         body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> Any:
         node = state.config
         try:
@@ -337,9 +338,10 @@ class AgentControl:
                 method,
                 f"/api/v1{path}",
                 json=body,
-                headers={"Authorization": f"Bearer {state.admin_token}"},
+                headers={**(headers or {}),
+                         "Authorization": f"Bearer {state.admin_token}"},
                 timeout=CONTROL_TIMEOUT_S,
-            )
+            )  # fmt: skip
         except ConfigError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except httpx.HTTPError as exc:

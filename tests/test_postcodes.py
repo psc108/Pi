@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from pimon.hub.auth import required_role
-from pimon.hub.postcodes import (
+from pimon.mapsvc.postcodes import (
     AREA,
     DISTRICT,
     SECTOR,

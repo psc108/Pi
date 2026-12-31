@@ -12,7 +12,7 @@ import pytest
 from fastapi import HTTPException
 
 from pimon.hub.auth import required_role
-from pimon.hub.roadside import Roadside, classify, store
+from pimon.mapsvc.roadside import Roadside, classify, store
 
 UK = (49.4, -14.9, 61.2, 2.7)
 

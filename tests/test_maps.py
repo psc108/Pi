@@ -1,4 +1,5 @@
-"""Hub: the Map page's relay to kiwix-serve, place search and markers."""
+"""Hub: the Map page's relay to kiwix-serve, place search, and the relay of
+markers and layers to the map Pi."""
 
 from __future__ import annotations
 
@@ -14,7 +15,9 @@ from fastapi.testclient import TestClient
 from pimon.hub.app import create_app
 from pimon.hub.auth import hash_password, required_role
 from pimon.hub.config import HubConfig
+from pimon.hub.maphost import NO_MAP
 from pimon.hub.maps import parse_maps, parse_place
+from pimon.mapsvc.app import create_map_app
 
 PW = "correct horse battery"
 BOOK = "maps_en_united-kingdom_2026-06"
@@ -71,9 +74,15 @@ def _auth() -> dict[str, str]:
 class Pi:
     """The agent on 9101 and kiwix-serve on 8090 of one Pi."""
 
-    def __init__(self) -> None:
+    def __init__(self, map_dir: Path | None = None) -> None:
         self.kiwix = "installed"
         self.seen: list[str] = []
+        # The map service, as the agent would relay to it.
+        self.map: TestClient | None = None
+        if map_dir is not None:
+            map_dir.mkdir(parents=True, exist_ok=True)
+            self.map = TestClient(create_map_app(map_dir))
+        self.map_headers: list[dict[str, str]] = []
 
     def transport(self) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -84,8 +93,28 @@ class Pi:
                 if url.path == "/api/v1/info":
                     return httpx.Response(200, json={"model": "Pi 4"})
                 if url.path == "/api/v1/catalogue":
+                    items = {"kiwix": {"state": self.kiwix}}
+                    if self.map is not None:
+                        items["map"] = {"state": "installed"}
+                    return httpx.Response(200, json={"installed": items})
+                if url.path.startswith("/api/v1/map/") and self.map is not None:
+                    self.map_headers.append(dict(request.headers))
+                    raw = url.raw_path.decode().removeprefix("/api/v1/map")
+                    r = self.map.request(
+                        request.method, raw, content=request.content,
+                        headers={k: v for k, v in request.headers.items()
+                                 if k in ("content-type", "x-pimon-user")},
+                    )  # fmt: skip
+                    if r.is_error:  # as the agent passes errors on
+                        return httpx.Response(
+                            r.status_code,
+                            json={"detail": {"code": "map",
+                                             "message": str(r.json()["detail"])}},
+                        )  # fmt: skip
                     return httpx.Response(
-                        200, json={"installed": {"kiwix": {"state": self.kiwix}}}
+                        r.status_code,
+                        content=r.content,
+                        headers={"content-type": "application/json"},
                     )
                 return httpx.Response(404)
             assert url.host == "pi1" and url.port == 8090
@@ -124,7 +153,7 @@ class Pi:
 
 @pytest.fixture
 def hub(tmp_path: Path) -> Any:
-    pi = Pi()
+    pi = Pi(tmp_path / "map")
     app = create_app(_cfg(tmp_path), transport=pi.transport())
     with TestClient(app) as c:
         c.headers.update(_auth())
@@ -207,7 +236,7 @@ def test_search_resolves_places(hub: Any) -> None:
 
 
 def test_markers(hub: Any) -> None:
-    c, _ = hub
+    c, pi = hub
     r = c.post(
         "/api/maps/markers",
         json={"lat": 51.5, "lon": -0.12, "label": " Camp ", "note": "water here"},
@@ -216,6 +245,7 @@ def test_markers(hub: Any) -> None:
     mid = r.json()["id"]
     [m] = c.get("/api/maps/markers").json()["markers"]
     assert (m["label"], m["note"], m["created_by"]) == ("Camp", "water here", "admin")
+    assert pi.map_headers[0]["x-pimon-user"] == "admin"
     for bad in [
         {"lat": 91, "lon": 0, "label": "x"},
         {"lat": 0, "lon": 0, "label": ""},
@@ -227,6 +257,32 @@ def test_markers(hub: Any) -> None:
     assert c.delete(f"/api/maps/markers/{mid}").status_code == 200
     assert c.delete(f"/api/maps/markers/{mid}").status_code == 404
     assert c.get("/api/maps/markers").json()["markers"] == []
+    audit = [a["action"] for a in c.get("/api/audit").json()["entries"]]
+    assert "add marker 'Camp'" in audit and "delete marker 'Camp'" in audit
+
+
+def test_layers_are_relayed_to_the_map_pi(hub: Any) -> None:
+    c, _ = hub
+    r = c.get("/api/maps/postcodes/find", params={"q": "SW1A 2AA"})
+    assert r.status_code == 404 and "map Pi" in r.json()["detail"]
+    assert c.get("/api/maps/roadside/within", params={"kinds": "nope", "s": 0,
+                 "w": 0, "n": 1, "e": 1}).status_code == 422  # fmt: skip
+    assert c.get("/api/maps/mesh").json()["loaded"] is False
+    assert c.get("/api/maps/mesh/node/lw:a%2Fb%2Fc").status_code == 404
+    host = c.get("/api/maps/host").json()
+    assert (host["node"], host["hosts"]) == ("pi1", ["pi1"])
+    assert host["info"]["markers"] == 0
+
+
+def test_without_a_map_pi_layers_say_how_to_get_one(tmp_path: Path) -> None:
+    pi = Pi()
+    app = create_app(_cfg(tmp_path), transport=pi.transport())
+    with TestClient(app) as c:
+        c.headers.update(_auth())
+        r = c.get("/api/maps/markers")
+        assert r.status_code == 409 and r.json()["detail"] == NO_MAP
+        # The base map still works without it.
+        assert c.get("/api/maps").json()["maps"]
 
 
 def test_roles() -> None:

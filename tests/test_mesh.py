@@ -13,7 +13,7 @@ import pytest
 from fastapi import HTTPException
 
 from pimon.hub.auth import required_role
-from pimon.hub.mesh import (
+from pimon.mapsvc.mesh import (
     Mesh,
     lorawan_rows,
     meshcore_rows,
