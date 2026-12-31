@@ -326,7 +326,8 @@ function getScanPanelHtml() {
   }
 
   if (others.length) {
-    html += `<details class="scan-section"><summary class="muted">${others.length} other device${others.length !== 1 ? "s" : ""}</summary><div class="scan-devices scan-others">`;
+    // Default to open so results stay visible across poll re-renders
+    html += `<details class="scan-section" open><summary class="muted">${others.length} other device${others.length !== 1 ? "s" : ""}</summary><div class="scan-devices scan-others">`;
     for (const d of others) {
       html += `<div class="scan-device">
         <span class="scan-ip">${esc(d.ip)}</span>
@@ -383,7 +384,6 @@ async function renderFleet() {
   // Build scan panel content inline to avoid :empty CSS flash on poll refresh.
   // No admin-only class: the scan button already has the isAdmin() check.
   const scanPanelContent = getScanPanelHtml();
-  if (ns.results) console.log("[scan] renderFleet: ns.results exists, panelContent length:", scanPanelContent.length);
   const tiles = `<div class="fleet-stats">
     <div class="stat-tile"><div class="value">${online}/${nodes.length}</div><div class="label">Nodes online</div></div>
     <div class="stat-tile"><div class="value">${alerts}</div><div class="label">Nodes needing attention</div></div>
@@ -416,7 +416,6 @@ async function renderFleet() {
   if (!groups.length) {
     view.innerHTML = tiles + `<div class="grid">${nodes.map(card).join("")}</div>`;
     wireScanPanel();
-    if (ns.results) { const p = $("#scan-panel"); console.log("[scan] DOM after render: exists:", !!p, "innerHTML.length:", p?.innerHTML?.length, "computedDisplay:", p ? getComputedStyle(p).display : "N/A"); }
     return;
   }
   // Grouped, in update order; Pis without a group last.
@@ -429,10 +428,7 @@ async function renderFleet() {
       ${members.length ? `<div class="grid">${members.map(card).join("")}</div>` : `<div class="muted">No Pis in this group yet. <a href="#/cluster">Assign some</a>.</div>`}`;
   });
   view.innerHTML = tiles + sections.join("");
-  wireScanPanel();  // Content already inline in tiles
-  // Debug: check DOM state after render
-  const panelAfter = $("#scan-panel");
-  if (ns.results) console.log("[scan] after innerHTML: panel exists:", !!panelAfter, "panel.innerHTML length:", panelAfter?.innerHTML?.length, "panel display:", panelAfter ? getComputedStyle(panelAfter).display : "N/A");
+  wireScanPanel();
 }
 
 // ---------------------------------------------------------------- failed units
